@@ -128,6 +128,13 @@ export function App() {
   const [startMinimized, setStartMinimized] = useState<boolean>(false);
   const [minimizeToTrayOnExit, setMinimizeToTrayOnExit] = useState<boolean>(true);
   const [telemetryEnabled, setTelemetryEnabled] = useState<boolean>(true);
+  const [autoCheckUpdates, setAutoCheckUpdates] = useState<boolean>(true);
+  const [availableUpdate, setAvailableUpdate] = useState<{
+    latestVersion: string;
+    currentVersion: string;
+    downloadUrl: string | null;
+  } | null>(null);
+  const autoCheckedUpdatesRef = useRef<boolean>(false);
   const [confirmExitOpen, setConfirmExitOpen] = useState<boolean>(false);
   const [clipSound, setClipSound] = useState<string>("chime");
   const [clipSoundEnabled, setClipSoundEnabled] = useState<boolean>(true);
@@ -582,6 +589,9 @@ export function App() {
       .catch(() => {});
     invoke<boolean>("get_telemetry_enabled")
       .then((enabled) => setTelemetryEnabled(Boolean(enabled)))
+      .catch(() => {});
+    invoke<boolean>("get_auto_check_updates")
+      .then((enabled) => setAutoCheckUpdates(Boolean(enabled)))
       .catch(() => {});
     invoke<{
       copy_to_clipboard: boolean;
@@ -1390,6 +1400,50 @@ export function App() {
     }
   };
 
+  const handleToggleAutoCheckUpdates = async (enabled: boolean) => {
+    setAutoCheckUpdates(enabled);
+    try {
+      const saved = await invoke<boolean>("set_auto_check_updates", { enabled });
+      setAutoCheckUpdates(saved);
+    } catch (err) {
+      setAutoCheckUpdates(!enabled);
+      pushToast("Update setting failed", String(err), "error");
+    }
+  };
+
+  useEffect(() => {
+    if (!settingsLoaded || !autoCheckUpdates || autoCheckedUpdatesRef.current) return;
+    autoCheckedUpdatesRef.current = true;
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await invoke<{
+          status: string;
+          current_version: string;
+          latest_version: string | null;
+          release_url: string | null;
+          download_url: string | null;
+        }>("check_for_updates");
+        if (res.status === "update_available" && res.latest_version) {
+          setAvailableUpdate({
+            latestVersion: res.latest_version,
+            currentVersion: res.current_version,
+            downloadUrl: res.download_url,
+          });
+          pushToast(
+            `Update available (${res.latest_version})`,
+            "Open Settings → About & Updates to install.",
+            "default",
+            8000,
+            "info"
+          );
+        }
+      } catch {
+        // Silent fail on background update check
+      }
+    }, 3000);
+    return () => window.clearTimeout(timer);
+  }, [settingsLoaded, autoCheckUpdates, pushToast]);
+
   const handleToggleNotifications = async (enabled: boolean) => {
     setNotificationsEnabled(enabled);
     try {
@@ -1521,6 +1575,7 @@ export function App() {
         recording_name_format: string;
         screenshot_name_format: string;
         telemetry_enabled: boolean;
+        auto_check_updates: boolean;
         capture: {
           encoder: string | null;
           fps: number;
@@ -1557,6 +1612,7 @@ export function App() {
       setRecordingNameFormat(res.recording_name_format || "Recording_{date}_{time}");
       setScreenshotNameFormat(res.screenshot_name_format);
       setTelemetryEnabled(res.telemetry_enabled ?? true);
+      setAutoCheckUpdates(res.auto_check_updates ?? true);
       setSelectedEncoder(res.capture.encoder ?? "h264_mf");
       setFps(res.capture.fps);
       setResolution(res.capture.resolution ? String(res.capture.resolution) : "");
@@ -1777,7 +1833,7 @@ export function App() {
           >
             <Settings size={15} />
             {!sidebarCollapsed && <span>Settings</span>}
-            {report && !report.all_required_ready && (
+            {((report && !report.all_required_ready) || availableUpdate) && (
               <span className="nav-dot" />
             )}
           </button>
@@ -1949,6 +2005,9 @@ export function App() {
             onToggleNotifications={handleToggleNotifications}
             telemetryEnabled={telemetryEnabled}
             onToggleTelemetry={handleToggleTelemetry}
+            autoCheckUpdates={autoCheckUpdates}
+            onToggleAutoCheckUpdates={handleToggleAutoCheckUpdates}
+            availableUpdate={availableUpdate}
             notificationDurationMs={notificationDurationMs}
             onChangeNotificationDuration={handleChangeNotificationDuration}
             notificationFilters={notificationFilters}

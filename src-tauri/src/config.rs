@@ -95,6 +95,8 @@ pub struct AppConfig {
     pub screenshot_name_format: String,
     #[serde(default = "default_true")]
     pub telemetry_enabled: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
 }
 
 fn default_clip_shortcut() -> String {
@@ -187,6 +189,7 @@ impl Default for AppConfig {
             recording_name_format: default_recording_name_format(),
             screenshot_name_format: default_screenshot_name_format(),
             telemetry_enabled: true,
+            auto_check_updates: true,
         }
     }
 }

@@ -28,8 +28,8 @@ use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use tauri_plugin_opener::OpenerExt;
 
-/// Set this to `"owner/repo"` (e.g. `"yourname/moment"`) once published to GitHub Releases.
-const GITHUB_REPO: &str = "";
+/// GitHub repository (`"owner/repo"`) used by the built-in silent updater.
+const GITHUB_REPO: &str = "sneakykoala516432/Moment";
 
 #[derive(Debug, Clone, Serialize)]
 struct ShortcutEventPayload {
@@ -655,6 +655,7 @@ struct FactoryResetResult {
     recording_name_format: String,
     screenshot_name_format: String,
     telemetry_enabled: bool,
+    auto_check_updates: bool,
     capture: CaptureSettings,
 }
 
@@ -847,6 +848,7 @@ fn reset_factory_settings(app: AppHandle) -> Result<FactoryResetResult, String> 
         recording_name_format: cfg.recording_name_format,
         screenshot_name_format: cfg.screenshot_name_format,
         telemetry_enabled: cfg.telemetry_enabled,
+        auto_check_updates: cfg.auto_check_updates,
         capture,
     })
 }
@@ -892,6 +894,19 @@ fn set_telemetry_enabled(enabled: bool) -> Result<bool, String> {
     cfg.telemetry_enabled = enabled;
     save_config(&cfg)?;
     Ok(cfg.telemetry_enabled)
+}
+
+#[tauri::command]
+fn get_auto_check_updates() -> bool {
+    load_config().auto_check_updates
+}
+
+#[tauri::command]
+fn set_auto_check_updates(enabled: bool) -> Result<bool, String> {
+    let mut cfg = load_config();
+    cfg.auto_check_updates = enabled;
+    save_config(&cfg)?;
+    Ok(cfg.auto_check_updates)
 }
 
 #[tauri::command]
@@ -973,19 +988,24 @@ async fn check_for_updates() -> Result<UpdateCheckResult, String> {
             .get("assets")
             .and_then(|a| a.as_array())
             .and_then(|assets| {
-                assets.iter().find_map(|asset| {
-                    let name = asset.get("name")?.as_str()?.to_ascii_lowercase();
-                    if name.ends_with(".exe") || name.ends_with(".msi") {
-                        asset
-                            .get("browser_download_url")
-                            .and_then(|u| u.as_str())
-                            .map(String::from)
-                    } else {
-                        None
-                    }
-                })
-            })
-            .or_else(|| release_url.clone());
+                // Prefer NSIS *-setup.exe (clean silent /S upgrade), then .msi, then any .exe
+                let find_by = |pred: &dyn Fn(&str) -> bool| -> Option<String> {
+                    assets.iter().find_map(|asset| {
+                        let name = asset.get("name")?.as_str()?.to_ascii_lowercase();
+                        if pred(&name) {
+                            asset
+                                .get("browser_download_url")
+                                .and_then(|u| u.as_str())
+                                .map(String::from)
+                        } else {
+                            None
+                        }
+                    })
+                };
+                find_by(&|n| n.ends_with("-setup.exe"))
+                    .or_else(|| find_by(&|n| n.ends_with(".msi")))
+                    .or_else(|| find_by(&|n| n.ends_with(".exe")))
+            });
 
         let is_newer = !tag.is_empty() && parse_semver(&tag) > parse_semver(&current);
         Ok(UpdateCheckResult {
@@ -1003,6 +1023,190 @@ async fn check_for_updates() -> Result<UpdateCheckResult, String> {
     })
     .await
     .map_err(|e| format!("Update check task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn install_update(app: AppHandle, download_url: String) -> Result<(), String> {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app, download_url);
+        return Err("Silent auto-install is currently only implemented on Windows.".into());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::io::{BufRead, BufReader};
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+        let trimmed = download_url.trim().to_string();
+        let repo = GITHUB_REPO.trim();
+        let expected_prefix = format!("https://github.com/{repo}/releases/download/");
+        if repo.is_empty()
+            || !trimmed.starts_with(&expected_prefix)
+            || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err("Refusing to download update from untrusted URL.".into());
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let ext = if lower.ends_with(".msi") {
+            "msi"
+        } else if lower.ends_with(".exe") {
+            "exe"
+        } else {
+            return Err("Update asset must be a Windows .exe or .msi installer.".into());
+        };
+
+        let app_dl = app.clone();
+        let installer_path = tauri::async_runtime::spawn_blocking(move || -> Result<std::path::PathBuf, String> {
+            let emit_progress = |stage: &str, percent: Option<u8>, detail: &str| {
+                let _ = app_dl.emit(
+                    "download-progress",
+                    env_check::DownloadProgressEvent {
+                        id: "app-update".to_string(),
+                        title: "Updating Moment".to_string(),
+                        stage: stage.to_string(),
+                        percent,
+                        detail: detail.to_string(),
+                    },
+                );
+            };
+
+            let updates_dir = config::app_data_dir().join("updates");
+            std::fs::create_dir_all(&updates_dir)
+                .map_err(|e| format!("Failed to create updates folder: {e}"))?;
+            let dest = updates_dir.join(format!("moment_update.{ext}"));
+            let _ = std::fs::remove_file(&dest);
+
+            emit_progress("downloading", Some(0), "Downloading update...");
+
+            let url_esc = trimmed.replace('\'', "''");
+            let dest_esc = dest.to_string_lossy().replace('\'', "''");
+            let ps_dl = format!(
+                r#"
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Net.Http
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+$handler = New-Object System.Net.Http.HttpClientHandler
+$handler.AllowAutoRedirect = $true
+$client = New-Object System.Net.Http.HttpClient($handler)
+$client.Timeout = [TimeSpan]::FromMinutes(10)
+$resp = $client.GetAsync('{url_esc}', [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).Result
+$resp.EnsureSuccessStatusCode() | Out-Null
+$total = $resp.Content.Headers.ContentLength
+$inStream = $resp.Content.ReadAsStreamAsync().Result
+$outStream = [System.IO.File]::Create('{dest_esc}')
+$buf = New-Object byte[] 131072
+$readTotal = [long]0
+$lastPct = -1
+try {{
+    while (($n = $inStream.Read($buf, 0, $buf.Length)) -gt 0) {{
+        $outStream.Write($buf, 0, $n)
+        $readTotal += $n
+        if ($total -and $total -gt 0) {{
+            $pct = [int][Math]::Floor(($readTotal * 100.0) / $total)
+            if ($pct -ne $lastPct) {{
+                $lastPct = $pct
+                $mb = [Math]::Round($readTotal / 1MB, 1)
+                $totMb = [Math]::Round($total / 1MB, 1)
+                [Console]::Out.WriteLine("PROGRESS|$pct|$mb / $totMb MB")
+                [Console]::Out.Flush()
+            }}
+        }}
+    }}
+}} finally {{
+    $outStream.Dispose()
+    $inStream.Dispose()
+    $resp.Dispose()
+    $client.Dispose()
+}}
+"#
+            );
+
+            let mut child = Command::new("powershell")
+                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps_dl])
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("Failed to start update download: {e}"))?;
+
+            if let Some(stdout) = child.stdout.take() {
+                let reader = BufReader::new(stdout);
+                for line in reader.lines().map_while(Result::ok) {
+                    if let Some(rest) = line.trim().strip_prefix("PROGRESS|") {
+                        let mut parts = rest.splitn(2, '|');
+                        let pct = parts.next().and_then(|p| p.parse::<u8>().ok());
+                        let detail = parts.next().unwrap_or("Downloading...");
+                        emit_progress("downloading", pct, detail);
+                    }
+                }
+            }
+
+            let out = child
+                .wait_with_output()
+                .map_err(|e| format!("Update download failed: {e}"))?;
+            if !out.status.success() || !dest.is_file() {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let msg = if err.is_empty() {
+                    "Failed to download update installer.".to_string()
+                } else {
+                    err
+                };
+                emit_progress("error", None, &msg);
+                return Err(msg);
+            }
+
+            emit_progress("extracting", Some(100), "Installing update silently...");
+            Ok(dest)
+        })
+        .await
+        .map_err(|e| format!("Update task failed: {e}"))??;
+
+        let pid = std::process::id();
+        let current_exe = std::env::current_exe()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let inst_esc = installer_path.to_string_lossy().replace('\'', "''");
+        let exe_esc = current_exe.replace('\'', "''");
+
+        let install_cmd = if ext == "msi" {
+            format!(
+                "Start-Process -FilePath 'msiexec.exe' -ArgumentList '/i','{inst_esc}','/qn','/norestart' -Wait -WindowStyle Hidden"
+            )
+        } else {
+            format!(
+                "Start-Process -FilePath '{inst_esc}' -ArgumentList '/S' -Wait -WindowStyle Hidden"
+            )
+        };
+
+        let ps_apply = format!(
+            r#"
+try {{ Wait-Process -Id {pid} -Timeout 15 -ErrorAction SilentlyContinue }} catch {{}}
+Start-Sleep -Milliseconds 350
+{install_cmd}
+Remove-Item -Path '{inst_esc}' -Force -ErrorAction SilentlyContinue
+if ('{exe_esc}' -and (Test-Path '{exe_esc}')) {{
+    Start-Process -FilePath '{exe_esc}'
+}}
+"#
+        );
+
+        Command::new("powershell")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps_apply])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("Failed to launch silent updater: {e}"))?;
+
+        let app_exit = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            graceful_shutdown(&app_exit);
+        });
+
+        Ok(())
+    }
 }
 
 #[tauri::command]
@@ -1681,9 +1885,12 @@ pub fn run() {
             reset_factory_settings,
             get_telemetry_enabled,
             set_telemetry_enabled,
+            get_auto_check_updates,
+            set_auto_check_updates,
             telemetry::report_telemetry_error,
             get_app_info,
             check_for_updates,
+            install_update,
             open_external_url,
             set_ui_zoom,
             list_system_fonts,

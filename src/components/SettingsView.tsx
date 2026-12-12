@@ -107,6 +107,13 @@ interface SettingsViewProps {
   onToggleNotifications: (enabled: boolean) => void;
   telemetryEnabled: boolean;
   onToggleTelemetry: (enabled: boolean) => void;
+  autoCheckUpdates: boolean;
+  onToggleAutoCheckUpdates: (enabled: boolean) => void;
+  availableUpdate: {
+    latestVersion: string;
+    currentVersion: string;
+    downloadUrl: string | null;
+  } | null;
   notificationDurationMs: number;
   onChangeNotificationDuration: (durationMs: number) => void;
   notificationFilters: NotificationFilters;
@@ -247,6 +254,9 @@ export const SettingsView = memo(function SettingsView({
   onToggleNotifications,
   telemetryEnabled,
   onToggleTelemetry,
+  autoCheckUpdates,
+  onToggleAutoCheckUpdates,
+  availableUpdate,
   notificationDurationMs,
   onChangeNotificationDuration,
   notificationFilters,
@@ -295,11 +305,30 @@ export const SettingsView = memo(function SettingsView({
     github_repo: string;
   } | null>(null);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
   const [updateResult, setUpdateResult] = useState<{
     status: "up_to_date" | "update_available" | "unconfigured" | "error";
     message: string;
     downloadUrl?: string | null;
-  } | null>(null);
+  } | null>(() =>
+    availableUpdate
+      ? {
+          status: "update_available",
+          message: `Update available: ${availableUpdate.latestVersion} (current: v${availableUpdate.currentVersion})`,
+          downloadUrl: availableUpdate.downloadUrl,
+        }
+      : null
+  );
+
+  useEffect(() => {
+    if (availableUpdate && !updateResult) {
+      setUpdateResult({
+        status: "update_available",
+        message: `Update available: ${availableUpdate.latestVersion} (current: v${availableUpdate.currentVersion})`,
+        downloadUrl: availableUpdate.downloadUrl,
+      });
+    }
+  }, [availableUpdate, updateResult]);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [notifTypesOpen, setNotifTypesOpen] = useState(false);
   const advancedCardRef = useRef<HTMLElement>(null);
@@ -475,6 +504,20 @@ export const SettingsView = memo(function SettingsView({
       });
     } finally {
       setCheckingUpdates(false);
+    }
+  };
+
+  const handleInstallUpdate = async () => {
+    if (!updateResult?.downloadUrl) return;
+    setInstallingUpdate(true);
+    try {
+      await invoke("install_update", { downloadUrl: updateResult.downloadUrl });
+    } catch (err) {
+      setUpdateResult({
+        status: "error",
+        message: String(err),
+      });
+      setInstallingUpdate(false);
     }
   };
 
@@ -1830,7 +1873,7 @@ export const SettingsView = memo(function SettingsView({
           <ul className="telemetry-fields-list">
             <li>
               <code>build_version</code> — App version and build profile (e.g.{" "}
-              {appInfo ? `v${appInfo.version} ${appInfo.build_profile}` : "v0.1.0"})
+              {appInfo ? `v${appInfo.version} ${appInfo.build_profile}` : "v1.0.0"})
             </li>
             <li>
               <code>error_origin</code> — The feature or module where an error occurred
@@ -1851,6 +1894,23 @@ export const SettingsView = memo(function SettingsView({
           <span>About &amp; Updates</span>
         </div>
         <div className="keybinds-list">
+          <div className="keybind-row">
+            <div>
+              <div className="keybind-name">Automatic Update Checks</div>
+              <div className="keybind-desc">
+                Automatically check for new Moment updates when the app starts
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={autoCheckUpdates}
+              className={`toggle-switch ${autoCheckUpdates ? "is-on" : ""}`}
+              onClick={() => onToggleAutoCheckUpdates(!autoCheckUpdates)}
+            >
+              <span className="toggle-thumb" />
+            </button>
+          </div>
           <div className="keybind-row">
             <div>
               <div className="keybind-name">
@@ -1885,17 +1945,17 @@ export const SettingsView = memo(function SettingsView({
                 <button
                   type="button"
                   className="btn btn-accent btn-sm"
-                  onClick={() => {
-                    invoke("open_external_url", { url: updateResult.downloadUrl }).catch(() => {});
-                  }}
+                  disabled={installingUpdate}
+                  onClick={handleInstallUpdate}
                 >
-                  <Download size={13} /> Download Update
+                  <Download size={13} />{" "}
+                  {installingUpdate ? "Updating..." : "Install Update"}
                 </button>
               )}
               <button
                 type="button"
                 className="btn btn-secondary btn-sm"
-                disabled={checkingUpdates}
+                disabled={checkingUpdates || installingUpdate}
                 onClick={handleCheckForUpdates}
               >
                 <RefreshCw size={13} className={checkingUpdates ? "spin" : ""} />{" "}
