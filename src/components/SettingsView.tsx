@@ -1,0 +1,1936 @@
+import { memo, useEffect, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import {
+  AudioLines,
+  Bell,
+  Camera,
+  Check,
+  ChevronDown,
+  Cpu,
+  Download,
+  FolderOpen,
+  HardDrive,
+  Info,
+  Keyboard,
+  Palette,
+  Power,
+  RefreshCw,
+  RotateCcw,
+  ShieldCheck,
+  Sliders,
+  Volume2,
+} from "lucide-react";
+import type {
+  AudioAppInfo,
+  AudioTrackInput,
+  EnvironmentReport,
+  HardwareDevicesInfo,
+  NotificationFilters,
+} from "../types";
+import { CustomSelect, type SelectOption } from "./CustomSelect";
+import { useAnimatedMenu } from "../hooks/useAnimatedMenu";
+import { SetupScreen } from "./SetupScreen";
+
+interface SettingsViewProps {
+  report: EnvironmentReport | null;
+  checking: boolean;
+  downloading: boolean;
+  installError: string | null;
+  onRecheck: () => void;
+  onDownloadFfmpeg: () => void;
+  onUninstallDependencies: () => Promise<void>;
+  onSetCustomDir: (dir: string) => Promise<void>;
+  onChangeClipsDir: () => Promise<void>;
+  screenshotsDir: string;
+  onChangeScreenshotsDir: () => Promise<void>;
+  screenshotCopyToClipboard: boolean;
+  screenshotSaveToStorage: boolean;
+  screenshotShowPreview: boolean;
+  screenshotQuality: string;
+  screenshotHighlightStyle: string;
+  onChangeScreenshotSettings: (
+    copyToClipboard: boolean,
+    saveToStorage: boolean,
+    showPreview: boolean,
+    quality: string,
+    highlightStyle: string
+  ) => void;
+  clipNameFormat: string;
+  recordingNameFormat: string;
+  screenshotNameFormat: string;
+  onChangeNameFormats: (
+    clipFormat: string,
+    recordingFormat: string,
+    screenshotFormat: string
+  ) => void;
+  onContinue: () => void;
+  isRecording: boolean;
+  selectedEncoder: string;
+  onChangeEncoder: (val: string) => void;
+  resolution: string;
+  onChangeResolution: (val: string) => void;
+  fps: number;
+  onChangeFps: (val: number) => void;
+  bufferSeconds: number;
+  onChangeBufferSeconds: (val: number) => void;
+  audioTracks: AudioTrackInput[];
+  onChangeAudioTracks: (tracks: AudioTrackInput[]) => void;
+  outputDevice: string;
+  onChangeOutputDevice: (val: string) => void;
+  micDevice: string;
+  onChangeMicDevice: (val: string) => void;
+  gpuIndex: string;
+  onChangeGpuIndex: (val: string) => void;
+  monitorIndex: string;
+  onChangeMonitorIndex: (val: string) => void;
+  videoQuality: string;
+  onChangeVideoQuality: (val: string) => void;
+  customBitrateMbps: number;
+  onChangeCustomBitrateMbps: (val: number) => void;
+  audioBitrateKbps: number;
+  onChangeAudioBitrateKbps: (val: number) => void;
+  captureFraming: string;
+  onChangeCaptureFraming: (val: string) => void;
+  clipShortcut: string;
+  recordShortcut: string;
+  screenshotShortcut: string;
+  colorPickerShortcut: string;
+  colorCopyFormat: string;
+  onChangeColorCopyFormat: (format: string) => void;
+  onChangeKeybinds: (
+    clip: string,
+    record: string,
+    screenshot: string,
+    colorPicker: string
+  ) => Promise<void>;
+  notificationsEnabled: boolean;
+  onToggleNotifications: (enabled: boolean) => void;
+  telemetryEnabled: boolean;
+  onToggleTelemetry: (enabled: boolean) => void;
+  notificationDurationMs: number;
+  onChangeNotificationDuration: (durationMs: number) => void;
+  notificationFilters: NotificationFilters;
+  onChangeNotificationFilters: (filters: NotificationFilters) => void;
+  startWithWindows: boolean;
+  startMinimized: boolean;
+  minimizeToTrayOnExit: boolean;
+  onChangeStartup: (
+    startWithWindows: boolean,
+    startMinimized: boolean,
+    minimizeToTrayOnExit: boolean
+  ) => void;
+  clipSound: string;
+  clipSoundEnabled: boolean;
+  customSoundPath: string | null;
+  onToggleClipSound: (enabled: boolean) => void;
+  onChangeClipSound: (sound: string) => void;
+  onPreviewClipSound: () => void;
+  onPickCustomSound: () => void;
+  theme: string;
+  onChangeTheme: (theme: string) => void;
+  onShowSetup: () => void;
+  onRestartRecorder: () => Promise<void>;
+  onResetSettings: () => Promise<void>;
+}
+
+const THEME_OPTIONS = [
+  { id: "default", name: "Default", bg: "#111113", accent: "#fafafa" },
+  { id: "oled", name: "OLED Black", bg: "#000000", accent: "#ffffff" },
+  { id: "moss", name: "Moss Green", bg: "#0f1812", accent: "#74d987" },
+  { id: "emerald", name: "Emerald", bg: "#0a1b16", accent: "#34d399" },
+  { id: "galaxy", name: "Galaxy", bg: "#110f24", accent: "#a78bfa" },
+  { id: "dracula", name: "Dracula", bg: "#222431", accent: "#bd93f9" },
+  { id: "tokyo", name: "Tokyo Night", bg: "#1a1b26", accent: "#7aa2f7" },
+  { id: "nord", name: "Nord", bg: "#2e3440", accent: "#88c0d0" },
+  { id: "ocean", name: "Ocean", bg: "#0d1622", accent: "#38bdf8" },
+  { id: "mocha", name: "Catppuccin", bg: "#1e1e2e", accent: "#f5c2e7" },
+  { id: "sakura-dark", name: "Sakura Dark", bg: "#1d1219", accent: "#f9a8d4" },
+  { id: "cyberpunk", name: "Cyberpunk", bg: "#120b20", accent: "#f43f8e" },
+  { id: "crimson", name: "Crimson", bg: "#170e11", accent: "#fb7185" },
+  { id: "sunset", name: "Sunset", bg: "#1e1017", accent: "#fb923c" },
+  { id: "gruvbox", name: "Gruvbox", bg: "#282828", accent: "#fe8019" },
+  { id: "amber", name: "Amber", bg: "#17120a", accent: "#fbbf24" },
+  { id: "espresso", name: "Espresso", bg: "#1a130f", accent: "#d6a374" },
+  { id: "light", name: "Snow Light", bg: "#f1f1f4", accent: "#18181b" },
+  { id: "glacier", name: "Glacier", bg: "#e6edf6", accent: "#2563eb" },
+  { id: "sky", name: "Sky", bg: "#e0f2fe", accent: "#0284c7" },
+  { id: "mint", name: "Mint", bg: "#dcfce9", accent: "#059669" },
+  { id: "matcha", name: "Matcha", bg: "#e8f1df", accent: "#4d7c0f" },
+  { id: "cream", name: "Buttercream", bg: "#f6eedc", accent: "#b45309" },
+  { id: "peach", name: "Peach", bg: "#ffe8db", accent: "#ea580c" },
+  { id: "pink", name: "Blush Pink", bg: "#ffe4ec", accent: "#ec4899" },
+  { id: "rosequartz", name: "Rose Quartz", bg: "#f2e4e8", accent: "#be123c" },
+  { id: "lavender", name: "Lavender", bg: "#ede5ff", accent: "#7c3aed" },
+];
+
+function formatKeyCombo(e: KeyboardEvent): string | null {
+  if (["Control", "Shift", "Alt", "Meta"].includes(e.key)) {
+    return null;
+  }
+  const parts: string[] = [];
+  if (e.ctrlKey) parts.push("Ctrl");
+  if (e.altKey) parts.push("Alt");
+  if (e.shiftKey) parts.push("Shift");
+
+  let key = e.key;
+  if (key === " ") key = "Space";
+  else if (key.length === 1) key = key.toUpperCase();
+  parts.push(key);
+  return parts.join("+");
+}
+
+function formatBufferDuration(secs: number): string {
+  if (secs < 60) return `${secs}s`;
+  const m = Math.floor(secs / 60);
+  const s = secs % 60;
+  return s === 0 ? `${m}m` : `${m}m ${s}s`;
+}
+
+export const SettingsView = memo(function SettingsView({
+  report,
+  checking,
+  downloading,
+  installError,
+  onRecheck,
+  onDownloadFfmpeg,
+  onUninstallDependencies,
+  onSetCustomDir,
+  onChangeClipsDir,
+  screenshotsDir,
+  onChangeScreenshotsDir,
+  screenshotCopyToClipboard,
+  screenshotSaveToStorage,
+  screenshotShowPreview,
+  screenshotQuality,
+  screenshotHighlightStyle,
+  onChangeScreenshotSettings,
+  clipNameFormat,
+  recordingNameFormat,
+  screenshotNameFormat,
+  onChangeNameFormats,
+  onContinue,
+  isRecording,
+  selectedEncoder,
+  onChangeEncoder,
+  resolution,
+  onChangeResolution,
+  fps,
+  onChangeFps,
+  bufferSeconds,
+  onChangeBufferSeconds,
+  audioTracks,
+  onChangeAudioTracks,
+  outputDevice,
+  onChangeOutputDevice,
+  micDevice,
+  onChangeMicDevice,
+  gpuIndex,
+  onChangeGpuIndex,
+  monitorIndex,
+  onChangeMonitorIndex,
+  videoQuality,
+  onChangeVideoQuality,
+  customBitrateMbps,
+  onChangeCustomBitrateMbps,
+  audioBitrateKbps,
+  onChangeAudioBitrateKbps,
+  captureFraming,
+  onChangeCaptureFraming,
+  clipShortcut,
+  recordShortcut,
+  screenshotShortcut,
+  colorPickerShortcut,
+  colorCopyFormat,
+  onChangeColorCopyFormat,
+  onChangeKeybinds,
+  notificationsEnabled,
+  onToggleNotifications,
+  telemetryEnabled,
+  onToggleTelemetry,
+  notificationDurationMs,
+  onChangeNotificationDuration,
+  notificationFilters,
+  onChangeNotificationFilters,
+  startWithWindows,
+  startMinimized,
+  minimizeToTrayOnExit,
+  onChangeStartup,
+  clipSound,
+  clipSoundEnabled,
+  customSoundPath,
+  onToggleClipSound,
+  onChangeClipSound,
+  onPreviewClipSound,
+  onPickCustomSound,
+  theme,
+  onChangeTheme,
+  onShowSetup,
+  onRestartRecorder,
+  onResetSettings,
+}: SettingsViewProps) {
+  const [audioApps, setAudioApps] = useState<AudioAppInfo[]>([]);
+  const [hwDevices, setHwDevices] = useState<HardwareDevicesInfo>({
+    outputs: [],
+    inputs: [],
+    gpus: [],
+    monitors: [],
+  });
+  const [audioMenuOpen, setAudioMenuOpen] = useState(false);
+  const audioMenuRef = useRef<HTMLDivElement>(null);
+  const [durationMenuOpen, setDurationMenuOpen] = useState(false);
+  const durationMenuRef = useRef<HTMLDivElement>(null);
+  const [listeningFor, setListeningFor] = useState<
+    "clip" | "record" | "screenshot" | "color_picker" | null
+  >(null);
+  const [keybindError, setKeybindError] = useState<string | null>(null);
+  const [confirmReset, setConfirmReset] = useState(false);
+  const [resetting, setResetting] = useState(false);
+  const [restartingRecorder, setRestartingRecorder] = useState(false);
+  const [appInfo, setAppInfo] = useState<{
+    name: string;
+    version: string;
+    build_profile: string;
+    target_os: string;
+    target_arch: string;
+    github_repo: string;
+  } | null>(null);
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [updateResult, setUpdateResult] = useState<{
+    status: "up_to_date" | "update_available" | "unconfigured" | "error";
+    message: string;
+    downloadUrl?: string | null;
+  } | null>(null);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [notifTypesOpen, setNotifTypesOpen] = useState(false);
+  const advancedCardRef = useRef<HTMLElement>(null);
+  const clipFmtInputRef = useRef<HTMLInputElement>(null);
+  const recFmtInputRef = useRef<HTMLInputElement>(null);
+  const shotFmtInputRef = useRef<HTMLInputElement>(null);
+  const {
+    menu: tokenMenuState,
+    open: openTokenMenu,
+    close: closeTokenMenu,
+  } = useAnimatedMenu<{
+    target: "clip" | "recording" | "screenshot";
+    x: number;
+    y: number;
+    selStart: number;
+    selEnd: number;
+  }>();
+  const tokenMenu = tokenMenuState?.value ?? null;
+
+  const NAME_TOKENS = [
+    { token: "{game}", desc: "Detected game" },
+    { token: "{date}", desc: "YYYY-MM-DD" },
+    { token: "{time}", desc: "HH-MM-SS" },
+    { token: "{timestamp}", desc: "Unix epoch" },
+    { token: "{random_word}", desc: "Random word" },
+    { token: "{random_id}", desc: "Short ID" },
+    { token: "{year}", desc: "Year" },
+    { token: "{month}", desc: "Month" },
+    { token: "{day}", desc: "Day" },
+    { token: "{hour}", desc: "Hour" },
+    { token: "{minute}", desc: "Minute" },
+    { token: "{second}", desc: "Second" },
+  ];
+
+  useEffect(() => {
+    if (!tokenMenuState) return;
+    const close = () => closeTokenMenu();
+    window.addEventListener("click", close);
+    window.addEventListener("contextmenu", close);
+    return () => {
+      window.removeEventListener("click", close);
+      window.removeEventListener("contextmenu", close);
+    };
+  }, [tokenMenuState, closeTokenMenu]);
+
+  const insertToken = (token: string) => {
+    if (!tokenMenu) return;
+    const current =
+      tokenMenu.target === "clip"
+        ? clipNameFormat
+        : tokenMenu.target === "recording"
+        ? recordingNameFormat
+        : screenshotNameFormat;
+    const start = Math.min(tokenMenu.selStart, current.length);
+    const end = Math.min(tokenMenu.selEnd, current.length);
+    const updated = current.slice(0, start) + token + current.slice(end);
+    if (tokenMenu.target === "clip") {
+      onChangeNameFormats(updated, recordingNameFormat, screenshotNameFormat);
+      setTimeout(() => {
+        clipFmtInputRef.current?.focus();
+        clipFmtInputRef.current?.setSelectionRange(start + token.length, start + token.length);
+      }, 0);
+    } else if (tokenMenu.target === "recording") {
+      onChangeNameFormats(clipNameFormat, updated, screenshotNameFormat);
+      setTimeout(() => {
+        recFmtInputRef.current?.focus();
+        recFmtInputRef.current?.setSelectionRange(start + token.length, start + token.length);
+      }, 0);
+    } else {
+      onChangeNameFormats(clipNameFormat, recordingNameFormat, updated);
+      setTimeout(() => {
+        shotFmtInputRef.current?.focus();
+        shotFmtInputRef.current?.setSelectionRange(start + token.length, start + token.length);
+      }, 0);
+    }
+    closeTokenMenu();
+  };
+
+  useEffect(() => {
+    if (!listeningFor) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === "Escape") {
+        setListeningFor(null);
+        return;
+      }
+      const combo = formatKeyCombo(e);
+      if (!combo) return;
+
+      const target = listeningFor;
+      setListeningFor(null);
+      setKeybindError(null);
+
+      const nextClip = target === "clip" ? combo : clipShortcut;
+      const nextRecord = target === "record" ? combo : recordShortcut;
+      const nextScreenshot = target === "screenshot" ? combo : screenshotShortcut;
+      const nextColorPicker = target === "color_picker" ? combo : colorPickerShortcut;
+      onChangeKeybinds(nextClip, nextRecord, nextScreenshot, nextColorPicker).catch((err) => {
+        setKeybindError(String(err));
+      });
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [
+    listeningFor,
+    clipShortcut,
+    recordShortcut,
+    screenshotShortcut,
+    colorPickerShortcut,
+    onChangeKeybinds,
+  ]);
+
+  const refreshAudioApps = () => {
+    invoke<AudioAppInfo[]>("list_audio_apps")
+      .then(setAudioApps)
+      .catch(() => {});
+  };
+
+  const refreshHardwareDevices = () => {
+    invoke<HardwareDevicesInfo>("list_hardware_devices")
+      .then(setHwDevices)
+      .catch(() => {});
+  };
+
+  useEffect(() => {
+    refreshAudioApps();
+    refreshHardwareDevices();
+    invoke<{
+      name: string;
+      version: string;
+      build_profile: string;
+      target_os: string;
+      target_arch: string;
+      github_repo: string;
+    }>("get_app_info")
+      .then(setAppInfo)
+      .catch(() => {});
+  }, []);
+
+  const handleCheckForUpdates = async () => {
+    setCheckingUpdates(true);
+    setUpdateResult(null);
+    try {
+      const res = await invoke<{
+        status: string;
+        current_version: string;
+        latest_version: string | null;
+        release_url: string | null;
+        download_url: string | null;
+      }>("check_for_updates");
+      if (res.status === "update_available" && res.latest_version) {
+        setUpdateResult({
+          status: "update_available",
+          message: `Update available: ${res.latest_version} (current: v${res.current_version})`,
+          downloadUrl: res.download_url ?? res.release_url,
+        });
+      } else if (res.status === "up_to_date") {
+        setUpdateResult({
+          status: "up_to_date",
+          message: `You're up to date (v${res.current_version})`,
+        });
+      } else {
+        setUpdateResult({
+          status: "unconfigured",
+          message: "GitHub repository not configured yet (set GITHUB_REPO in lib.rs).",
+        });
+      }
+    } catch (err) {
+      setUpdateResult({
+        status: "error",
+        message: String(err),
+      });
+    } finally {
+      setCheckingUpdates(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!audioMenuOpen) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (audioMenuRef.current && !audioMenuRef.current.contains(e.target as Node)) {
+        setAudioMenuOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onMouseDown);
+    return () => window.removeEventListener("mousedown", onMouseDown);
+  }, [audioMenuOpen]);
+
+  useEffect(() => {
+    if (!durationMenuOpen) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (durationMenuRef.current && !durationMenuRef.current.contains(e.target as Node)) {
+        setDurationMenuOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onMouseDown);
+    return () => window.removeEventListener("mousedown", onMouseDown);
+  }, [durationMenuOpen]);
+
+  const encoders = report?.encoders ?? [];
+  const encoderOptions: SelectOption[] =
+    encoders.length > 0
+      ? encoders.map((enc) => ({
+          value: enc.id,
+          label: enc.label,
+          tag: enc.hardware ? "GPU" : "CPU",
+        }))
+      : [{ value: "h264_sw", label: "H.264 Software", tag: "CPU" }];
+
+  const qualityOptions: SelectOption[] = [
+    { value: "", label: "Source", tag: "Native" },
+    { value: "1440", label: "1440p" },
+    { value: "1080", label: "1080p" },
+    { value: "720", label: "720p" },
+    { value: "480", label: "480p" },
+  ];
+
+  const fpsOptions: SelectOption[] = [
+    { value: "30", label: "30 FPS" },
+    { value: "60", label: "60 FPS" },
+    { value: "120", label: "120 FPS" },
+    { value: "144", label: "144 FPS" },
+  ];
+
+  const videoQualityOptions: SelectOption[] = [
+    { value: "low", label: "Compact", tag: "Small" },
+    { value: "medium", label: "Balanced" },
+    { value: "high", label: "High", tag: "Default" },
+    { value: "ultra", label: "Ultra" },
+    { value: "studio", label: "Near-Lossless", tag: "Max" },
+    { value: "custom", label: "Custom Bitrate" },
+  ];
+
+  const audioBitrateOptions: SelectOption[] = [
+    { value: "128", label: "128 kbps" },
+    { value: "192", label: "192 kbps", tag: "Default" },
+    { value: "256", label: "256 kbps" },
+    { value: "320", label: "320 kbps", tag: "Studio" },
+  ];
+
+  const captureFramingOptions: SelectOption[] = [
+    { value: "original", label: "Original (Native)", tag: "Default" },
+    { value: "16:9_stretch", label: "Stretch to 16:9" },
+    { value: "16:9_crop", label: "Crop to 16:9" },
+    { value: "16:9_fit", label: "Fit to 16:9 (Letterbox)" },
+    { value: "9:16_crop", label: "9:16 Vertical (Crop)", tag: "Shorts" },
+    { value: "9:16_stretch", label: "Stretch to 9:16 Vertical" },
+    { value: "9:16_fit", label: "Fit to 9:16 (Letterbox)" },
+    { value: "4:3_stretch", label: "Stretch to 4:3" },
+    { value: "4:3_crop", label: "Crop to 4:3" },
+    { value: "1:1_crop", label: "1:1 Square (Crop)" },
+    { value: "1:1_stretch", label: "Stretch to 1:1 Square" },
+    { value: "21:9_crop", label: "21:9 Ultrawide (Crop)" },
+  ];
+
+  const estimatedVideoMbps = (() => {
+    if (videoQuality === "custom") return Math.max(5, Math.min(150, customBitrateMbps));
+    const presetMap: Record<string, { base: number; min: number; max: number }> = {
+      low: { base: 14, min: 6, max: 45 },
+      medium: { base: 25, min: 10, max: 70 },
+      high: { base: 45, min: 20, max: 120 },
+      ultra: { base: 70, min: 30, max: 150 },
+      studio: { base: 100, min: 45, max: 180 },
+    };
+    const p = presetMap[videoQuality] ?? presetMap.high;
+    const selectedMon = hwDevices.monitors.find(
+      (m) => String(m.index) === monitorIndex
+    ) ?? hwDevices.monitors[0];
+    const targetH = resolution ? Number(resolution) : selectedMon?.height ?? 1080;
+    const targetW = resolution
+      ? Math.round((targetH * 16) / 9)
+      : selectedMon?.width ?? 1920;
+    const resScale = (targetW * targetH) / (1920 * 1080);
+    const fpsScale = Math.min(2.5, Math.max(0.5, fps / 60));
+    const mbps = p.base * Math.max(0.55, Math.sqrt(resScale)) * Math.pow(fpsScale, 0.75);
+    return Math.round(Math.min(p.max, Math.max(p.min, mbps)));
+  })();
+
+  const estimatedClipMb = Math.max(
+    1,
+    Math.round(
+      ((estimatedVideoMbps + (audioBitrateKbps * Math.max(1, audioTracks.length)) / 1000) *
+        bufferSeconds) /
+        8
+    )
+  );
+
+  const screenshotQualityOptions: SelectOption[] = [
+    { value: "png", label: "Lossless (PNG)", tag: "Default" },
+    { value: "jpeg_95", label: "High (JPEG 95%)" },
+    { value: "jpeg_85", label: "Balanced (JPEG 85%)" },
+    { value: "jpeg_70", label: "Compact (JPEG 70%)" },
+  ];
+
+  const highlightStyleOptions: SelectOption[] = [
+    { value: "accent_rounded", label: "Rounded Accent", tag: "Default" },
+    { value: "default", label: "Classic (Notched)" },
+    { value: "rounded", label: "Rounded" },
+    { value: "box", label: "Minimal Box" },
+    { value: "dashed", label: "Dashed" },
+    { value: "accent", label: "Theme Accent" },
+    { value: "corners_only", label: "Viewfinder Corners" },
+  ];
+
+  const notificationDurationOptions: SelectOption[] = [
+    { value: "1500", label: "1.5 seconds" },
+    { value: "2000", label: "2 seconds" },
+    { value: "3000", label: "3 seconds", tag: "Default" },
+    { value: "4000", label: "4 seconds" },
+    { value: "5000", label: "5 seconds" },
+    { value: "7000", label: "7 seconds" },
+    { value: "10000", label: "10 seconds" },
+  ];
+
+  const colorFormatOptions: SelectOption[] = [
+    { value: "hex", label: "HEX (#RRGGBB)", tag: "Default" },
+    { value: "hex_lower", label: "HEX lowercase (#rrggbb)" },
+    { value: "hex_raw", label: "HEX no # (RRGGBB)" },
+    { value: "rgb", label: "RGB (rgb(r, g, b))" },
+    { value: "rgba", label: "RGBA (rgba(r, g, b, 1))" },
+    { value: "rgb_csv", label: "RGB values (r, g, b)" },
+    { value: "hsl", label: "HSL (hsl(h, s%, l%))" },
+    { value: "hsv", label: "HSV (hsv(h, s%, v%))" },
+    { value: "cmyk", label: "CMYK (cmyk(c%, m%, y%, k%))" },
+    { value: "decimal", label: "Decimal (24-bit integer)" },
+  ];
+
+  const soundOptions: SelectOption[] = [
+    { value: "chime", label: "Chime", tag: "Default" },
+    { value: "snap", label: "Crisp Snap" },
+    { value: "blip", label: "Double Blip" },
+    { value: "pop", label: "Soft Pop" },
+    { value: "sparkle", label: "Sparkle" },
+    { value: "ping", label: "Glass Ping" },
+    { value: "shutter", label: "Camera Shutter" },
+    { value: "retro", label: "Retro Coin" },
+    { value: "chord", label: "Warm Chord" },
+    { value: "custom", label: "Custom File" },
+  ];
+
+  const outputDeviceOptions: SelectOption[] = [
+    { value: "", label: "Default Output", tag: "Auto" },
+    ...hwDevices.outputs.map((d) => ({ value: d, label: d })),
+  ];
+
+  const micDeviceOptions: SelectOption[] = [
+    { value: "", label: "Default Microphone", tag: "Auto" },
+    ...hwDevices.inputs.map((d) => ({ value: d, label: d })),
+  ];
+
+  const gpuOptions: SelectOption[] = [
+    { value: "", label: "Auto (Primary GPU)", tag: "Auto" },
+    ...hwDevices.gpus.map((g) => ({ value: String(g.index), label: g.name })),
+  ];
+
+  const monitorOptions: SelectOption[] = [
+    { value: "", label: "Primary Display", tag: "Auto" },
+    ...hwDevices.monitors.map((m) => ({
+      value: String(m.index),
+      label:
+        m.width > 0 && m.height > 0
+          ? `Display ${m.index} (${m.width}×${m.height})`
+          : `Display ${m.index} (${m.name})`,
+    })),
+  ];
+
+  const durationPresets = [10, 15, 30, 60, 120, 180, 300];
+
+  const toggleAudioTrack = (track: AudioTrackInput) => {
+    const exists = audioTracks.some((t) => t.id === track.id);
+    if (exists) {
+      onChangeAudioTracks(audioTracks.filter((t) => t.id !== track.id));
+    } else {
+      onChangeAudioTracks([...audioTracks, track]);
+    }
+  };
+
+  const audioSummaryLabel =
+    audioTracks.length === 0
+      ? "Muted"
+      : audioTracks.length === 1
+      ? audioTracks[0].label
+      : `${audioTracks.length} Tracks`;
+
+  const availableAudioSources: {
+    group: string;
+    items: (AudioTrackInput & { tag?: string })[];
+  }[] = [
+    {
+      group: "System & Game",
+      items: [
+        { id: "__desktop__", label: "Desktop Audio", tag: "Default" },
+        { id: "__game__", label: "Game Audio", tag: "Game" },
+        { id: "__mic__", label: "Microphone", tag: "Mic" },
+      ],
+    },
+    ...(audioApps.length > 0
+      ? [
+          {
+            group: "Applications (Separated)",
+            items: audioApps.map((app) => ({
+              id: app.id,
+              label: app.name,
+              tag: "App",
+            })),
+          },
+        ]
+      : []),
+    ...(hwDevices.inputs.length > 0
+      ? [
+          {
+            group: "Input Devices",
+            items: hwDevices.inputs.map((dev) => ({
+              id: `mic:${dev}`,
+              label: dev,
+              tag: "Mic",
+            })),
+          },
+        ]
+      : []),
+  ];
+
+  return (
+    <div className="settings-page">
+      <div className="stub-header">
+        <h2>Settings</h2>
+        <p>Configure video encoding, replay duration, separated audio tracks, and shortcuts.</p>
+      </div>
+
+      <section className="settings-card">
+        <div className="settings-card-title">
+          <Sliders size={15} />
+          <span>Capture &amp; Audio</span>
+          {isRecording && (
+            <span className="settings-lock-note">Stop recording to edit</span>
+          )}
+        </div>
+
+        <div className="capture-options settings-options-grid">
+          <CustomSelect
+            label="Encoder"
+            value={selectedEncoder}
+            options={encoderOptions}
+            onChange={onChangeEncoder}
+            disabled={isRecording}
+          />
+          <CustomSelect
+            label="Resolution"
+            value={resolution}
+            options={qualityOptions}
+            onChange={onChangeResolution}
+            disabled={isRecording}
+          />
+          <CustomSelect
+            label="Aspect / Framing"
+            value={captureFraming}
+            options={captureFramingOptions}
+            onChange={onChangeCaptureFraming}
+            disabled={isRecording}
+          />
+          <CustomSelect
+            label="FPS"
+            value={String(fps)}
+            options={fpsOptions}
+            onChange={(v) => onChangeFps(Number(v))}
+            disabled={isRecording}
+          />
+          <CustomSelect
+            label="Video Quality"
+            value={videoQuality}
+            options={videoQualityOptions}
+            onChange={onChangeVideoQuality}
+            disabled={isRecording}
+          />
+          {videoQuality === "custom" && (
+            <div className="duration-slider-control">
+              <span className="custom-select-label">Target Bitrate</span>
+              <div className="custom-select-control">
+                <div className="duration-slider-pill">
+                  <input
+                    type="range"
+                    min={5}
+                    max={150}
+                    step={5}
+                    value={customBitrateMbps}
+                    disabled={isRecording}
+                    className="duration-slider"
+                    onChange={(e) => onChangeCustomBitrateMbps(Number(e.target.value))}
+                  />
+                  <span className="duration-slider-value">{customBitrateMbps} Mbps</span>
+                </div>
+              </div>
+            </div>
+          )}
+          <CustomSelect
+            label="Audio Bitrate"
+            value={String(audioBitrateKbps)}
+            options={audioBitrateOptions}
+            onChange={(v) => onChangeAudioBitrateKbps(Number(v))}
+            disabled={isRecording}
+          />
+
+          <div className="duration-slider-control" ref={durationMenuRef}>
+            <span className="custom-select-label">Duration</span>
+            <div className="custom-select-control">
+              <div className="duration-slider-pill">
+                <input
+                  type="range"
+                  min={10}
+                  max={300}
+                  step={5}
+                  value={bufferSeconds}
+                  disabled={isRecording}
+                  className="duration-slider"
+                  onChange={(e) => onChangeBufferSeconds(Number(e.target.value))}
+                />
+                <span className="duration-slider-value">
+                  {formatBufferDuration(bufferSeconds)}
+                </span>
+                <button
+                  type="button"
+                  className={`duration-chevron-btn ${durationMenuOpen ? "is-open" : ""}`}
+                  disabled={isRecording}
+                  aria-label="Duration presets"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (!isRecording) setDurationMenuOpen((v) => !v);
+                  }}
+                >
+                  <ChevronDown size={13} className="custom-select-chevron" />
+                </button>
+              </div>
+
+              {durationMenuOpen && (
+                <div className="custom-select-menu duration-presets-menu" role="listbox">
+                  {durationPresets.map((secs) => {
+                    const isSelected = bufferSeconds === secs;
+                    return (
+                      <button
+                        key={secs}
+                        type="button"
+                        role="option"
+                        aria-selected={isSelected}
+                        className={`custom-select-option ${
+                          isSelected ? "is-selected" : ""
+                        }`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onChangeBufferSeconds(secs);
+                          setDurationMenuOpen(false);
+                        }}
+                      >
+                        <span className="option-check">
+                          {isSelected && <Check size={12} strokeWidth={2.5} />}
+                        </span>
+                        <span className="option-label">
+                          {formatBufferDuration(secs)}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="custom-select" ref={audioMenuRef}>
+            <span className="custom-select-label">Audio Tracks</span>
+            <div className="custom-select-control">
+              <button
+                type="button"
+                className={`custom-select-trigger ${audioMenuOpen ? "is-open" : ""}`}
+                disabled={isRecording}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (isRecording) return;
+                  if (!audioMenuOpen) refreshAudioApps();
+                  setAudioMenuOpen((v) => !v);
+                }}
+              >
+                <AudioLines size={12} />
+                <span className="custom-select-value">{audioSummaryLabel}</span>
+                {audioTracks.length > 1 && (
+                  <span className="select-tag">{audioTracks.length}</span>
+                )}
+                <ChevronDown size={13} className="custom-select-chevron" />
+              </button>
+
+              {audioMenuOpen && (
+                <div className="custom-select-menu audio-tracks-menu">
+                  {availableAudioSources.map((grp) => (
+                    <div key={grp.group} className="audio-group">
+                      <div className="audio-group-label">{grp.group}</div>
+                      {grp.items.map((item) => {
+                        const checked = audioTracks.some((t) => t.id === item.id);
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            className={`custom-select-option ${
+                              checked ? "is-selected" : ""
+                            }`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              toggleAudioTrack({
+                                id: item.id,
+                                label: item.label,
+                              });
+                            }}
+                          >
+                            <span
+                              className={`option-checkbox ${
+                                checked ? "is-checked" : ""
+                              }`}
+                            >
+                              {checked && <Check size={11} strokeWidth={3} />}
+                            </span>
+                            <span className="option-label">{item.label}</span>
+                            {item.tag && (
+                              <span className="select-tag">{item.tag}</span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+        <div className="capture-quality-summary">
+          <span>
+            Target video bitrate: <strong>~{estimatedVideoMbps} Mbps</strong>
+          </span>
+          <span className="capture-quality-dot">•</span>
+          <span>
+            Audio: <strong>{audioBitrateKbps} kbps</strong>
+          </span>
+          <span className="capture-quality-dot">•</span>
+          <span>
+            Est. {formatBufferDuration(bufferSeconds)} clip:{" "}
+            <strong>
+              {estimatedClipMb >= 1024
+                ? `~${(estimatedClipMb / 1024).toFixed(2)} GB`
+                : `~${estimatedClipMb} MB`}
+            </strong>
+          </span>
+        </div>
+      </section>
+
+      <section className="settings-card">
+        <div className="settings-card-title">
+          <Cpu size={15} />
+          <span>Devices &amp; Hardware</span>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            style={{ marginLeft: "auto" }}
+            disabled={isRecording}
+            onClick={refreshHardwareDevices}
+            title="Re-scan connected audio devices, GPUs, and displays"
+          >
+            <RefreshCw size={12} /> Refresh
+          </button>
+        </div>
+
+        <div className="capture-options settings-options-grid">
+          <CustomSelect
+            label="Audio Output"
+            value={outputDevice}
+            options={outputDeviceOptions}
+            onChange={onChangeOutputDevice}
+            disabled={isRecording}
+          />
+          <CustomSelect
+            label="Mic Input"
+            value={micDevice}
+            options={micDeviceOptions}
+            onChange={onChangeMicDevice}
+            disabled={isRecording}
+          />
+          <CustomSelect
+            label="Capture GPU"
+            value={gpuIndex}
+            options={gpuOptions}
+            onChange={onChangeGpuIndex}
+            disabled={isRecording}
+          />
+          <CustomSelect
+            label="Display"
+            value={monitorIndex}
+            options={monitorOptions}
+            onChange={onChangeMonitorIndex}
+            disabled={isRecording}
+          />
+        </div>
+      </section>
+
+      <section className="settings-card">
+        <div className="settings-card-title">
+          <HardDrive size={15} />
+          <span>Storage</span>
+        </div>
+        <div className="keybinds-list">
+          <div className="keybind-row">
+            <div style={{ minWidth: 0 }}>
+              <div className="keybind-name">Clips Storage Folder</div>
+              <div className="keybind-desc storage-path-inline" title={report?.clips_dir ?? ""}>
+                {report?.clips_dir ?? "Loading..."}
+              </div>
+            </div>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              disabled={checking || downloading}
+              onClick={onChangeClipsDir}
+            >
+              <FolderOpen size={13} /> Change Folder
+            </button>
+          </div>
+          <div className="keybind-row">
+            <div style={{ minWidth: 0 }}>
+              <div className="keybind-name">Screenshots Storage Folder</div>
+              <div className="keybind-desc storage-path-inline" title={screenshotsDir || ""}>
+                {screenshotsDir || (report?.clips_dir ? `${report.clips_dir}\\Screenshots` : "Loading...")}
+              </div>
+            </div>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              disabled={checking || downloading}
+              onClick={onChangeScreenshotsDir}
+            >
+              <FolderOpen size={13} /> Change Folder
+            </button>
+          </div>
+          <div className="keybind-row">
+            <div>
+              <div className="keybind-name">Clip Name Format</div>
+              <div className="keybind-desc">
+                Right-click the input to insert variables like <code>{"{game}"}</code> or <code>{"{random_word}"}</code>
+              </div>
+            </div>
+            <input
+              ref={clipFmtInputRef}
+              type="text"
+              className="name-format-input"
+              value={clipNameFormat}
+              placeholder="Clip_{date}_{time}"
+              onChange={(e) =>
+                onChangeNameFormats(e.target.value, recordingNameFormat, screenshotNameFormat)
+              }
+              onContextMenu={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                const el = e.currentTarget;
+                const menuW = 244;
+                const menuH = 340;
+                openTokenMenu({
+                  target: "clip",
+                  x: Math.min(e.clientX, window.innerWidth - menuW - 10),
+                  y: Math.min(e.clientY, window.innerHeight - menuH - 10),
+                  selStart: el.selectionStart ?? clipNameFormat.length,
+                  selEnd: el.selectionEnd ?? clipNameFormat.length,
+                });
+              }}
+            />
+          </div>
+          <div className="keybind-row">
+            <div>
+              <div className="keybind-name">Recording Name Format</div>
+              <div className="keybind-desc">
+                Right-click the input to insert variables for full-screen recordings
+              </div>
+            </div>
+            <input
+              ref={recFmtInputRef}
+              type="text"
+              className="name-format-input"
+              value={recordingNameFormat}
+              placeholder="Recording_{date}_{time}"
+              onChange={(e) =>
+                onChangeNameFormats(clipNameFormat, e.target.value, screenshotNameFormat)
+              }
+              onContextMenu={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                const el = e.currentTarget;
+                const menuW = 244;
+                const menuH = 340;
+                openTokenMenu({
+                  target: "recording",
+                  x: Math.min(e.clientX, window.innerWidth - menuW - 10),
+                  y: Math.min(e.clientY, window.innerHeight - menuH - 10),
+                  selStart: el.selectionStart ?? recordingNameFormat.length,
+                  selEnd: el.selectionEnd ?? recordingNameFormat.length,
+                });
+              }}
+            />
+          </div>
+          <div className="keybind-row">
+            <div>
+              <div className="keybind-name">Screenshot Name Format</div>
+              <div className="keybind-desc">
+                Right-click the input to insert variables for saved screenshots
+              </div>
+            </div>
+            <input
+              ref={shotFmtInputRef}
+              type="text"
+              className="name-format-input"
+              value={screenshotNameFormat}
+              placeholder="Screenshot_{date}_{time}"
+              onChange={(e) =>
+                onChangeNameFormats(clipNameFormat, recordingNameFormat, e.target.value)
+              }
+              onContextMenu={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                const el = e.currentTarget;
+                const menuW = 244;
+                const menuH = 340;
+                openTokenMenu({
+                  target: "screenshot",
+                  x: Math.min(e.clientX, window.innerWidth - menuW - 10),
+                  y: Math.min(e.clientY, window.innerHeight - menuH - 10),
+                  selStart: el.selectionStart ?? screenshotNameFormat.length,
+                  selEnd: el.selectionEnd ?? screenshotNameFormat.length,
+                });
+              }}
+            />
+          </div>
+        </div>
+      </section>
+
+      <section className="settings-card">
+        <div className="settings-card-title">
+          <Camera size={15} />
+          <span>Screenshots</span>
+        </div>
+        <div className="keybinds-list">
+          <div className="keybind-row">
+            <div>
+              <div className="keybind-name">Copy to Clipboard</div>
+              <div className="keybind-desc">
+                Automatically copy captured screenshots to your clipboard
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={screenshotCopyToClipboard}
+              className={`toggle-switch ${screenshotCopyToClipboard ? "is-on" : ""}`}
+              onClick={() =>
+                onChangeScreenshotSettings(
+                  !screenshotCopyToClipboard,
+                  screenshotSaveToStorage,
+                  screenshotShowPreview,
+                  screenshotQuality,
+                  screenshotHighlightStyle
+                )
+              }
+            >
+              <span className="toggle-thumb" />
+            </button>
+          </div>
+          <div className="keybind-row">
+            <div>
+              <div className="keybind-name">Save to Storage</div>
+              <div className="keybind-desc">
+                Save captured screenshots as PNG files in your screenshots folder
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={screenshotSaveToStorage}
+              className={`toggle-switch ${screenshotSaveToStorage ? "is-on" : ""}`}
+              onClick={() =>
+                onChangeScreenshotSettings(
+                  screenshotCopyToClipboard,
+                  !screenshotSaveToStorage,
+                  screenshotShowPreview,
+                  screenshotQuality,
+                  screenshotHighlightStyle
+                )
+              }
+            >
+              <span className="toggle-thumb" />
+            </button>
+          </div>
+          <div className="keybind-row">
+            <div>
+              <div className="keybind-name">Show Screenshot Preview After Save</div>
+              <div className="keybind-desc">
+                Display a small preview of the saved screenshot at the bottom of the overlay notification
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={screenshotShowPreview}
+              className={`toggle-switch ${screenshotShowPreview ? "is-on" : ""}`}
+              onClick={() =>
+                onChangeScreenshotSettings(
+                  screenshotCopyToClipboard,
+                  screenshotSaveToStorage,
+                  !screenshotShowPreview,
+                  screenshotQuality,
+                  screenshotHighlightStyle
+                )
+              }
+            >
+              <span className="toggle-thumb" />
+            </button>
+          </div>
+          <div className="keybind-row">
+            <div>
+              <div className="keybind-name">Screenshot Quality</div>
+              <div className="keybind-desc">
+                Choose between lossless PNG or smaller JPEG files when saving to storage
+              </div>
+            </div>
+            <CustomSelect
+              label=""
+              value={screenshotQuality}
+              options={screenshotQualityOptions}
+              onChange={(val) =>
+                onChangeScreenshotSettings(
+                  screenshotCopyToClipboard,
+                  screenshotSaveToStorage,
+                  screenshotShowPreview,
+                  val,
+                  screenshotHighlightStyle
+                )
+              }
+              disabled={!screenshotSaveToStorage}
+            />
+          </div>
+          <div className="keybind-row">
+            <div>
+              <div className="keybind-name">Selection Box Style</div>
+              <div className="keybind-desc">
+                Customize the outline style of the screenshot drag highlighter
+              </div>
+            </div>
+            <CustomSelect
+              label=""
+              value={screenshotHighlightStyle}
+              options={highlightStyleOptions}
+              onChange={(val) =>
+                onChangeScreenshotSettings(
+                  screenshotCopyToClipboard,
+                  screenshotSaveToStorage,
+                  screenshotShowPreview,
+                  screenshotQuality,
+                  val
+                )
+              }
+            />
+          </div>
+          <div className="keybind-row">
+            <div>
+              <div className="keybind-name">Color Picker Copy Format</div>
+              <div className="keybind-desc">
+                Choose the format copied to your clipboard when picking a pixel color
+              </div>
+            </div>
+            <CustomSelect
+              label=""
+              value={colorCopyFormat}
+              options={colorFormatOptions}
+              onChange={onChangeColorCopyFormat}
+            />
+          </div>
+        </div>
+      </section>
+
+      <section className="settings-card">
+        <div className="settings-card-title">
+          <Keyboard size={15} />
+          <span>Global Keybinds</span>
+          <span className="settings-lock-note">Click a keybind to change</span>
+        </div>
+        <div className="keybinds-list">
+          <div className="keybind-row">
+            <div>
+              <div className="keybind-name">Save Instant Replay</div>
+              <div className="keybind-desc">Saves the last {formatBufferDuration(bufferSeconds)} when clipping is active</div>
+            </div>
+            <button
+              type="button"
+              className={`keybind-btn ${listeningFor === "clip" ? "is-listening" : ""}`}
+              onClick={() => {
+                setKeybindError(null);
+                setListeningFor((v) => (v === "clip" ? null : "clip"));
+              }}
+            >
+              {listeningFor === "clip" ? "Press keys..." : clipShortcut}
+            </button>
+          </div>
+          <div className="keybind-row">
+            <div>
+              <div className="keybind-name">Record (Start / Stop)</div>
+              <div className="keybind-desc">Starts or stops full-screen capture on your primary monitor</div>
+            </div>
+            <button
+              type="button"
+              className={`keybind-btn ${listeningFor === "record" ? "is-listening" : ""}`}
+              onClick={() => {
+                setKeybindError(null);
+                setListeningFor((v) => (v === "record" ? null : "record"));
+              }}
+            >
+              {listeningFor === "record" ? "Press keys..." : recordShortcut}
+            </button>
+          </div>
+          <div className="keybind-row">
+            <div>
+              <div className="keybind-name">Take Screenshot</div>
+              <div className="keybind-desc">Freezes the screen and lets you drag to capture a region</div>
+            </div>
+            <button
+              type="button"
+              className={`keybind-btn ${listeningFor === "screenshot" ? "is-listening" : ""}`}
+              onClick={() => {
+                setKeybindError(null);
+                setListeningFor((v) => (v === "screenshot" ? null : "screenshot"));
+              }}
+            >
+              {listeningFor === "screenshot" ? "Press keys..." : screenshotShortcut}
+            </button>
+          </div>
+          <div className="keybind-row">
+            <div>
+              <div className="keybind-name">Color Picker</div>
+              <div className="keybind-desc">Freezes the screen with a magnifying glass to pick &amp; copy any color</div>
+            </div>
+            <button
+              type="button"
+              className={`keybind-btn ${listeningFor === "color_picker" ? "is-listening" : ""}`}
+              onClick={() => {
+                setKeybindError(null);
+                setListeningFor((v) => (v === "color_picker" ? null : "color_picker"));
+              }}
+            >
+              {listeningFor === "color_picker" ? "Press keys..." : colorPickerShortcut}
+            </button>
+          </div>
+        </div>
+        {keybindError && <div className="error-inline">{keybindError}</div>}
+      </section>
+
+      <section className="settings-card">
+        <div className="settings-card-title">
+          <Palette size={15} />
+          <span>Appearance &amp; Theme</span>
+        </div>
+        <div className="theme-grid">
+          {THEME_OPTIONS.map((t) => {
+            const active = theme === t.id;
+            return (
+              <button
+                key={t.id}
+                type="button"
+                className={`theme-card ${active ? "is-active" : ""}`}
+                onClick={() => onChangeTheme(t.id)}
+              >
+                <span className="theme-swatch" style={{ background: t.bg }}>
+                  <span
+                    className="theme-swatch-dot"
+                    style={{ background: t.accent }}
+                  />
+                </span>
+                <span>{t.name}</span>
+                {active && <Check size={14} className="theme-card-check" />}
+              </button>
+            );
+          })}
+        </div>
+      </section>
+
+      <section className="settings-card">
+        <div className="settings-card-title">
+          <Bell size={15} />
+          <span>Notifications</span>
+        </div>
+        <div className="keybinds-list">
+          <div className="keybind-row">
+            <div>
+              <div className="keybind-name">Screen Overlay Notifications</div>
+              <div className="keybind-desc">
+                Show a top-right overlay toast over everything when a clip is saved or recording starts/stops
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={notificationsEnabled}
+              className={`toggle-switch ${notificationsEnabled ? "is-on" : ""}`}
+              onClick={() => onToggleNotifications(!notificationsEnabled)}
+            >
+              <span className="toggle-thumb" />
+            </button>
+          </div>
+
+          <div className="keybind-row">
+            <div>
+              <div className="keybind-name">Notification Duration</div>
+              <div className="keybind-desc">
+                How long both in-app and screen overlay notifications stay visible
+              </div>
+            </div>
+            <CustomSelect
+              label=""
+              value={String(notificationDurationMs)}
+              options={notificationDurationOptions}
+              onChange={(val) => onChangeNotificationDuration(Number(val))}
+            />
+          </div>
+
+          <div className="notif-types-drawer">
+            <button
+              type="button"
+              className="notif-types-toggle"
+              onClick={() => setNotifTypesOpen((v) => !v)}
+              aria-expanded={notifTypesOpen}
+            >
+              <div>
+                <div className="keybind-name">Notification Types</div>
+                <div className="keybind-desc">
+                  Choose which overlay and in-app notifications are shown
+                </div>
+              </div>
+              <div className="notif-types-right">
+                <span className="select-tag">
+                  {Object.values(notificationFilters).filter(Boolean).length}/
+                  {Object.values(notificationFilters).length} active
+                </span>
+                <ChevronDown
+                  size={15}
+                  className={`custom-select-chevron ${notifTypesOpen ? "is-open" : ""}`}
+                />
+              </div>
+            </button>
+            <div
+              className={`advanced-collapse ${notifTypesOpen ? "is-open" : ""}`}
+              aria-hidden={!notifTypesOpen}
+            >
+              <div className="advanced-collapse-inner">
+                <div className="notif-types-list">
+                  {(
+                    [
+                      {
+                        key: "clip_saved",
+                        label: "Clip Saved",
+                        desc: "Notify when saving or finishing an instant replay clip",
+                      },
+                      {
+                        key: "recording",
+                        label: "Recording Start / Stop",
+                        desc: "Notify when full-screen recording starts or stops",
+                      },
+                      {
+                        key: "clipping_status",
+                        label: "Clipping Start / Stop",
+                        desc: "Notify when background clipping starts, stops, or restarts",
+                      },
+                      {
+                        key: "screenshot",
+                        label: "Screenshot Taken",
+                        desc: "Notify when a screenshot is saved or copied to clipboard",
+                      },
+                      {
+                        key: "color_picker",
+                        label: "Color Picker",
+                        desc: "Notify when a picked pixel color is copied",
+                      },
+                      {
+                        key: "startup",
+                        label: "Startup Minimized",
+                        desc: "Notify when Moment launches minimized to the system tray",
+                      },
+                      {
+                        key: "errors",
+                        label: "Errors & Warnings",
+                        desc: "Notify when a capture, shortcut, or save error occurs",
+                      },
+                    ] as const
+                  ).map((item) => {
+                    const enabled = notificationFilters[item.key];
+                    return (
+                      <div key={item.key} className="notif-type-row">
+                        <div>
+                          <div className="keybind-name">{item.label}</div>
+                          <div className="keybind-desc">{item.desc}</div>
+                        </div>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={enabled}
+                          className={`toggle-switch ${enabled ? "is-on" : ""}`}
+                          onClick={() =>
+                            onChangeNotificationFilters({
+                              ...notificationFilters,
+                              [item.key]: !enabled,
+                            })
+                          }
+                        >
+                          <span className="toggle-thumb" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="keybind-row">
+            <div>
+              <div className="keybind-name">Clip Sound</div>
+              <div className="keybind-desc">
+                Play a sound effect whenever a replay clip is saved
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={clipSoundEnabled}
+              className={`toggle-switch ${clipSoundEnabled ? "is-on" : ""}`}
+              onClick={() => onToggleClipSound(!clipSoundEnabled)}
+            >
+              <span className="toggle-thumb" />
+            </button>
+          </div>
+
+          <div className="keybind-row">
+            <div>
+              <div className="keybind-name">Clip Sound Effect</div>
+              <div className="keybind-desc">
+                {clipSound === "custom" && customSoundPath
+                  ? `Custom: ${customSoundPath.split(/[\\/]/).pop()}`
+                  : "Choose which sound plays when a clip is saved"}
+              </div>
+            </div>
+            <div className="sound-controls">
+              <CustomSelect
+                label=""
+                value={clipSound}
+                options={soundOptions}
+                onChange={onChangeClipSound}
+                disabled={!clipSoundEnabled}
+              />
+              {clipSound === "custom" && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={onPickCustomSound}
+                  disabled={!clipSoundEnabled}
+                  title="Choose custom audio file"
+                >
+                  <FolderOpen size={13} /> Browse
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={!clipSoundEnabled}
+                onClick={onPreviewClipSound}
+                title="Preview clip sound"
+              >
+                <Volume2 size={13} />
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section className="settings-card">
+        <div className="settings-card-title">
+          <Power size={15} />
+          <span>Startup</span>
+        </div>
+        <div className="keybinds-list">
+          <div className="keybind-row">
+            <div>
+              <div className="keybind-name">Start with Windows</div>
+              <div className="keybind-desc">
+                Launch Moment automatically when you sign in to Windows
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={startWithWindows}
+              className={`toggle-switch ${startWithWindows ? "is-on" : ""}`}
+              onClick={() =>
+                onChangeStartup(!startWithWindows, startMinimized, minimizeToTrayOnExit)
+              }
+            >
+              <span className="toggle-thumb" />
+            </button>
+          </div>
+          <div className="keybind-row">
+            <div>
+              <div className="keybind-name">Start Minimized to Tray</div>
+              <div className="keybind-desc">
+                Start hidden in the system tray with clipping running in the background
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={startMinimized}
+              className={`toggle-switch ${startMinimized ? "is-on" : ""}`}
+              onClick={() =>
+                onChangeStartup(startWithWindows, !startMinimized, minimizeToTrayOnExit)
+              }
+            >
+              <span className="toggle-thumb" />
+            </button>
+          </div>
+          <div className="keybind-row">
+            <div>
+              <div className="keybind-name">Minimize to Tray on Exit</div>
+              <div className="keybind-desc">
+                Hide Moment to the system tray when closing the window so clipping stays active
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={minimizeToTrayOnExit}
+              className={`toggle-switch ${minimizeToTrayOnExit ? "is-on" : ""}`}
+              onClick={() =>
+                onChangeStartup(startWithWindows, startMinimized, !minimizeToTrayOnExit)
+              }
+            >
+              <span className="toggle-thumb" />
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <section className="settings-card advanced-card" ref={advancedCardRef}>
+        <button
+          type="button"
+          className="advanced-toggle-btn"
+          onClick={() => {
+            const next = !advancedOpen;
+            setAdvancedOpen(next);
+            if (next) {
+              setTimeout(() => {
+                advancedCardRef.current?.scrollIntoView({
+                  behavior: "smooth",
+                  block: "center",
+                });
+              }, 200);
+            }
+          }}
+          aria-expanded={advancedOpen}
+        >
+          <span className="settings-card-title" style={{ margin: 0 }}>
+            <ShieldCheck size={15} />
+            <span>Advanced Settings</span>
+            {report && !report.all_required_ready && (
+              <span className="nav-dot" title="Setup attention needed" />
+            )}
+          </span>
+          <ChevronDown
+            size={15}
+            className={`custom-select-chevron ${advancedOpen ? "is-open" : ""}`}
+          />
+        </button>
+        <div
+          className={`advanced-collapse ${advancedOpen ? "is-open" : ""}`}
+          aria-hidden={!advancedOpen}
+        >
+          <div className="advanced-collapse-inner">
+            <div className="advanced-content">
+              <div className="keybinds-list" style={{ marginBottom: 14 }}>
+                <div className="keybind-row">
+                  <div>
+                    <div className="keybind-name">Restart Recorder</div>
+                    <div className="keybind-desc">
+                      Stop and re-initialize the capture engine with your current settings
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={restartingRecorder}
+                    onClick={async () => {
+                      setRestartingRecorder(true);
+                      try {
+                        await onRestartRecorder();
+                      } finally {
+                        setRestartingRecorder(false);
+                      }
+                    }}
+                  >
+                    <RefreshCw size={13} className={restartingRecorder ? "spin" : ""} />{" "}
+                    {restartingRecorder ? "Restarting..." : "Restart Recorder"}
+                  </button>
+                </div>
+              </div>
+              <SetupScreen
+                report={report}
+                checking={checking}
+                downloading={downloading}
+                installError={installError}
+                onRecheck={onRecheck}
+                onDownloadFfmpeg={onDownloadFfmpeg}
+                onUninstallDependencies={onUninstallDependencies}
+                onSetCustomDir={onSetCustomDir}
+                onChangeClipsDir={onChangeClipsDir}
+                onContinue={onContinue}
+                isModalOrTab
+              />
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section className="settings-card">
+        <div className="settings-card-title">
+          <RotateCcw size={15} />
+          <span>Setup &amp; Reset</span>
+        </div>
+        <div className="keybinds-list">
+          <div className="keybind-row">
+            <div>
+              <div className="keybind-name">Show Setup</div>
+              <div className="keybind-desc">
+                Open the initial setup &amp; dependency check screen
+              </div>
+            </div>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={onShowSetup}
+            >
+              <ShieldCheck size={13} /> Show Setup
+            </button>
+          </div>
+          <div className="keybind-row">
+            <div>
+              <div className="keybind-name">Factory Reset Settings</div>
+              <div className="keybind-desc">
+                Restore capture quality, audio tracks, keybinds, notifications, sounds, and startup options to defaults (your clips are kept)
+              </div>
+            </div>
+            <div className="sound-controls">
+              {confirmReset ? (
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={resetting}
+                    onClick={() => setConfirmReset(false)}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-danger btn-sm"
+                    disabled={isRecording || resetting}
+                    onClick={async () => {
+                      setResetting(true);
+                      try {
+                        await onResetSettings();
+                      } finally {
+                        setResetting(false);
+                        setConfirmReset(false);
+                      }
+                    }}
+                  >
+                    {resetting ? "Resetting..." : "Confirm Reset"}
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-danger btn-sm"
+                  disabled={isRecording}
+                  onClick={() => setConfirmReset(true)}
+                >
+                  <RotateCcw size={13} /> Reset to Defaults
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section className="settings-card">
+        <div className="settings-card-title">
+          <ShieldCheck size={15} />
+          <span>Privacy &amp; Telemetry</span>
+        </div>
+        <div className="keybinds-list">
+          <div className="keybind-row">
+            <div>
+              <div className="keybind-name">Error Telemetry</div>
+              <div className="keybind-desc">
+                Send minimal anonymous error reports to help fix bugs and crashes
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={telemetryEnabled}
+              className={`toggle-switch ${telemetryEnabled ? "is-on" : ""}`}
+              onClick={() => onToggleTelemetry(!telemetryEnabled)}
+            >
+              <span className="toggle-thumb" />
+            </button>
+          </div>
+        </div>
+        <div className="telemetry-info-box">
+          <div className="telemetry-info-title">What is collected?</div>
+          <p className="telemetry-info-note">
+            Only these 3 fields are ever included when telemetry is enabled:
+          </p>
+          <ul className="telemetry-fields-list">
+            <li>
+              <code>build_version</code> — App version and build profile (e.g.{" "}
+              {appInfo ? `v${appInfo.version} ${appInfo.build_profile}` : "v0.1.0"})
+            </li>
+            <li>
+              <code>error_origin</code> — The feature or module where an error occurred
+            </li>
+            <li>
+              <code>error</code> — The error message text
+            </li>
+          </ul>
+          <p className="telemetry-info-footnote">
+            No clips, screenshots, file paths, audio, IP addresses, or personal data are ever collected.
+          </p>
+        </div>
+      </section>
+
+      <section className="settings-card">
+        <div className="settings-card-title">
+          <Info size={15} />
+          <span>About &amp; Updates</span>
+        </div>
+        <div className="keybinds-list">
+          <div className="keybind-row">
+            <div>
+              <div className="keybind-name">
+                {appInfo ? `${appInfo.name} v${appInfo.version}` : "Moment"}
+              </div>
+              <div className="keybind-desc">
+                {appInfo
+                  ? `${appInfo.build_profile} build • ${appInfo.target_os} (${appInfo.target_arch})${
+                      appInfo.github_repo ? ` • ${appInfo.github_repo}` : ""
+                    }`
+                  : "Loading build information..."}
+              </div>
+              {updateResult && (
+                <div
+                  className="keybind-desc"
+                  style={{
+                    marginTop: 4,
+                    color:
+                      updateResult.status === "error"
+                        ? "#fca5a5"
+                        : updateResult.status === "update_available"
+                        ? "var(--accent)"
+                        : "var(--text)",
+                  }}
+                >
+                  {updateResult.message}
+                </div>
+              )}
+            </div>
+            <div className="sound-controls">
+              {updateResult?.status === "update_available" && updateResult.downloadUrl && (
+                <button
+                  type="button"
+                  className="btn btn-accent btn-sm"
+                  onClick={() => {
+                    invoke("open_external_url", { url: updateResult.downloadUrl }).catch(() => {});
+                  }}
+                >
+                  <Download size={13} /> Download Update
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={checkingUpdates}
+                onClick={handleCheckForUpdates}
+              >
+                <RefreshCw size={13} className={checkingUpdates ? "spin" : ""} />{" "}
+                {checkingUpdates ? "Checking..." : "Check for Updates"}
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {tokenMenuState && (
+        <div
+          key={tokenMenuState.key}
+          className={`context-menu token-context-menu ${tokenMenuState.closing ? "is-closing" : ""}`}
+          style={{ left: tokenMenuState.value.x, top: tokenMenuState.value.y }}
+          onClick={(e) => e.stopPropagation()}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+          }}
+        >
+          <div className="token-menu-header">Insert Variable</div>
+          {NAME_TOKENS.map((item) => (
+            <button
+              key={item.token}
+              type="button"
+              className="context-item"
+              onClick={() => insertToken(item.token)}
+            >
+              <code className="token-code">{item.token}</code>
+              <span className="token-desc">{item.desc}</span>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+});

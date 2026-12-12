@@ -1,0 +1,1693 @@
+mod clips;
+mod color_convert;
+mod config;
+mod desktop_audio;
+mod env_check;
+mod library;
+mod mf_recorder;
+mod overlay;
+mod recorder;
+mod screenshots;
+mod sound;
+mod telemetry;
+mod wgc_capture;
+
+use config::{
+    CaptureSettings, NotificationFilters, load_capture_settings, load_config,
+    save_capture_settings_to_disk, save_config,
+};
+use recorder::{
+    RecorderMode, RecorderState, save_replay_clip_inner, start_recording_inner,
+    start_replay_buffer_inner, stop_recording_inner,
+};
+use serde::Serialize;
+use std::str::FromStr;
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, WindowEvent};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
+use tauri_plugin_opener::OpenerExt;
+
+/// Set this to `"owner/repo"` (e.g. `"yourname/moment"`) once published to GitHub Releases.
+const GITHUB_REPO: &str = "";
+
+#[derive(Debug, Clone, Serialize)]
+struct ShortcutEventPayload {
+    action: String,
+    detail: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct KeybindsConfig {
+    clip_shortcut: String,
+    record_shortcut: String,
+    screenshot_shortcut: String,
+    color_picker_shortcut: String,
+}
+
+fn toggle_record_background(app: &AppHandle) {
+    let state = app.state::<RecorderState>();
+    let (mode, encoder, fps) = {
+        let inner = state.inner.lock().unwrap();
+        (inner.mode, inner.encoder.clone(), inner.fps)
+    };
+    match mode {
+        RecorderMode::Idle | RecorderMode::Buffering => {
+            let saved = load_capture_settings();
+            let rec_encoder = saved.encoder.unwrap_or(encoder);
+            let rec_fps = if saved.fps > 0 { saved.fps } else { fps };
+            match start_recording_inner(
+                &state,
+                rec_encoder,
+                rec_fps,
+                saved.resolution,
+                saved.audio_tracks,
+            ) {
+                Ok(st) => {
+                    let detail = if st.buffer_paused_for_recording {
+                        "Clipping disabled while recording"
+                    } else {
+                        "Capturing primary monitor"
+                    };
+                    overlay::show_screen_notification(
+                        app,
+                        "Recording started",
+                        Some(detail),
+                        "default",
+                    );
+                    let _ = app.emit(
+                        "shortcut-action",
+                        ShortcutEventPayload {
+                            action: "recording_started".into(),
+                            detail: Some(detail.to_string()),
+                            error: None,
+                        },
+                    );
+                }
+                Err(err) => {
+                    overlay::show_screen_notification(app, "Recording failed", Some(&err), "error");
+                    let _ = app.emit(
+                        "shortcut-action",
+                        ShortcutEventPayload {
+                            action: "recording_error".into(),
+                            detail: None,
+                            error: Some(err),
+                        },
+                    );
+                }
+            }
+        }
+        RecorderMode::Recording => {
+            let resumed_buffer = stop_recording_inner(&state)
+                .map(|st| st.mode == RecorderMode::Buffering)
+                .unwrap_or(false);
+            let detail = if resumed_buffer {
+                "Saved to your clips library • Clipping restarted"
+            } else {
+                "Saved to your clips library"
+            };
+            overlay::show_screen_notification(app, "Recording stopped", Some(detail), "success");
+            let _ = app.emit(
+                "shortcut-action",
+                ShortcutEventPayload {
+                    action: "recording_stopped".into(),
+                    detail: Some(detail.to_string()),
+                    error: None,
+                },
+            );
+        }
+    }
+}
+
+fn register_shortcuts(
+    app: &AppHandle,
+    clip_str: &str,
+    record_str: &str,
+    screenshot_str: &str,
+    color_picker_str: &str,
+) -> Result<(), String> {
+    let clip_sc =
+        Shortcut::from_str(clip_str).map_err(|_| format!("Invalid clip keybind: '{clip_str}'"))?;
+    let record_sc = Shortcut::from_str(record_str)
+        .map_err(|_| format!("Invalid record keybind: '{record_str}'"))?;
+    let screenshot_sc = Shortcut::from_str(screenshot_str)
+        .map_err(|_| format!("Invalid screenshot keybind: '{screenshot_str}'"))?;
+    let color_picker_sc = Shortcut::from_str(color_picker_str)
+        .map_err(|_| format!("Invalid color picker keybind: '{color_picker_str}'"))?;
+
+    if clip_sc == record_sc
+        || clip_sc == screenshot_sc
+        || clip_sc == color_picker_sc
+        || record_sc == screenshot_sc
+        || record_sc == color_picker_sc
+        || screenshot_sc == color_picker_sc
+    {
+        return Err(
+            "Clip, Record, Screenshot, and Color Picker keybinds must all be different.".into(),
+        );
+    }
+
+    let gs = app.global_shortcut();
+    let _ = gs.unregister_all();
+
+    let handle_clip = app.clone();
+    gs.on_shortcut(clip_sc, move |_app, _shortcut, event| {
+        if event.state == ShortcutState::Pressed {
+            let app_bg = handle_clip.clone();
+            let mode = {
+                let state = app_bg.state::<RecorderState>();
+                state
+                    .inner
+                    .lock()
+                    .map(|g| g.mode)
+                    .unwrap_or(RecorderMode::Idle)
+            };
+            if mode == RecorderMode::Recording {
+                overlay::show_screen_notification(
+                    &app_bg,
+                    "Clipping disabled",
+                    Some("Clipping is paused while recording is active"),
+                    "error",
+                );
+                return;
+            }
+            let is_buffering = mode == RecorderMode::Buffering;
+            std::thread::spawn(move || {
+                let state = app_bg.state::<RecorderState>();
+                match save_replay_clip_inner(&state, Some(&app_bg)) {
+                    Ok(path) => {
+                        let file_name = std::path::Path::new(&path)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string());
+                        overlay::show_screen_notification(
+                            &app_bg,
+                            "Replay clip saved",
+                            file_name.as_deref(),
+                            "success",
+                        );
+                        let _ = app_bg.emit(
+                            "shortcut-action",
+                            ShortcutEventPayload {
+                                action: "replay_saved".into(),
+                                detail: Some(path),
+                                error: None,
+                            },
+                        );
+                    }
+                    Err(err) => {
+                        if is_buffering {
+                            overlay::show_screen_notification(
+                                &app_bg,
+                                "Failed to save replay",
+                                Some(&err),
+                                "error",
+                            );
+                        }
+                        let _ = app_bg.emit(
+                            "shortcut-action",
+                            ShortcutEventPayload {
+                                action: "replay_error".into(),
+                                detail: None,
+                                error: Some(err),
+                            },
+                        );
+                    }
+                }
+            });
+        }
+    })
+    .map_err(|e| format!("Failed to register '{clip_str}': {e}"))?;
+
+    let handle_rec = app.clone();
+    gs.on_shortcut(record_sc, move |_app, _shortcut, event| {
+        if event.state == ShortcutState::Pressed {
+            let app_bg = handle_rec.clone();
+            std::thread::spawn(move || {
+                toggle_record_background(&app_bg);
+            });
+        }
+    })
+    .map_err(|e| format!("Failed to register '{record_str}': {e}"))?;
+
+    let handle_shot = app.clone();
+    gs.on_shortcut(screenshot_sc, move |_app, _shortcut, event| {
+        if event.state == ShortcutState::Pressed {
+            let app_bg = handle_shot.clone();
+            std::thread::spawn(move || {
+                let _ = screenshots::begin_screenshot_overlay(&app_bg);
+            });
+        }
+    })
+    .map_err(|e| format!("Failed to register '{screenshot_str}': {e}"))?;
+
+    let handle_picker = app.clone();
+    gs.on_shortcut(color_picker_sc, move |_app, _shortcut, event| {
+        if event.state == ShortcutState::Pressed {
+            let app_bg = handle_picker.clone();
+            std::thread::spawn(move || {
+                let _ = screenshots::begin_color_picker_overlay(&app_bg);
+            });
+        }
+    })
+    .map_err(|e| format!("Failed to register '{color_picker_str}': {e}"))?;
+
+    Ok(())
+}
+
+#[tauri::command]
+fn get_keybinds() -> KeybindsConfig {
+    let cfg = load_config();
+    KeybindsConfig {
+        clip_shortcut: cfg.clip_shortcut,
+        record_shortcut: cfg.record_shortcut,
+        screenshot_shortcut: cfg.screenshot_shortcut,
+        color_picker_shortcut: cfg.color_picker_shortcut,
+    }
+}
+
+#[tauri::command]
+fn set_keybinds(
+    app: AppHandle,
+    clip_shortcut: String,
+    record_shortcut: String,
+    screenshot_shortcut: String,
+    color_picker_shortcut: String,
+) -> Result<KeybindsConfig, String> {
+    let clip_clean = clip_shortcut.trim().to_string();
+    let rec_clean = record_shortcut.trim().to_string();
+    let shot_clean = screenshot_shortcut.trim().to_string();
+    let picker_clean = color_picker_shortcut.trim().to_string();
+    register_shortcuts(&app, &clip_clean, &rec_clean, &shot_clean, &picker_clean)?;
+
+    let mut cfg = load_config();
+    cfg.clip_shortcut = clip_clean.clone();
+    cfg.record_shortcut = rec_clean.clone();
+    cfg.screenshot_shortcut = shot_clean.clone();
+    cfg.color_picker_shortcut = picker_clean.clone();
+    save_config(&cfg)?;
+
+    Ok(KeybindsConfig {
+        clip_shortcut: clip_clean,
+        record_shortcut: rec_clean,
+        screenshot_shortcut: shot_clean,
+        color_picker_shortcut: picker_clean,
+    })
+}
+
+#[tauri::command]
+fn set_notifications_enabled(enabled: bool) -> Result<bool, String> {
+    let mut cfg = load_config();
+    cfg.notifications_enabled = enabled;
+    save_config(&cfg)?;
+    Ok(enabled)
+}
+
+#[tauri::command]
+fn get_notifications_enabled() -> bool {
+    load_config().notifications_enabled
+}
+
+#[tauri::command]
+fn get_notification_duration() -> u32 {
+    load_config().notification_duration_ms
+}
+
+#[tauri::command]
+fn set_notification_duration(duration_ms: u32) -> Result<u32, String> {
+    let clamped = duration_ms.clamp(1000, 15000);
+    let mut cfg = load_config();
+    cfg.notification_duration_ms = clamped;
+    save_config(&cfg)?;
+    Ok(clamped)
+}
+
+#[tauri::command]
+fn get_notification_filters() -> NotificationFilters {
+    load_config().notification_filters
+}
+
+#[tauri::command]
+fn set_notification_filters(filters: NotificationFilters) -> Result<NotificationFilters, String> {
+    let mut cfg = load_config();
+    cfg.notification_filters = filters.clone();
+    save_config(&cfg)?;
+    Ok(filters)
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct StartupSettings {
+    start_with_windows: bool,
+    start_minimized: bool,
+    minimize_to_tray_on_exit: bool,
+}
+
+fn apply_windows_autostart(enabled: bool) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+        const APPROVED_KEY: &str =
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+
+        if enabled {
+            let exe = std::env::current_exe()
+                .map_err(|e| format!("Failed to locate app executable: {e}"))?;
+            let exe_raw = exe.to_string_lossy();
+            let exe_clean = exe_raw.strip_prefix(r"\\?\").unwrap_or(&exe_raw);
+            let val = format!("\"{}\" --autostart", exe_clean);
+            let out = Command::new("reg")
+                .args([
+                    "add", RUN_KEY, "/v", "Moment", "/t", "REG_SZ", "/d", &val, "/f",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| format!("Failed to update startup registry: {e}"))?;
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(if err.is_empty() {
+                    "Failed to write Windows startup registry key.".into()
+                } else {
+                    err
+                });
+            }
+            // Clear any prior disabled state in Windows 10/11 StartupApproved so Windows actually launches it.
+            let _ = Command::new("reg")
+                .args(["delete", APPROVED_KEY, "/v", "Moment", "/f"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+        } else {
+            let _ = Command::new("reg")
+                .args(["delete", RUN_KEY, "/v", "Moment", "/f"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+            let _ = Command::new("reg")
+                .args(["delete", APPROVED_KEY, "/v", "Moment", "/f"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn get_startup_settings() -> StartupSettings {
+    let cfg = load_config();
+    StartupSettings {
+        start_with_windows: cfg.start_with_windows,
+        start_minimized: cfg.start_minimized,
+        minimize_to_tray_on_exit: cfg.minimize_to_tray_on_exit,
+    }
+}
+
+#[tauri::command]
+fn set_startup_settings(
+    start_with_windows: bool,
+    start_minimized: bool,
+    minimize_to_tray_on_exit: bool,
+) -> Result<StartupSettings, String> {
+    let mut cfg = load_config();
+    apply_windows_autostart(start_with_windows)?;
+    cfg.start_with_windows = start_with_windows;
+    cfg.start_minimized = start_minimized;
+    cfg.minimize_to_tray_on_exit = minimize_to_tray_on_exit;
+    save_config(&cfg)?;
+    Ok(StartupSettings {
+        start_with_windows,
+        start_minimized,
+        minimize_to_tray_on_exit,
+    })
+}
+
+/// Dynamically grant Tauri's asset protocol read access ONLY to Moment's active
+/// app-data, clips, and screenshots directories (replaces wildcard `**` access).
+pub fn sync_asset_protocol_scope(app: &AppHandle) {
+    let scope = app.asset_protocol_scope();
+    let app_dir = config::app_data_dir();
+    let _ = std::fs::create_dir_all(&app_dir);
+    let _ = scope.allow_directory(&app_dir, true);
+
+    let cfg = load_config();
+    let clips_dir = cfg
+        .clips_dir
+        .as_ref()
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(config::default_clips_dir);
+    let _ = std::fs::create_dir_all(&clips_dir);
+    let _ = scope.allow_directory(&clips_dir, true);
+
+    let shots_dir = screenshots::screenshots_dir();
+    let _ = scope.allow_directory(&shots_dir, true);
+}
+
+fn graceful_shutdown(app: &AppHandle) {
+    screenshots::clear_frozen_capture();
+    let state = app.state::<RecorderState>();
+    let _ = stop_recording_inner(&state);
+    app.exit(0);
+}
+
+#[tauri::command]
+fn exit_app(app: AppHandle) {
+    graceful_shutdown(&app);
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ClipSoundSettings {
+    clip_sound: String,
+    clip_sound_enabled: bool,
+    custom_sound_path: Option<String>,
+}
+
+#[tauri::command]
+fn get_clip_sound_settings() -> ClipSoundSettings {
+    let cfg = load_config();
+    let enabled = cfg.clip_sound_enabled && cfg.clip_sound != "off";
+    let sound = if cfg.clip_sound == "off" {
+        "chime".to_string()
+    } else {
+        cfg.clip_sound
+    };
+    ClipSoundSettings {
+        clip_sound: sound,
+        clip_sound_enabled: enabled,
+        custom_sound_path: cfg.custom_sound_path,
+    }
+}
+
+#[tauri::command]
+fn set_clip_sound(clip_sound: String) -> Result<ClipSoundSettings, String> {
+    let mut cfg = load_config();
+    cfg.clip_sound = clip_sound;
+    save_config(&cfg)?;
+    Ok(ClipSoundSettings {
+        clip_sound: cfg.clip_sound,
+        clip_sound_enabled: cfg.clip_sound_enabled,
+        custom_sound_path: cfg.custom_sound_path,
+    })
+}
+
+#[tauri::command]
+fn set_clip_sound_enabled(enabled: bool) -> Result<bool, String> {
+    let mut cfg = load_config();
+    cfg.clip_sound_enabled = enabled;
+    if enabled && cfg.clip_sound == "off" {
+        cfg.clip_sound = "chime".to_string();
+    }
+    save_config(&cfg)?;
+    Ok(cfg.clip_sound_enabled)
+}
+
+#[tauri::command]
+fn preview_clip_sound(clip_sound: String) {
+    let cfg = load_config();
+    sound::play_sound_by_id(&clip_sound, cfg.custom_sound_path.as_deref());
+}
+
+#[tauri::command]
+async fn pick_custom_sound_file() -> Result<Option<ClipSoundSettings>, String> {
+    #[cfg(not(target_os = "windows"))]
+    {
+        return Err("File picker is currently only implemented on Windows.".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+        let ps = r#"
+Add-Type -AssemblyName System.Windows.Forms
+$dlg = New-Object System.Windows.Forms.OpenFileDialog
+$dlg.Title = 'Select Custom Clip Sound'
+$dlg.Filter = 'Audio Files (*.wav;*.mp3;*.ogg;*.m4a;*.flac)|*.wav;*.mp3;*.ogg;*.m4a;*.flac|All Files (*.*)|*.*'
+if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+    Write-Output $dlg.FileName
+}
+"#;
+        let out = Command::new("powershell")
+            .args(["-NoProfile", "-STA", "-Command", ps])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("Failed to open file picker: {e}"))?;
+
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        let selected = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if selected.is_empty() {
+            return Ok(None);
+        }
+        let sel_path = std::path::Path::new(&selected);
+        let ext = sel_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !sel_path.is_file() || !matches!(ext.as_str(), "wav" | "mp3" | "ogg" | "m4a" | "flac") {
+            return Err("Please select a valid audio file (.wav, .mp3, .ogg, .m4a, .flac).".into());
+        }
+
+        sound::prepare_custom_sound_wav(sel_path)?;
+        let mut cfg = load_config();
+        cfg.clip_sound = "custom".to_string();
+        cfg.custom_sound_path = Some(selected);
+        save_config(&cfg)?;
+        sound::play_sound_by_id("custom", cfg.custom_sound_path.as_deref());
+
+        Ok(Some(ClipSoundSettings {
+            clip_sound: cfg.clip_sound,
+            clip_sound_enabled: cfg.clip_sound_enabled,
+            custom_sound_path: cfg.custom_sound_path,
+        }))
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct HardwareMonitorInfo {
+    index: usize,
+    name: String,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct HardwareGpuInfo {
+    index: u32,
+    name: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct HardwareDevicesInfo {
+    outputs: Vec<String>,
+    inputs: Vec<String>,
+    gpus: Vec<HardwareGpuInfo>,
+    monitors: Vec<HardwareMonitorInfo>,
+}
+
+#[tauri::command]
+async fn list_hardware_devices() -> HardwareDevicesInfo {
+    tauri::async_runtime::spawn_blocking(|| {
+        let (outputs, inputs) = desktop_audio::list_cpal_audio_devices();
+        let gpus = wgc_capture::list_capture_gpus()
+            .into_iter()
+            .map(|(index, name)| HardwareGpuInfo { index, name })
+            .collect();
+        let monitors = wgc_capture::list_capture_monitors()
+            .into_iter()
+            .map(|(index, name, width, height)| HardwareMonitorInfo {
+                index,
+                name,
+                width,
+                height,
+            })
+            .collect();
+        HardwareDevicesInfo {
+            outputs,
+            inputs,
+            gpus,
+            monitors,
+        }
+    })
+    .await
+    .unwrap_or_else(|_| HardwareDevicesInfo {
+        outputs: Vec::new(),
+        inputs: Vec::new(),
+        gpus: Vec::new(),
+        monitors: Vec::new(),
+    })
+}
+
+#[tauri::command]
+fn get_capture_settings() -> CaptureSettings {
+    load_capture_settings()
+}
+
+#[tauri::command]
+fn save_capture_settings(settings: CaptureSettings) -> Result<(), String> {
+    save_capture_settings_to_disk(&settings)
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct FactoryResetResult {
+    clip_shortcut: String,
+    record_shortcut: String,
+    screenshot_shortcut: String,
+    color_picker_shortcut: String,
+    color_copy_format: String,
+    notifications_enabled: bool,
+    notification_duration_ms: u32,
+    notification_filters: NotificationFilters,
+    start_with_windows: bool,
+    start_minimized: bool,
+    minimize_to_tray_on_exit: bool,
+    clip_sound: String,
+    clip_sound_enabled: bool,
+    custom_sound_path: Option<String>,
+    screenshot_copy_to_clipboard: bool,
+    screenshot_save_to_storage: bool,
+    screenshot_show_preview: bool,
+    screenshot_quality: String,
+    screenshot_highlight_style: String,
+    clip_name_format: String,
+    recording_name_format: String,
+    screenshot_name_format: String,
+    telemetry_enabled: bool,
+    capture: CaptureSettings,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct NameFormatsPayload {
+    clip_name_format: String,
+    recording_name_format: String,
+    screenshot_name_format: String,
+}
+
+#[tauri::command]
+fn get_name_formats() -> NameFormatsPayload {
+    let cfg = load_config();
+    NameFormatsPayload {
+        clip_name_format: cfg.clip_name_format,
+        recording_name_format: cfg.recording_name_format,
+        screenshot_name_format: cfg.screenshot_name_format,
+    }
+}
+
+#[tauri::command]
+fn set_name_formats(
+    clip_name_format: String,
+    recording_name_format: String,
+    screenshot_name_format: String,
+) -> Result<NameFormatsPayload, String> {
+    let mut cfg = load_config();
+    cfg.clip_name_format = clip_name_format;
+    cfg.recording_name_format = recording_name_format;
+    cfg.screenshot_name_format = screenshot_name_format;
+    save_config(&cfg)?;
+    Ok(NameFormatsPayload {
+        clip_name_format: cfg.clip_name_format,
+        recording_name_format: cfg.recording_name_format,
+        screenshot_name_format: cfg.screenshot_name_format,
+    })
+}
+
+#[tauri::command]
+fn get_color_copy_format() -> String {
+    load_config().color_copy_format
+}
+
+#[tauri::command]
+fn set_color_copy_format(format: String) -> Result<String, String> {
+    let mut cfg = load_config();
+    cfg.color_copy_format = format;
+    save_config(&cfg)?;
+    Ok(cfg.color_copy_format)
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ScreenshotSettingsPayload {
+    copy_to_clipboard: bool,
+    save_to_storage: bool,
+    show_preview: bool,
+    quality: String,
+    highlight_style: String,
+    screenshots_dir: String,
+}
+
+#[tauri::command]
+fn get_screenshot_settings() -> ScreenshotSettingsPayload {
+    let cfg = load_config();
+    ScreenshotSettingsPayload {
+        copy_to_clipboard: cfg.screenshot_copy_to_clipboard,
+        save_to_storage: cfg.screenshot_save_to_storage,
+        show_preview: cfg.screenshot_show_preview,
+        quality: cfg.screenshot_quality,
+        highlight_style: cfg.screenshot_highlight_style,
+        screenshots_dir: screenshots::screenshots_dir().to_string_lossy().to_string(),
+    }
+}
+
+#[tauri::command]
+fn set_screenshot_settings(
+    copy_to_clipboard: bool,
+    save_to_storage: bool,
+    show_preview: bool,
+    quality: String,
+    highlight_style: String,
+) -> Result<ScreenshotSettingsPayload, String> {
+    let mut cfg = load_config();
+    cfg.screenshot_copy_to_clipboard = copy_to_clipboard;
+    cfg.screenshot_save_to_storage = save_to_storage;
+    cfg.screenshot_show_preview = show_preview;
+    cfg.screenshot_quality = quality;
+    cfg.screenshot_highlight_style = highlight_style;
+    save_config(&cfg)?;
+    Ok(ScreenshotSettingsPayload {
+        copy_to_clipboard: cfg.screenshot_copy_to_clipboard,
+        save_to_storage: cfg.screenshot_save_to_storage,
+        show_preview: cfg.screenshot_show_preview,
+        quality: cfg.screenshot_quality,
+        highlight_style: cfg.screenshot_highlight_style,
+        screenshots_dir: screenshots::screenshots_dir().to_string_lossy().to_string(),
+    })
+}
+
+#[tauri::command]
+async fn pick_screenshots_dir(app: AppHandle) -> Result<Option<String>, String> {
+    #[cfg(not(target_os = "windows"))]
+    {
+        return Err("Folder picker is currently only implemented on Windows.".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+        let ps = r#"
+Add-Type -AssemblyName System.Windows.Forms
+$dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+$dlg.Description = 'Select Screenshots Storage Folder'
+$dlg.UseDescriptionForTitle = $true
+if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+    Write-Output $dlg.SelectedPath
+}
+"#;
+        let out = Command::new("powershell")
+            .args(["-NoProfile", "-STA", "-Command", ps])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("Failed to open folder picker: {e}"))?;
+
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        let selected = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if selected.is_empty() {
+            return Ok(None);
+        }
+        let mut cfg = load_config();
+        cfg.screenshots_dir = Some(selected.clone());
+        save_config(&cfg)?;
+        let _ = std::fs::create_dir_all(&selected);
+        sync_asset_protocol_scope(&app);
+        Ok(Some(selected))
+    }
+}
+
+#[tauri::command]
+fn reset_factory_settings(app: AppHandle) -> Result<FactoryResetResult, String> {
+    let prev = load_config();
+    let _ = apply_windows_autostart(false);
+
+    let cfg = config::AppConfig {
+        custom_ffmpeg_dir: prev.custom_ffmpeg_dir,
+        setup_completed: prev.setup_completed,
+        clips_dir: prev.clips_dir,
+        screenshots_dir: prev.screenshots_dir,
+        ..Default::default()
+    };
+    save_config(&cfg)?;
+
+    let capture = CaptureSettings::default();
+    save_capture_settings_to_disk(&capture)?;
+    sync_asset_protocol_scope(&app);
+
+    let _ = register_shortcuts(
+        &app,
+        &cfg.clip_shortcut,
+        &cfg.record_shortcut,
+        &cfg.screenshot_shortcut,
+        &cfg.color_picker_shortcut,
+    );
+
+    Ok(FactoryResetResult {
+        clip_shortcut: cfg.clip_shortcut,
+        record_shortcut: cfg.record_shortcut,
+        screenshot_shortcut: cfg.screenshot_shortcut,
+        color_picker_shortcut: cfg.color_picker_shortcut,
+        color_copy_format: cfg.color_copy_format,
+        notifications_enabled: cfg.notifications_enabled,
+        notification_duration_ms: cfg.notification_duration_ms,
+        notification_filters: cfg.notification_filters,
+        start_with_windows: cfg.start_with_windows,
+        start_minimized: cfg.start_minimized,
+        minimize_to_tray_on_exit: cfg.minimize_to_tray_on_exit,
+        clip_sound: cfg.clip_sound,
+        clip_sound_enabled: cfg.clip_sound_enabled,
+        custom_sound_path: cfg.custom_sound_path,
+        screenshot_copy_to_clipboard: cfg.screenshot_copy_to_clipboard,
+        screenshot_save_to_storage: cfg.screenshot_save_to_storage,
+        screenshot_show_preview: cfg.screenshot_show_preview,
+        screenshot_quality: cfg.screenshot_quality,
+        screenshot_highlight_style: cfg.screenshot_highlight_style,
+        clip_name_format: cfg.clip_name_format,
+        recording_name_format: cfg.recording_name_format,
+        screenshot_name_format: cfg.screenshot_name_format,
+        telemetry_enabled: cfg.telemetry_enabled,
+        capture,
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct AppInfo {
+    name: String,
+    version: String,
+    build_profile: String,
+    target_os: String,
+    target_arch: String,
+    github_repo: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct UpdateCheckResult {
+    status: String, // "up_to_date" | "update_available" | "unconfigured"
+    current_version: String,
+    latest_version: Option<String>,
+    release_url: Option<String>,
+    download_url: Option<String>,
+    notes: Option<String>,
+}
+
+fn parse_semver(v: &str) -> (u32, u32, u32) {
+    let clean = v.trim().trim_start_matches(['v', 'V']);
+    let clean = clean.split(['-', '+']).next().unwrap_or(clean);
+    let mut parts = clean.split('.');
+    let maj = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let min = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let pat = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    (maj, min, pat)
+}
+
+#[tauri::command]
+fn get_telemetry_enabled() -> bool {
+    load_config().telemetry_enabled
+}
+
+#[tauri::command]
+fn set_telemetry_enabled(enabled: bool) -> Result<bool, String> {
+    let mut cfg = load_config();
+    cfg.telemetry_enabled = enabled;
+    save_config(&cfg)?;
+    Ok(cfg.telemetry_enabled)
+}
+
+#[tauri::command]
+fn get_app_info() -> AppInfo {
+    AppInfo {
+        name: "Moment".to_string(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        build_profile: if cfg!(debug_assertions) {
+            "Debug".to_string()
+        } else {
+            "Release".to_string()
+        },
+        target_os: std::env::consts::OS.to_string(),
+        target_arch: std::env::consts::ARCH.to_string(),
+        github_repo: GITHUB_REPO.to_string(),
+    }
+}
+
+#[tauri::command]
+async fn check_for_updates() -> Result<UpdateCheckResult, String> {
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    let repo = GITHUB_REPO.trim();
+    if repo.is_empty() {
+        return Ok(UpdateCheckResult {
+            status: "unconfigured".to_string(),
+            current_version: current,
+            latest_version: None,
+            release_url: None,
+            download_url: None,
+            notes: None,
+        });
+    }
+
+    let url = format!("https://api.github.com/repos/{repo}/releases/latest");
+    tauri::async_runtime::spawn_blocking(move || -> Result<UpdateCheckResult, String> {
+        let mut cmd = std::process::Command::new("curl");
+        cmd.args([
+            "-fsSL",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-H",
+            "User-Agent: Moment-Updater",
+            &url,
+        ]);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
+        }
+        let out = cmd
+            .output()
+            .map_err(|e| format!("Failed to reach GitHub: {e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if err.is_empty() {
+                "Could not fetch latest release from GitHub.".into()
+            } else {
+                err
+            });
+        }
+        let body: serde_json::Value = serde_json::from_slice(&out.stdout)
+            .map_err(|e| format!("Invalid GitHub response: {e}"))?;
+        let tag = body
+            .get("tag_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let release_url = body
+            .get("html_url")
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        let notes = body
+            .get("body")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let download_url = body
+            .get("assets")
+            .and_then(|a| a.as_array())
+            .and_then(|assets| {
+                assets.iter().find_map(|asset| {
+                    let name = asset.get("name")?.as_str()?.to_ascii_lowercase();
+                    if name.ends_with(".exe") || name.ends_with(".msi") {
+                        asset
+                            .get("browser_download_url")
+                            .and_then(|u| u.as_str())
+                            .map(String::from)
+                    } else {
+                        None
+                    }
+                })
+            })
+            .or_else(|| release_url.clone());
+
+        let is_newer = !tag.is_empty() && parse_semver(&tag) > parse_semver(&current);
+        Ok(UpdateCheckResult {
+            status: if is_newer {
+                "update_available".to_string()
+            } else {
+                "up_to_date".to_string()
+            },
+            current_version: current,
+            latest_version: if tag.is_empty() { None } else { Some(tag) },
+            release_url,
+            download_url,
+            notes,
+        })
+    })
+    .await
+    .map_err(|e| format!("Update check task failed: {e}"))?
+}
+
+#[tauri::command]
+fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://")
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("Only valid HTTPS URLs may be opened externally.".into());
+    }
+    app.opener()
+        .open_url(trimmed, None::<&str>)
+        .map_err(|e| format!("Failed to open URL: {e}"))
+}
+
+#[tauri::command]
+fn set_ui_zoom(window: tauri::WebviewWindow, zoom: f64) -> Result<f64, String> {
+    let clamped = zoom.clamp(0.6, 1.75);
+    window
+        .set_zoom(clamped)
+        .map_err(|e| format!("Failed to set zoom: {e}"))?;
+    Ok(clamped)
+}
+
+#[tauri::command]
+fn list_system_fonts() -> Vec<String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::collections::BTreeSet;
+        use windows::Win32::Foundation::LPARAM;
+        use windows::Win32::Graphics::Gdi::{
+            DEFAULT_CHARSET, EnumFontFamiliesExW, GetDC, LOGFONTW, ReleaseDC, TEXTMETRICW,
+        };
+
+        unsafe extern "system" fn enum_proc(
+            lpelfe: *const LOGFONTW,
+            _lpntme: *const TEXTMETRICW,
+            _font_type: u32,
+            lparam: LPARAM,
+        ) -> i32 {
+            if !lpelfe.is_null() && lparam.0 != 0 {
+                let lf = unsafe { &*lpelfe };
+                let end = lf
+                    .lfFaceName
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(lf.lfFaceName.len());
+                let name = String::from_utf16_lossy(&lf.lfFaceName[..end])
+                    .trim()
+                    .to_string();
+                if !name.is_empty() && !name.starts_with('@') {
+                    let set = unsafe { &mut *(lparam.0 as *mut BTreeSet<String>) };
+                    set.insert(name);
+                }
+            }
+            1
+        }
+
+        let mut fonts = BTreeSet::<String>::new();
+        unsafe {
+            let hdc = GetDC(None);
+            if !hdc.is_invalid() {
+                let mut lf = LOGFONTW::default();
+                lf.lfCharSet = DEFAULT_CHARSET;
+                let ptr = (&mut fonts as *mut BTreeSet<String>) as isize;
+                EnumFontFamiliesExW(hdc, &lf, Some(enum_proc), LPARAM(ptr), 0);
+                ReleaseDC(None, hdc);
+            }
+        }
+        fonts.into_iter().collect()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        vec![
+            "Inter".to_string(),
+            "Arial".to_string(),
+            "Georgia".to_string(),
+            "Courier New".to_string(),
+        ]
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn trim_process_working_set() {
+    use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn trim_process_working_set() {}
+
+/// Suspend a hidden WebView2 window so Windows reclaims its JS heap & GPU compositor memory
+/// while Rust background recording/clipping continues unaffected.
+pub fn suspend_webview(win: &tauri::WebviewWindow) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = win.with_webview(|wv| unsafe {
+            use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
+            use webview2_com::TrySuspendCompletedHandler;
+            use windows_core::Interface;
+            if let Ok(core) = wv.controller().CoreWebView2() {
+                if let Ok(core3) = core.cast::<ICoreWebView2_3>() {
+                    let handler = TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(())));
+                    let _ = core3.TrySuspend(&handler);
+                }
+            }
+        });
+    }
+    trim_process_working_set();
+}
+
+/// Resume a previously suspended WebView2 window right before showing it.
+pub fn resume_webview(win: &tauri::WebviewWindow) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = win.with_webview(|wv| unsafe {
+            use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
+            use windows_core::Interface;
+            if let Ok(core) = wv.controller().CoreWebView2() {
+                if let Ok(core3) = core.cast::<ICoreWebView2_3>() {
+                    let _ = core3.Resume();
+                }
+            }
+        });
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_session_lock_watcher(app: AppHandle) {
+    use std::sync::OnceLock;
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::RemoteDesktop::{
+        NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, HWND_MESSAGE, MSG,
+        RegisterClassW, TranslateMessage, WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_SESSION_LOCK,
+        WTS_SESSION_UNLOCK,
+    };
+    use windows::core::w;
+
+    static WATCHER_APP: OnceLock<AppHandle> = OnceLock::new();
+    let _ = WATCHER_APP.set(app);
+
+    unsafe extern "system" fn wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_WTSSESSION_CHANGE {
+            if let Some(app_handle) = WATCHER_APP.get() {
+                let code = wparam.0 as u32;
+                if code == WTS_SESSION_LOCK {
+                    let app_bg = app_handle.clone();
+                    std::thread::spawn(move || {
+                        let state = app_bg.state::<RecorderState>();
+                        if recorder::pause_clipping_for_lock(&state) {
+                            let _ = app_bg.emit(
+                                "shortcut-action",
+                                ShortcutEventPayload {
+                                    action: "buffer_stopped".into(),
+                                    detail: Some("Paused while PC is locked".into()),
+                                    error: None,
+                                },
+                            );
+                        }
+                        trim_process_working_set();
+                    });
+                } else if code == WTS_SESSION_UNLOCK {
+                    let app_bg = app_handle.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(450));
+                        let state = app_bg.state::<RecorderState>();
+                        if let Ok(true) = recorder::resume_clipping_from_lock(&state) {
+                            let _ = app_bg.emit(
+                                "shortcut-action",
+                                ShortcutEventPayload {
+                                    action: "buffer_started".into(),
+                                    detail: Some("Resumed after unlock".into()),
+                                    error: None,
+                                },
+                            );
+                        }
+                    });
+                }
+            }
+        }
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    std::thread::spawn(move || unsafe {
+        let class_name = w!("MomentSessionWatcher");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(wnd_proc),
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+        let Ok(hwnd) = CreateWindowExW(
+            Default::default(),
+            class_name,
+            w!("MomentSessionWatcher"),
+            Default::default(),
+            0,
+            0,
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            None,
+            None,
+        ) else {
+            return;
+        };
+        let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        let _ = WTSUnRegisterSessionNotification(hwnd);
+    });
+}
+
+#[cfg(not(target_os = "windows"))]
+fn spawn_session_lock_watcher(_app: AppHandle) {}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .manage(RecorderState::default())
+        .setup(|app| {
+            sound::ensure_builtin_sounds();
+            overlay::prewarm_overlay(app.handle());
+            screenshots::prewarm_screenshot_overlay(app.handle());
+            spawn_session_lock_watcher(app.handle().clone());
+            let cfg = load_config();
+            if cfg.start_with_windows {
+                let _ = apply_windows_autostart(true);
+            }
+            let _ = register_shortcuts(
+                app.handle(),
+                &cfg.clip_shortcut,
+                &cfg.record_shortcut,
+                &cfg.screenshot_shortcut,
+                &cfg.color_picker_shortcut,
+            );
+
+            let save_clip_item =
+                MenuItem::with_id(app, "save-clip", "Save Replay Clip", true, None::<&str>)?;
+            let take_shot_item = MenuItem::with_id(
+                app,
+                "take-screenshot",
+                "Take Screenshot",
+                true,
+                None::<&str>,
+            )?;
+            let color_picker_item =
+                MenuItem::with_id(app, "color-picker", "Color Picker", true, None::<&str>)?;
+            let toggle_rec_item = MenuItem::with_id(
+                app,
+                "toggle-record",
+                "Start / Stop Recording",
+                true,
+                None::<&str>,
+            )?;
+            let toggle_buf_item = MenuItem::with_id(
+                app,
+                "toggle-buffer",
+                "Start / Stop Clipping",
+                true,
+                None::<&str>,
+            )?;
+            let sep1 = PredefinedMenuItem::separator(app)?;
+            let clips_item =
+                MenuItem::with_id(app, "open-clips", "Clip Library", true, None::<&str>)?;
+            let settings_item =
+                MenuItem::with_id(app, "open-settings", "Settings", true, None::<&str>)?;
+            let sep2 = PredefinedMenuItem::separator(app)?;
+            let show_item = MenuItem::with_id(app, "show", "Show Moment", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+            let tray_menu = Menu::with_items(
+                app,
+                &[
+                    &save_clip_item,
+                    &take_shot_item,
+                    &color_picker_item,
+                    &toggle_rec_item,
+                    &toggle_buf_item,
+                    &sep1,
+                    &clips_item,
+                    &settings_item,
+                    &sep2,
+                    &show_item,
+                    &quit_item,
+                ],
+            )?;
+
+            let show_main_window = |app: &AppHandle, tab: Option<&str>| {
+                if let Some(win) = app.get_webview_window("main") {
+                    resume_webview(&win);
+                    let _ = win.emit("main-window-visibility", true);
+                    let _ = win.show();
+                    let _ = win.unminimize();
+                    let _ = win.set_focus();
+                }
+                if let Some(t) = tab {
+                    let _ = app.emit("tray-navigate", t);
+                }
+            };
+
+            let mut tray_builder = TrayIconBuilder::with_id("main-tray")
+                .menu(&tray_menu)
+                .tooltip("Moment — Clipping & Instant Replay")
+                .show_menu_on_left_click(false)
+                .on_menu_event(move |app, event| match event.id.as_ref() {
+                    "save-clip" => {
+                        let app_bg = app.clone();
+                        std::thread::spawn(move || {
+                            let state = app_bg.state::<RecorderState>();
+                            match save_replay_clip_inner(&state, Some(&app_bg)) {
+                                Ok(path) => {
+                                    let file_name = std::path::Path::new(&path)
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().to_string());
+                                    overlay::show_screen_notification(
+                                        &app_bg,
+                                        "Replay clip saved",
+                                        file_name.as_deref(),
+                                        "success",
+                                    );
+                                    let _ = app_bg.emit(
+                                        "shortcut-action",
+                                        ShortcutEventPayload {
+                                            action: "replay_saved".into(),
+                                            detail: Some(path),
+                                            error: None,
+                                        },
+                                    );
+                                }
+                                Err(err) => {
+                                    telemetry::report_error("replay.save", &err);
+                                    overlay::show_screen_notification(
+                                        &app_bg,
+                                        "Failed to save replay",
+                                        Some(&err),
+                                        "error",
+                                    );
+                                    let _ = app_bg.emit(
+                                        "shortcut-action",
+                                        ShortcutEventPayload {
+                                            action: "replay_error".into(),
+                                            detail: None,
+                                            error: Some(err),
+                                        },
+                                    );
+                                }
+                            }
+                        });
+                    }
+                    "toggle-record" => {
+                        let app_bg = app.clone();
+                        std::thread::spawn(move || {
+                            toggle_record_background(&app_bg);
+                        });
+                    }
+                    "toggle-buffer" => {
+                        let app_bg = app.clone();
+                        std::thread::spawn(move || {
+                            let state = app_bg.state::<RecorderState>();
+                            let mode = state
+                                .inner
+                                .lock()
+                                .map(|g| g.mode)
+                                .unwrap_or(RecorderMode::Idle);
+                            match mode {
+                                RecorderMode::Idle => {
+                                    let cap = load_capture_settings();
+                                    let encoder =
+                                        cap.encoder.unwrap_or_else(|| "h264_mf".to_string());
+                                    let fps = if cap.fps > 0 { cap.fps } else { 60 };
+                                    let buf_secs = if cap.buffer_seconds >= 10 {
+                                        cap.buffer_seconds
+                                    } else {
+                                        30
+                                    };
+                                    match start_replay_buffer_inner(
+                                        &state,
+                                        encoder,
+                                        fps,
+                                        cap.resolution,
+                                        buf_secs,
+                                        cap.audio_tracks,
+                                    ) {
+                                        Ok(_) => {
+                                            overlay::show_screen_notification(
+                                                &app_bg,
+                                                "Clipping started",
+                                                Some("Listening in the background"),
+                                                "default",
+                                            );
+                                            let _ = app_bg.emit(
+                                                "shortcut-action",
+                                                ShortcutEventPayload {
+                                                    action: "buffer_started".into(),
+                                                    detail: None,
+                                                    error: None,
+                                                },
+                                            );
+                                        }
+                                        Err(err) => {
+                                            overlay::show_screen_notification(
+                                                &app_bg,
+                                                "Clipping failed",
+                                                Some(&err),
+                                                "error",
+                                            );
+                                        }
+                                    }
+                                }
+                                RecorderMode::Buffering => {
+                                    let _ = stop_recording_inner(&state);
+                                    overlay::show_screen_notification(
+                                        &app_bg,
+                                        "Clipping stopped",
+                                        None,
+                                        "default",
+                                    );
+                                    let _ = app_bg.emit(
+                                        "shortcut-action",
+                                        ShortcutEventPayload {
+                                            action: "buffer_stopped".into(),
+                                            detail: None,
+                                            error: None,
+                                        },
+                                    );
+                                }
+                                RecorderMode::Recording => {
+                                    overlay::show_screen_notification(
+                                        &app_bg,
+                                        "Recording in progress",
+                                        Some("Stop recording first."),
+                                        "error",
+                                    );
+                                }
+                            }
+                        });
+                    }
+                    "open-clips" => show_main_window(app, Some("clips")),
+                    "open-settings" => show_main_window(app, Some("settings")),
+                    "take-screenshot" => {
+                        let app_bg = app.clone();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(std::time::Duration::from_millis(120));
+                            let _ = screenshots::begin_screenshot_overlay(&app_bg);
+                        });
+                    }
+                    "color-picker" => {
+                        let app_bg = app.clone();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(std::time::Duration::from_millis(120));
+                            let _ = screenshots::begin_color_picker_overlay(&app_bg);
+                        });
+                    }
+                    "show" => show_main_window(app, None),
+                    "quit" => {
+                        graceful_shutdown(app);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        let app = tray.app_handle();
+                        if let Some(win) = app.get_webview_window("main") {
+                            resume_webview(&win);
+                            let _ = win.emit("main-window-visibility", true);
+                            let _ = win.show();
+                            let _ = win.unminimize();
+                            let _ = win.set_focus();
+                        }
+                    }
+                });
+
+            if let Some(icon) = app.default_window_icon().cloned() {
+                tray_builder = tray_builder.icon(icon);
+            }
+            let _ = tray_builder.build(app)?;
+
+            if let Some(win) = app.get_webview_window("main") {
+                if let Some(icon) = app.default_window_icon().cloned() {
+                    let _ = win.set_icon(icon);
+                }
+                let _ = win.center();
+                if !cfg.start_minimized {
+                    let _ = win.show();
+                    let _ = win.set_focus();
+                }
+            }
+
+            sync_asset_protocol_scope(app.handle());
+            std::thread::spawn(|| {
+                clips::cleanup_orphan_caches();
+            });
+
+            let launched_autostart = std::env::args().any(|a| a == "--autostart");
+            if cfg.start_minimized || launched_autostart {
+                if cfg.start_minimized {
+                    let app_suspend = app.handle().clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(2500));
+                        let app_main = app_suspend.clone();
+                        let _ = app_suspend.run_on_main_thread(move || {
+                            if let Some(win) = app_main.get_webview_window("main") {
+                                if !win.is_visible().unwrap_or(false) {
+                                    let _ = win.emit("main-window-visibility", false);
+                                    suspend_webview(&win);
+                                }
+                            }
+                        });
+                    });
+                    let app_notify = app.handle().clone();
+                    let buf_active = cfg.setup_completed;
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(350));
+                        let detail = if buf_active {
+                            "Minimized to system tray • Clipping active"
+                        } else {
+                            "Minimized to system tray"
+                        };
+                        overlay::show_screen_notification(
+                            &app_notify,
+                            "Moment started",
+                            Some(detail),
+                            "default",
+                        );
+                    });
+                }
+                if cfg.setup_completed {
+                    let app_buf = app.handle().clone();
+                    std::thread::spawn(move || {
+                        let cap = load_capture_settings();
+                        let state = app_buf.state::<RecorderState>();
+                        let encoder = cap.encoder.unwrap_or_else(|| "h264_mf".to_string());
+                        let fps = if cap.fps > 0 { cap.fps } else { 60 };
+                        let buf_secs = if cap.buffer_seconds >= 10 {
+                            cap.buffer_seconds
+                        } else {
+                            30
+                        };
+                        let _ = start_replay_buffer_inner(
+                            &state,
+                            encoder,
+                            fps,
+                            cap.resolution,
+                            buf_secs,
+                            cap.audio_tracks,
+                        );
+                    });
+                }
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if window.label() == "main" {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    let cfg = load_config();
+                    if cfg.minimize_to_tray_on_exit {
+                        let _ = window.emit("main-window-visibility", false);
+                        let _ = window.hide();
+                        let app_h = window.app_handle().clone();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(std::time::Duration::from_millis(160));
+                            let app_main = app_h.clone();
+                            let _ = app_h.run_on_main_thread(move || {
+                                if let Some(w) = app_main.get_webview_window("main") {
+                                    if !w.is_visible().unwrap_or(false) {
+                                        suspend_webview(&w);
+                                    }
+                                }
+                            });
+                        });
+                    } else {
+                        if let Some(w) = window.app_handle().get_webview_window("main") {
+                            resume_webview(&w);
+                        }
+                        let _ = window.show();
+                        let _ = window.unminimize();
+                        let _ = window.set_focus();
+                        let _ = window.emit("confirm-exit-requested", ());
+                    }
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            env_check::check_environment,
+            env_check::complete_setup,
+            env_check::set_custom_ffmpeg_dir,
+            env_check::pick_clips_dir,
+            env_check::install_ffmpeg_winget,
+            env_check::download_ffmpeg,
+            env_check::uninstall_dependencies,
+            recorder::get_recorder_status,
+            recorder::start_recording,
+            recorder::stop_recording,
+            recorder::restart_recorder,
+            recorder::start_replay_buffer,
+            recorder::save_replay_clip,
+            clips::list_clips,
+            clips::prepare_clip_preview,
+            clips::delete_clip,
+            clips::open_clips_folder,
+            clips::open_clip_file,
+            clips::show_clip_in_files,
+            clips::get_clip_details,
+            clips::prepare_clip_audio_tracks,
+            clips::trim_clip,
+            library::get_library_meta,
+            library::toggle_favorite,
+            library::create_library_folder,
+            library::rename_library_folder,
+            library::delete_library_folder,
+            library::assign_items_to_folder,
+            desktop_audio::list_audio_apps,
+            desktop_audio::get_detected_game_audio,
+            overlay::notify_screen,
+            overlay::get_latest_overlay_toast,
+            screenshots::trigger_screenshot,
+            screenshots::trigger_color_picker,
+            screenshots::get_frozen_screenshot,
+            screenshots::cancel_screenshot_overlay,
+            screenshots::pick_color_from_frozen,
+            get_screenshot_settings,
+            set_screenshot_settings,
+            get_color_copy_format,
+            set_color_copy_format,
+            pick_screenshots_dir,
+            get_name_formats,
+            set_name_formats,
+            screenshots::save_screenshot_crop,
+            screenshots::list_screenshots,
+            screenshots::delete_screenshot,
+            screenshots::open_screenshots_folder,
+            screenshots::copy_screenshot_to_clipboard,
+            screenshots::save_edited_screenshot,
+            screenshots::copy_edited_screenshot_to_clipboard,
+            get_keybinds,
+            set_keybinds,
+            get_notifications_enabled,
+            set_notifications_enabled,
+            get_notification_duration,
+            set_notification_duration,
+            get_notification_filters,
+            set_notification_filters,
+            get_startup_settings,
+            set_startup_settings,
+            exit_app,
+            get_clip_sound_settings,
+            set_clip_sound,
+            set_clip_sound_enabled,
+            preview_clip_sound,
+            pick_custom_sound_file,
+            get_capture_settings,
+            save_capture_settings,
+            list_hardware_devices,
+            reset_factory_settings,
+            get_telemetry_enabled,
+            set_telemetry_enabled,
+            telemetry::report_telemetry_error,
+            get_app_info,
+            check_for_updates,
+            open_external_url,
+            set_ui_zoom,
+            list_system_fonts,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}

@@ -1,0 +1,1981 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { emit, listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import {
+  Film,
+  Camera,
+  Settings,
+  RefreshCw,
+  FolderOpen,
+  ZoomIn,
+  ZoomOut,
+  RotateCcw,
+  Copy,
+  Minus,
+  Square,
+  X,
+  PanelLeftClose,
+  PanelLeftOpen,
+  AlertCircle,
+} from "lucide-react";
+import { SetupScreen } from "./components/SetupScreen";
+import { useAnimatedMenu } from "./hooks/useAnimatedMenu";
+import { ClipsView } from "./components/ClipsView";
+import { ScreenshotsView } from "./components/ScreenshotsView";
+import { SettingsView } from "./components/SettingsView";
+import { ToastContainer } from "./components/ToastContainer";
+import { OverlayToastWindow } from "./components/OverlayToastWindow";
+import { ScreenshotOverlay } from "./components/ScreenshotOverlay";
+import type {
+  AudioTrackInput,
+  CaptureSettings,
+  ClipItem,
+  ClipPreview,
+  DownloadProgressEvent,
+  EnvironmentReport,
+  LibraryMeta,
+  NotificationFilters,
+  RecorderStatus,
+  ScreenshotItem,
+  ToastItem,
+} from "./types";
+import "./App.css";
+
+type Tab = "clips" | "screenshots" | "settings";
+
+const DEFAULT_STATUS: RecorderStatus = {
+  mode: "idle",
+  elapsed_seconds: 0,
+  buffer_seconds: 30,
+  encoder: "h264_mf",
+  fps: 60,
+  current_output: null,
+  last_error: null,
+};
+
+function formatBufferDuration(secs: number): string {
+  if (secs < 60) return `${secs}s`;
+  const m = Math.floor(secs / 60);
+  const s = secs % 60;
+  return s === 0 ? `${m}m` : `${m}m ${s}s`;
+}
+
+export function App() {
+  if (window.location.search.includes("overlay=1")) {
+    return <OverlayToastWindow />;
+  }
+  if (window.location.search.includes("screenshot=1")) {
+    return <ScreenshotOverlay />;
+  }
+
+  const [report, setReport] = useState<EnvironmentReport | null>(null);
+  const [checking, setChecking] = useState(true);
+  const [downloading, setDownloading] = useState(false);
+  const [installError, setInstallError] = useState<string | null>(null);
+  const [enteredApp, setEnteredApp] = useState(false);
+  const [activeTab, setActiveTab] = useState<Tab>("clips");
+  const [windowVisible, setWindowVisible] = useState<boolean>(true);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(
+    () => localStorage.getItem("moment_sidebar_collapsed") === "1"
+  );
+
+  const [status, setStatus] = useState<RecorderStatus>(DEFAULT_STATUS);
+  const [clips, setClips] = useState<ClipItem[]>([]);
+  const [screenshots, setScreenshots] = useState<ScreenshotItem[]>([]);
+  const [libraryMeta, setLibraryMeta] = useState<LibraryMeta>({
+    favorites: [],
+    folders: [],
+    folder_items: {},
+  });
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  // Shared capture settings (configured in Settings tab)
+  const [selectedEncoder, setSelectedEncoder] = useState<string>("h264_mf");
+  const [fps, setFps] = useState<number>(60);
+  const [resolution, setResolution] = useState<string>("");
+  const [bufferSeconds, setBufferSeconds] = useState<number>(30);
+  const [audioTracks, setAudioTracks] = useState<AudioTrackInput[]>([
+    { id: "__desktop__", label: "Desktop Audio" },
+  ]);
+  const [outputDevice, setOutputDevice] = useState<string>("");
+  const [micDevice, setMicDevice] = useState<string>("");
+  const [gpuIndex, setGpuIndex] = useState<string>("");
+  const [monitorIndex, setMonitorIndex] = useState<string>("");
+  const [videoQuality, setVideoQuality] = useState<string>("high");
+  const [customBitrateMbps, setCustomBitrateMbps] = useState<number>(45);
+  const [audioBitrateKbps, setAudioBitrateKbps] = useState<number>(192);
+  const [captureFraming, setCaptureFraming] = useState<string>("original");
+  const [clipShortcut, setClipShortcut] = useState<string>("F9");
+  const [recordShortcut, setRecordShortcut] = useState<string>("F10");
+  const [screenshotShortcut, setScreenshotShortcut] = useState<string>("F11");
+  const [colorPickerShortcut, setColorPickerShortcut] = useState<string>("F12");
+  const [colorCopyFormat, setColorCopyFormat] = useState<string>("hex");
+  const [notificationsEnabled, setNotificationsEnabled] = useState<boolean>(true);
+  const [notificationDurationMs, setNotificationDurationMs] = useState<number>(3000);
+  const [notificationFilters, setNotificationFilters] = useState<NotificationFilters>({
+    clip_saved: true,
+    recording: true,
+    clipping_status: true,
+    screenshot: true,
+    color_picker: true,
+    startup: true,
+    errors: true,
+  });
+  const notificationFiltersRef = useRef<NotificationFilters>(notificationFilters);
+  notificationFiltersRef.current = notificationFilters;
+  const [startWithWindows, setStartWithWindows] = useState<boolean>(false);
+  const [startMinimized, setStartMinimized] = useState<boolean>(false);
+  const [minimizeToTrayOnExit, setMinimizeToTrayOnExit] = useState<boolean>(true);
+  const [telemetryEnabled, setTelemetryEnabled] = useState<boolean>(true);
+  const [confirmExitOpen, setConfirmExitOpen] = useState<boolean>(false);
+  const [clipSound, setClipSound] = useState<string>("chime");
+  const [clipSoundEnabled, setClipSoundEnabled] = useState<boolean>(true);
+  const [screenshotCopyToClipboard, setScreenshotCopyToClipboard] = useState<boolean>(true);
+  const [screenshotSaveToStorage, setScreenshotSaveToStorage] = useState<boolean>(true);
+  const [screenshotShowPreview, setScreenshotShowPreview] = useState<boolean>(false);
+  const [screenshotQuality, setScreenshotQuality] = useState<string>("png");
+  const [screenshotHighlightStyle, setScreenshotHighlightStyle] = useState<string>("accent_rounded");
+  const [screenshotsDir, setScreenshotsDir] = useState<string>("");
+  const [clipNameFormat, setClipNameFormat] = useState<string>("Clip_{date}_{time}");
+  const [recordingNameFormat, setRecordingNameFormat] = useState<string>(
+    "Recording_{date}_{time}"
+  );
+  const [screenshotNameFormat, setScreenshotNameFormat] = useState<string>(
+    "Screenshot_{date}_{time}"
+  );
+  const [theme, setTheme] = useState<string>(() => {
+    return localStorage.getItem("moment_theme") || "default";
+  });
+  useEffect(() => {
+    if (theme === "default") {
+      delete document.documentElement.dataset.theme;
+    } else {
+      document.documentElement.dataset.theme = theme;
+    }
+    localStorage.setItem("moment_theme", theme);
+    emit("theme-changed", theme).catch(() => {});
+  }, [theme]);
+
+  const [customSoundPath, setCustomSoundPath] = useState<string | null>(null);
+  const [settingsLoaded, setSettingsLoaded] = useState<boolean>(false);
+  const autoStartedBufferRef = useRef<boolean>(false);
+  const lastAppliedSettingsRef = useRef<string>("");
+
+  useEffect(() => {
+    const encoders = report?.encoders ?? [];
+    let resolvedEncoder = selectedEncoder;
+    if (encoders.length > 0 && !encoders.some((e) => e.id === selectedEncoder)) {
+      resolvedEncoder = encoders.find((e) => e.hardware)?.id ?? encoders[0].id;
+      setSelectedEncoder(resolvedEncoder);
+    }
+
+    if (
+      enteredApp &&
+      settingsLoaded &&
+      report?.all_required_ready &&
+      !autoStartedBufferRef.current &&
+      status.mode === "idle"
+    ) {
+      autoStartedBufferRef.current = true;
+      lastAppliedSettingsRef.current = JSON.stringify({
+        encoder: resolvedEncoder,
+        fps,
+        resolution,
+        bufferSeconds,
+        audioTracks,
+      });
+      invoke<RecorderStatus>("start_replay_buffer", {
+        encoder: resolvedEncoder,
+        fps,
+        resolution: resolution ? Number(resolution) : null,
+        bufferSeconds,
+        audioTracks,
+      })
+        .then(setStatus)
+        .catch((err) => {
+          setActionError(String(err));
+        });
+    }
+  }, [
+    report,
+    selectedEncoder,
+    enteredApp,
+    settingsLoaded,
+    status.mode,
+    fps,
+    resolution,
+    bufferSeconds,
+    audioTracks,
+  ]);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const timersRef = useRef<Map<string, number>>(new Map());
+
+  useEffect(() => {
+    const timers = timersRef.current;
+    return () => {
+      timers.forEach((id) => window.clearTimeout(id));
+      timers.clear();
+    };
+  }, []);
+  const {
+    menu: globalMenuState,
+    open: openGlobalMenu,
+    close: closeGlobalMenu,
+  } = useAnimatedMenu<{
+    x: number;
+    y: number;
+    selectedText: string;
+  }>();
+  const [uiZoom, setUiZoom] = useState<number>(() => {
+    const saved = Number(localStorage.getItem("moment_ui_zoom"));
+    return Number.isFinite(saved) && saved >= 0.6 && saved <= 1.75 ? saved : 1;
+  });
+
+  const applyZoom = useCallback((nextZoom: number) => {
+    const clamped = Math.round(Math.min(1.75, Math.max(0.6, nextZoom)) * 100) / 100;
+    setUiZoom(clamped);
+    localStorage.setItem("moment_ui_zoom", String(clamped));
+    invoke("set_ui_zoom", { zoom: clamped }).catch(() => {});
+  }, []);
+
+  const dismissToast = useCallback((id: string) => {
+    const existing = timersRef.current.get(id);
+    if (existing) {
+      window.clearTimeout(existing);
+      timersRef.current.delete(id);
+    }
+    setToasts((prev) => {
+      const target = prev.find((t) => t.id === id);
+      if (!target || target.exiting) return prev;
+      return prev.map((t) => (t.id === id ? { ...t, exiting: true } : t));
+    });
+    const removeTimer = window.setTimeout(() => {
+      timersRef.current.delete(id);
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 220);
+    timersRef.current.set(id, removeTimer);
+  }, []);
+
+  const upsertToast = useCallback(
+    (toast: ToastItem) => {
+      const existing = timersRef.current.get(toast.id);
+      if (existing) {
+        window.clearTimeout(existing);
+        timersRef.current.delete(toast.id);
+      }
+
+      const freshToast: ToastItem = { ...toast, exiting: false };
+      setToasts((prev) => {
+        const idx = prev.findIndex((t) => t.id === freshToast.id);
+        if (idx === -1) return [...prev, freshToast];
+        const next = [...prev];
+        next[idx] = freshToast;
+        return next;
+      });
+
+      if (!freshToast.persistent) {
+        const ms = freshToast.durationMs ?? notificationDurationMs;
+        const timer = window.setTimeout(() => {
+          timersRef.current.delete(freshToast.id);
+          dismissToast(freshToast.id);
+        }, ms);
+        timersRef.current.set(freshToast.id, timer);
+      }
+    },
+    [dismissToast, notificationDurationMs]
+  );
+
+  useEffect(() => {
+    const onWindowError = (e: ErrorEvent) => {
+      const msg = e.error?.message || e.message || "Unhandled window error";
+      invoke("report_telemetry_error", {
+        origin: "frontend.window_error",
+        error: String(msg),
+      }).catch(() => {});
+    };
+    const onUnhandledRejection = (e: PromiseRejectionEvent) => {
+      const msg =
+        e.reason instanceof Error ? e.reason.message : String(e.reason ?? "Unhandled rejection");
+      invoke("report_telemetry_error", {
+        origin: "frontend.unhandled_rejection",
+        error: msg,
+      }).catch(() => {});
+    };
+    window.addEventListener("error", onWindowError);
+    window.addEventListener("unhandledrejection", onUnhandledRejection);
+    return () => {
+      window.removeEventListener("error", onWindowError);
+      window.removeEventListener("unhandledrejection", onUnhandledRejection);
+    };
+  }, []);
+
+  const pushToast = useCallback(
+    (
+      title: string,
+      description?: string,
+      variant: ToastItem["variant"] = "default",
+      durationMs?: number,
+      icon?: ToastItem["icon"]
+    ) => {
+      if (variant === "error") {
+        const originSlug =
+          title
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, "_")
+            .replace(/^_|_$/g, "") || "error";
+        invoke("report_telemetry_error", {
+          origin: `ui.${originSlug}`,
+          error: description || title,
+        }).catch(() => {});
+      }
+
+      const f = notificationFiltersRef.current;
+      const lower = title.toLowerCase();
+      if ((variant === "error" || lower.includes("failed")) && !f.errors) return;
+      if (lower.includes("screenshot") && !f.screenshot) return;
+      if (lower.startsWith("copied ") && !f.color_picker) return;
+      if ((lower.includes("recording") || lower.includes("capture stopped")) && !f.recording) return;
+      if (lower.includes("replay clip saved") && !f.clip_saved) return;
+      if (lower.includes("clipping") && !f.clipping_status) return;
+
+      const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      upsertToast({ id, title, description, variant, durationMs, icon });
+    },
+    [upsertToast]
+  );
+
+  const runCheck = useCallback(async (autoEnterIfReady = false) => {
+    setChecking(true);
+    setInstallError(null);
+    try {
+      const res = await invoke<EnvironmentReport>("check_environment");
+      setReport(res);
+      if (autoEnterIfReady && res.setup_completed && res.all_required_ready) {
+        setEnteredApp(true);
+      }
+    } catch (err) {
+      setInstallError(String(err));
+    } finally {
+      setChecking(false);
+    }
+  }, []);
+
+  const refreshScreenshots = useCallback(async () => {
+    try {
+      const list = await invoke<ScreenshotItem[]>("list_screenshots");
+      setScreenshots(list);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const refreshClips = useCallback(async () => {
+    try {
+      const list = await invoke<ClipItem[]>("list_clips");
+      setClips(list);
+      // Hydrate missing durations & thumbnails with bounded concurrency so UI stays responsive
+      const pending = list.filter(
+        (item) => !item.thumbnail_path || item.duration_seconds === null
+      );
+      if (pending.length === 0) return;
+
+      const concurrency = 3;
+      let cursor = 0;
+      const runWorker = async () => {
+        while (cursor < pending.length) {
+          const item = pending[cursor++];
+          try {
+            const preview = await invoke<ClipPreview>("prepare_clip_preview", {
+              path: item.path,
+            });
+            if (!preview.path) continue;
+            setClips((prev) =>
+              prev.map((c) =>
+                c.path === preview.path
+                  ? {
+                      ...c,
+                      duration_seconds:
+                        preview.duration_seconds ?? c.duration_seconds,
+                      thumbnail_path:
+                        preview.thumbnail_path ?? c.thumbnail_path,
+                    }
+                  : c
+              )
+            );
+          } catch {
+            // Ignore per-clip preview error
+          }
+        }
+      };
+
+      await Promise.all(
+        Array.from({ length: Math.min(concurrency, pending.length) }, () =>
+          runWorker()
+        )
+      );
+    } catch {
+      // Ignore if clips folder isn't ready yet
+    }
+  }, []);
+
+  const refreshStatus = useCallback(async () => {
+    try {
+      const st = await invoke<RecorderStatus>("get_recorder_status");
+      setStatus((prev) => {
+        const sameElapsed =
+          st.mode !== "recording" || prev.elapsed_seconds === st.elapsed_seconds;
+        if (
+          prev.mode === st.mode &&
+          sameElapsed &&
+          prev.buffer_seconds === st.buffer_seconds &&
+          prev.last_error === st.last_error
+        ) {
+          return prev;
+        }
+        return st;
+      });
+    } catch {
+      // Ignore transient errors
+    }
+  }, []);
+
+  useEffect(() => {
+    applyZoom(uiZoom);
+  }, []); // Apply saved zoom once on mount
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        closeGlobalMenu();
+        return;
+      }
+      if (!(e.ctrlKey || e.metaKey)) return;
+      if (e.key === "=" || e.key === "+" || e.code === "NumpadAdd") {
+        e.preventDefault();
+        applyZoom(uiZoom + 0.1);
+      } else if (e.key === "-" || e.key === "_" || e.code === "NumpadSubtract") {
+        e.preventDefault();
+        applyZoom(uiZoom - 0.1);
+      } else if (e.key === "0" || e.code === "Numpad0") {
+        e.preventDefault();
+        applyZoom(1);
+      }
+    };
+
+    const onWheel = (e: WheelEvent) => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      e.preventDefault();
+      applyZoom(uiZoom + (e.deltaY < 0 ? 0.1 : -0.1));
+    };
+
+    const onContextMenu = (e: MouseEvent) => {
+      e.preventDefault();
+      if ((e.target as HTMLElement | null)?.closest(".context-menu")) {
+        return;
+      }
+      const selectedText = window.getSelection()?.toString().trim() ?? "";
+      const menuWidth = 200;
+      const menuHeight = 230;
+      const x = Math.min(e.clientX, window.innerWidth - menuWidth - 10);
+      const y = Math.min(e.clientY, window.innerHeight - menuHeight - 10);
+      openGlobalMenu({ x, y, selectedText });
+    };
+
+    const handleCloseGlobalMenu = () => closeGlobalMenu();
+    const onMouseDown = (e: MouseEvent) => {
+      if ((e.target as HTMLElement | null)?.closest(".context-menu")) return;
+      closeGlobalMenu();
+    };
+    const onDragStart = (e: DragEvent) => {
+      if ((e.target as HTMLElement | null)?.closest("[draggable='true']")) return;
+      e.preventDefault();
+    };
+    const onSelectStart = (e: Event) => {
+      const el = e.target as HTMLElement | null;
+      if (
+        el?.tagName === "INPUT" ||
+        el?.tagName === "TEXTAREA" ||
+        el?.isContentEditable
+      ) {
+        return;
+      }
+      e.preventDefault();
+      window.getSelection()?.removeAllRanges();
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("wheel", onWheel, { passive: false });
+    window.addEventListener("contextmenu", onContextMenu);
+    window.addEventListener("click", handleCloseGlobalMenu);
+    window.addEventListener("mousedown", onMouseDown);
+    window.addEventListener("dragstart", onDragStart);
+    window.addEventListener("selectstart", onSelectStart);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("wheel", onWheel);
+      window.removeEventListener("contextmenu", onContextMenu);
+      window.removeEventListener("click", handleCloseGlobalMenu);
+      window.removeEventListener("mousedown", onMouseDown);
+      window.removeEventListener("dragstart", onDragStart);
+      window.removeEventListener("selectstart", onSelectStart);
+    };
+  }, [uiZoom, applyZoom]);
+
+  useEffect(() => {
+    runCheck(true);
+    refreshClips();
+    refreshScreenshots();
+    refreshStatus();
+    invoke<{
+      clip_shortcut: string;
+      record_shortcut: string;
+      screenshot_shortcut: string;
+      color_picker_shortcut: string;
+    }>("get_keybinds")
+      .then((kb) => {
+        setClipShortcut(kb.clip_shortcut);
+        setRecordShortcut(kb.record_shortcut);
+        setScreenshotShortcut(kb.screenshot_shortcut);
+        if (kb.color_picker_shortcut) setColorPickerShortcut(kb.color_picker_shortcut);
+      })
+      .catch(() => {});
+    invoke<string>("get_color_copy_format")
+      .then((fmt) => {
+        if (fmt) setColorCopyFormat(fmt);
+      })
+      .catch(() => {});
+    invoke<boolean>("get_notifications_enabled")
+      .then(setNotificationsEnabled)
+      .catch(() => {});
+    invoke<number>("get_notification_duration")
+      .then((dur) => {
+        if (dur) setNotificationDurationMs(dur);
+      })
+      .catch(() => {});
+    invoke<NotificationFilters>("get_notification_filters")
+      .then((nf) => {
+        if (nf) setNotificationFilters(nf);
+      })
+      .catch(() => {});
+    invoke<{
+      start_with_windows: boolean;
+      start_minimized: boolean;
+      minimize_to_tray_on_exit: boolean;
+    }>("get_startup_settings")
+      .then((st) => {
+        setStartWithWindows(st.start_with_windows);
+        setStartMinimized(st.start_minimized);
+        setMinimizeToTrayOnExit(st.minimize_to_tray_on_exit);
+      })
+      .catch(() => {});
+    invoke<{
+      clip_sound: string;
+      clip_sound_enabled: boolean;
+      custom_sound_path: string | null;
+    }>("get_clip_sound_settings")
+      .then((cs) => {
+        setClipSound(cs.clip_sound);
+        setClipSoundEnabled(cs.clip_sound_enabled);
+        setCustomSoundPath(cs.custom_sound_path);
+      })
+      .catch(() => {});
+    invoke<boolean>("get_telemetry_enabled")
+      .then((enabled) => setTelemetryEnabled(Boolean(enabled)))
+      .catch(() => {});
+    invoke<{
+      copy_to_clipboard: boolean;
+      save_to_storage: boolean;
+      show_preview: boolean;
+      quality: string;
+      highlight_style: string;
+      screenshots_dir: string;
+    }>("get_screenshot_settings")
+      .then((ss) => {
+        setScreenshotCopyToClipboard(ss.copy_to_clipboard);
+        setScreenshotSaveToStorage(ss.save_to_storage);
+        setScreenshotShowPreview(Boolean(ss.show_preview));
+        if (ss.quality) setScreenshotQuality(ss.quality);
+        if (ss.highlight_style) setScreenshotHighlightStyle(ss.highlight_style);
+        setScreenshotsDir(ss.screenshots_dir);
+      })
+      .catch(() => {});
+    invoke<{
+      clip_name_format: string;
+      recording_name_format: string;
+      screenshot_name_format: string;
+    }>("get_name_formats")
+      .then((nf) => {
+        setClipNameFormat(nf.clip_name_format);
+        if (nf.recording_name_format) setRecordingNameFormat(nf.recording_name_format);
+        setScreenshotNameFormat(nf.screenshot_name_format);
+      })
+      .catch(() => {});
+    invoke<LibraryMeta>("get_library_meta")
+      .then((m) => setLibraryMeta(m))
+      .catch(() => {});
+    invoke<CaptureSettings>("get_capture_settings")
+      .then((s) => {
+        if (s.encoder) setSelectedEncoder(s.encoder);
+        if (s.fps) setFps(s.fps);
+        setResolution(s.resolution ? String(s.resolution) : "");
+        if (s.buffer_seconds) setBufferSeconds(s.buffer_seconds);
+        if (Array.isArray(s.audio_tracks)) setAudioTracks(s.audio_tracks);
+        setOutputDevice(s.output_device ?? "");
+        setMicDevice(s.mic_device ?? "");
+        setGpuIndex(s.gpu_index !== null && s.gpu_index !== undefined ? String(s.gpu_index) : "");
+        setMonitorIndex(
+          s.monitor_index !== null && s.monitor_index !== undefined ? String(s.monitor_index) : ""
+        );
+        if (s.video_quality) setVideoQuality(s.video_quality);
+        if (s.custom_bitrate_mbps) setCustomBitrateMbps(s.custom_bitrate_mbps);
+        if (s.audio_bitrate_kbps) setAudioBitrateKbps(s.audio_bitrate_kbps);
+        if (s.capture_framing) setCaptureFraming(s.capture_framing);
+      })
+      .catch(() => {})
+      .finally(() => setSettingsLoaded(true));
+  }, [runCheck, refreshClips, refreshStatus]);
+
+  useEffect(() => {
+    if (!settingsLoaded) return;
+    const snapshot = JSON.stringify({
+      encoder: selectedEncoder,
+      fps,
+      resolution,
+      bufferSeconds,
+      audioTracks,
+      outputDevice,
+      micDevice,
+      gpuIndex,
+      monitorIndex,
+      videoQuality,
+      customBitrateMbps,
+      audioBitrateKbps,
+      captureFraming,
+    });
+    invoke("save_capture_settings", {
+      settings: {
+        encoder: selectedEncoder,
+        fps,
+        resolution: resolution ? Number(resolution) : null,
+        buffer_seconds: bufferSeconds,
+        audio_tracks: audioTracks,
+        output_device: outputDevice || null,
+        mic_device: micDevice || null,
+        gpu_index: gpuIndex ? Number(gpuIndex) : null,
+        monitor_index: monitorIndex ? Number(monitorIndex) : null,
+        video_quality: videoQuality,
+        custom_bitrate_mbps: customBitrateMbps,
+        audio_bitrate_kbps: audioBitrateKbps,
+        capture_framing: captureFraming,
+      },
+    }).catch(() => {});
+
+    // Restart active replay buffer automatically when capture settings change
+    if (
+      status.mode === "buffering" &&
+      lastAppliedSettingsRef.current &&
+      lastAppliedSettingsRef.current !== snapshot
+    ) {
+      const timer = window.setTimeout(async () => {
+        lastAppliedSettingsRef.current = snapshot;
+        try {
+          await invoke("stop_recording");
+          const st = await invoke<RecorderStatus>("start_replay_buffer", {
+            encoder: selectedEncoder,
+            fps,
+            resolution: resolution ? Number(resolution) : null,
+            bufferSeconds,
+            audioTracks,
+          });
+          setStatus(st);
+        } catch (err) {
+          setActionError(String(err));
+        }
+      }, 450);
+      return () => window.clearTimeout(timer);
+    }
+  }, [
+    settingsLoaded,
+    selectedEncoder,
+    fps,
+    resolution,
+    bufferSeconds,
+    audioTracks,
+    outputDevice,
+    micDevice,
+    gpuIndex,
+    monitorIndex,
+    videoQuality,
+    customBitrateMbps,
+    audioBitrateKbps,
+    captureFraming,
+    status.mode,
+  ]);
+
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (!document.hidden) {
+        refreshStatus();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
+    if (status.mode !== "recording") {
+      return () => document.removeEventListener("visibilitychange", onVisibilityChange);
+    }
+
+    const id = setInterval(() => {
+      if (!document.hidden) {
+        refreshStatus();
+      }
+    }, 1000);
+
+    return () => {
+      clearInterval(id);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [status.mode, refreshStatus]);
+
+  useEffect(() => {
+    const unlistenPromise = listen<DownloadProgressEvent>(
+      "download-progress",
+      (event) => {
+        const p = event.payload;
+        if (p.stage === "downloading" || p.stage === "extracting") {
+          upsertToast({
+            id: p.id,
+            title: p.title,
+            description: p.detail,
+            variant: "progress",
+            progress: p.percent,
+            persistent: true,
+          });
+        } else if (p.stage === "done") {
+          upsertToast({
+            id: p.id,
+            title: p.title,
+            description: p.detail,
+            variant: "success",
+            persistent: false,
+            durationMs: 15000,
+          });
+        } else if (p.stage === "error") {
+          upsertToast({
+            id: p.id,
+            title: `${p.title} failed`,
+            description: p.detail,
+            variant: "error",
+            persistent: false,
+            durationMs: 15000,
+          });
+        }
+      }
+    );
+
+    const unlistenShortcut = listen<{
+      action: string;
+      detail: string | null;
+      error: string | null;
+    }>("shortcut-action", (event) => {
+      const p = event.payload;
+      refreshStatus();
+      if (p.action === "replay_saved") {
+        refreshClips();
+        const fileName = p.detail?.split(/[\\/]/).pop() ?? "Replay saved";
+        pushToast(`Replay clip saved (${clipShortcut})`, fileName, "success", undefined, "film");
+      } else if (p.action === "recording_started") {
+        pushToast(
+          `Recording started (${recordShortcut})`,
+          p.detail ?? "Capturing primary monitor.",
+          "default",
+          undefined,
+          "record"
+        );
+      } else if (p.action === "recording_stopped") {
+        refreshClips();
+        pushToast(
+          `Recording stopped (${recordShortcut})`,
+          p.detail ?? "Saved to your clips library.",
+          "success",
+          undefined,
+          "film"
+        );
+      } else if (p.action === "buffer_started") {
+        pushToast("Clipping started", "Listening in the background.", "default", undefined, "record");
+      } else if (p.action === "buffer_stopped") {
+        pushToast("Clipping stopped", undefined, "default");
+      } else if (p.error) {
+        pushToast("Shortcut action failed", p.error, "error");
+      }
+    });
+
+    const unlistenTrayNav = listen<Tab>("tray-navigate", (event) => {
+      setEnteredApp(true);
+      setActiveTab(event.payload);
+    });
+
+    const unlistenShotSaved = listen<string>("screenshot-saved", () => {
+      refreshScreenshots();
+    });
+
+    const unlistenColorPicked = listen<{
+      hex: string;
+      formatted: string;
+      r: number;
+      g: number;
+      b: number;
+    }>("color-picked", (event) => {
+      const { hex, formatted, r, g, b } = event.payload;
+      pushToast(`Copied ${formatted || hex}`, `${hex} • RGB(${r}, ${g}, ${b})`, "success", undefined, "check");
+    });
+
+    const unlistenConfirmExit = listen("confirm-exit-requested", () => {
+      setConfirmExitOpen(true);
+    });
+    const unlistenWinVis = listen<boolean>("main-window-visibility", (event) => {
+      const visible = Boolean(event.payload);
+      setWindowVisible(visible);
+      if (visible) {
+        refreshStatus();
+        refreshClips();
+        refreshScreenshots();
+      }
+    });
+
+    return () => {
+      unlistenPromise.then((unlisten) => unlisten());
+      unlistenShortcut.then((unlisten) => unlisten());
+      unlistenTrayNav.then((unlisten) => unlisten());
+      unlistenShotSaved.then((unlisten) => unlisten());
+      unlistenColorPicked.then((unlisten) => unlisten());
+      unlistenConfirmExit.then((unlisten) => unlisten());
+      unlistenWinVis.then((unlisten) => unlisten());
+    };
+  }, [upsertToast, refreshStatus, refreshClips, refreshScreenshots, pushToast, clipShortcut, recordShortcut]);
+
+  const handleDownloadFfmpeg = async () => {
+    setDownloading(true);
+    setInstallError(null);
+    try {
+      const res = await invoke<EnvironmentReport>("download_ffmpeg");
+      setReport(res);
+    } catch (err) {
+      setInstallError(String(err));
+    } finally {
+      setDownloading(false);
+    }
+  };
+
+  const handleUninstallDependencies = async () => {
+    setChecking(true);
+    setInstallError(null);
+    try {
+      const res = await invoke<EnvironmentReport>("uninstall_dependencies");
+      setReport(res);
+      pushToast(
+        "Dependencies uninstalled",
+        "Removed local clip processing tools.",
+        "default",
+        undefined,
+        "trash"
+      );
+    } catch (err) {
+      setInstallError(String(err));
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  const handleSetCustomDir = async (dir: string) => {
+    setChecking(true);
+    setInstallError(null);
+    try {
+      const res = await invoke<EnvironmentReport>("set_custom_ffmpeg_dir", {
+        dir,
+      });
+      setReport(res);
+    } catch (err) {
+      setInstallError(String(err));
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  const handleChangeClipsDir = async () => {
+    setInstallError(null);
+    try {
+      const res = await invoke<EnvironmentReport | null>("pick_clips_dir");
+      if (res) {
+        setReport(res);
+        await refreshClips();
+        pushToast("Clips folder updated", res.clips_dir, "success", undefined, "folder");
+      }
+    } catch (err) {
+      setInstallError(String(err));
+    }
+  };
+
+  const handleContinue = async () => {
+    try {
+      await invoke("complete_setup");
+    } catch {
+      // Non-fatal
+    }
+    setEnteredApp(true);
+    setActiveTab("clips");
+    refreshClips();
+  };
+
+  const handleStartRecording = async () => {
+    setActionError(null);
+    try {
+      const st = await invoke<RecorderStatus>("start_recording", {
+        encoder: selectedEncoder,
+        fps,
+        resolution: resolution ? Number(resolution) : null,
+        audioTracks,
+      });
+      setStatus(st);
+      const detail = st.buffer_paused_for_recording
+        ? "Clipping disabled while recording"
+        : "Capturing primary monitor";
+      invoke("notify_screen", {
+        title: "Recording started",
+        detail,
+        variant: "default",
+      }).catch(() => {});
+    } catch (err) {
+      setActionError(String(err));
+    }
+  };
+
+  const handleStopRecording = async () => {
+    setActionError(null);
+    try {
+      const wasRecording = status.mode === "recording";
+      const st = await invoke<RecorderStatus>("stop_recording");
+      setStatus(st);
+      await refreshClips();
+      if (wasRecording) {
+        const detail =
+          st.mode === "buffering"
+            ? "Saved to your clips library • Clipping restarted"
+            : "Saved to your clips library";
+        pushToast("Capture stopped", detail, "success", undefined, "film");
+        invoke("notify_screen", {
+          title: "Recording stopped",
+          detail,
+          variant: "success",
+        }).catch(() => {});
+      }
+    } catch (err) {
+      setActionError(String(err));
+    }
+  };
+
+  const handleRestartRecorder = async () => {
+    setActionError(null);
+    try {
+      const st = await invoke<RecorderStatus>("restart_recorder");
+      setStatus(st);
+      pushToast(
+        "Recorder restarted",
+        st.mode === "recording"
+          ? "Recording restarted with current settings."
+          : "Clipping restarted and listening.",
+        "success",
+        undefined,
+        "record"
+      );
+    } catch (err) {
+      pushToast("Restart recorder failed", String(err), "error");
+    }
+  };
+
+  const handleStartBuffer = async () => {
+    setActionError(null);
+    try {
+      const st = await invoke<RecorderStatus>("start_replay_buffer", {
+        encoder: selectedEncoder,
+        fps,
+        resolution: resolution ? Number(resolution) : null,
+        bufferSeconds,
+        audioTracks,
+      });
+      setStatus(st);
+    } catch (err) {
+      setActionError(String(err));
+    }
+  };
+
+  const handleSaveReplay = async () => {
+    setActionError(null);
+    try {
+      const savedPath = await invoke<string>("save_replay_clip");
+      await refreshClips();
+      const fileName = savedPath.split(/[\\/]/).pop() ?? savedPath;
+      pushToast("Replay clip saved", fileName, "success", undefined, "film");
+      invoke("notify_screen", {
+        title: "Replay clip saved",
+        detail: fileName,
+        variant: "success",
+      }).catch(() => {});
+    } catch (err) {
+      setActionError(String(err));
+    }
+  };
+
+  const handleDeleteClips = async (paths: string[]) => {
+    setActionError(null);
+    try {
+      for (const path of paths) {
+        await invoke("delete_clip", { path });
+      }
+      await refreshClips();
+      pushToast(
+        paths.length === 1 ? "Clip deleted" : `${paths.length} clips deleted`,
+        undefined,
+        "default",
+        undefined,
+        "trash"
+      );
+    } catch (err) {
+      setActionError(String(err));
+    }
+  };
+
+  const handleChangeScreenshotsDir = async () => {
+    setInstallError(null);
+    try {
+      const res = await invoke<string | null>("pick_screenshots_dir");
+      if (res) {
+        setScreenshotsDir(res);
+        await refreshScreenshots();
+        pushToast("Screenshots folder updated", res, "success", undefined, "folder");
+      }
+    } catch (err) {
+      setInstallError(String(err));
+    }
+  };
+
+  const handleToggleFavorite = useCallback(
+    async (paths: string[], favorite: boolean) => {
+      try {
+        const updated = await invoke<LibraryMeta>("toggle_favorite", { paths, favorite });
+        setLibraryMeta(updated);
+      } catch (err) {
+        pushToast("Favorite failed", String(err), "error");
+      }
+    },
+    [pushToast]
+  );
+
+  const handleCreateFolder = useCallback(
+    async (kind: "clips" | "screenshots", name: string) => {
+      const updated = await invoke<LibraryMeta>("create_library_folder", { kind, name });
+      setLibraryMeta(updated);
+      pushToast("Folder created", name.trim(), "success", undefined, "folder");
+    },
+    [pushToast]
+  );
+
+  const handleRenameFolder = useCallback(
+    async (folderId: string, name: string) => {
+      const updated = await invoke<LibraryMeta>("rename_library_folder", { folderId, name });
+      setLibraryMeta(updated);
+      pushToast("Folder renamed", name.trim(), "success", undefined, "folder");
+    },
+    [pushToast]
+  );
+
+  const handleDeleteFolder = useCallback(
+    async (folderId: string, folderName: string) => {
+      try {
+        const updated = await invoke<LibraryMeta>("delete_library_folder", { folderId });
+        setLibraryMeta(updated);
+        pushToast("Folder deleted", `${folderName} removed (files kept)`, "default", undefined, "folder");
+      } catch (err) {
+        pushToast("Delete folder failed", String(err), "error");
+      }
+    },
+    [pushToast]
+  );
+
+  const handleAssignToFolder = useCallback(
+    async (paths: string[], folderId: string | null, folderName?: string) => {
+      try {
+        const updated = await invoke<LibraryMeta>("assign_items_to_folder", { paths, folderId });
+        setLibraryMeta(updated);
+        const label = paths.length === 1 ? "1 item" : `${paths.length} items`;
+        pushToast(
+          folderId ? "Added to folder" : "Removed from folder",
+          folderId && folderName ? `${label} → ${folderName}` : label,
+          "success",
+          undefined,
+          "folder"
+        );
+      } catch (err) {
+        pushToast("Move failed", String(err), "error");
+      }
+    },
+    [pushToast]
+  );
+
+  const handleChangeScreenshotSettings = async (
+    copyToClipboard: boolean,
+    saveToStorage: boolean,
+    showPreview: boolean,
+    quality: string,
+    highlightStyle: string
+  ) => {
+    setScreenshotCopyToClipboard(copyToClipboard);
+    setScreenshotSaveToStorage(saveToStorage);
+    setScreenshotShowPreview(showPreview);
+    setScreenshotQuality(quality);
+    setScreenshotHighlightStyle(highlightStyle);
+    try {
+      const res = await invoke<{
+        copy_to_clipboard: boolean;
+        save_to_storage: boolean;
+        show_preview: boolean;
+        quality: string;
+        highlight_style: string;
+        screenshots_dir: string;
+      }>("set_screenshot_settings", {
+        copyToClipboard,
+        saveToStorage,
+        showPreview,
+        quality,
+        highlightStyle,
+      });
+      setScreenshotCopyToClipboard(res.copy_to_clipboard);
+      setScreenshotSaveToStorage(res.save_to_storage);
+      setScreenshotShowPreview(Boolean(res.show_preview));
+      if (res.quality) setScreenshotQuality(res.quality);
+      if (res.highlight_style) setScreenshotHighlightStyle(res.highlight_style);
+      setScreenshotsDir(res.screenshots_dir);
+    } catch (err) {
+      pushToast("Screenshot setting failed", String(err), "error");
+    }
+  };
+
+  const handleChangeNameFormats = async (
+    nextClipFormat: string,
+    nextRecordingFormat: string,
+    nextScreenshotFormat: string
+  ) => {
+    setClipNameFormat(nextClipFormat);
+    setRecordingNameFormat(nextRecordingFormat);
+    setScreenshotNameFormat(nextScreenshotFormat);
+    try {
+      await invoke("set_name_formats", {
+        clipNameFormat: nextClipFormat,
+        recordingNameFormat: nextRecordingFormat,
+        screenshotNameFormat: nextScreenshotFormat,
+      });
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleOpenFolder = async () => {
+    try {
+      await invoke("open_clips_folder");
+    } catch (err) {
+      setActionError(String(err));
+    }
+  };
+
+  const handleTakeScreenshot = async () => {
+    setActionError(null);
+    try {
+      await invoke("trigger_screenshot");
+    } catch (err) {
+      setActionError(String(err));
+    }
+  };
+
+  const handlePickColor = async () => {
+    setActionError(null);
+    try {
+      await invoke("trigger_color_picker");
+    } catch (err) {
+      setActionError(String(err));
+    }
+  };
+
+  const handleDeleteScreenshots = async (paths: string[]) => {
+    setActionError(null);
+    try {
+      for (const path of paths) {
+        await invoke("delete_screenshot", { path });
+      }
+      await refreshScreenshots();
+      pushToast(
+        paths.length === 1 ? "Screenshot deleted" : `${paths.length} screenshots deleted`,
+        undefined,
+        "default",
+        undefined,
+        "trash"
+      );
+    } catch (err) {
+      setActionError(String(err));
+    }
+  };
+
+  const handleOpenScreenshotsFolder = async () => {
+    try {
+      await invoke("open_screenshots_folder");
+    } catch (err) {
+      setActionError(String(err));
+    }
+  };
+
+  const renderGlobalMenu = () =>
+    globalMenuState && (
+      <div
+        key={globalMenuState.key}
+        className={`context-menu context-menu-wide ${globalMenuState.closing ? "is-closing" : ""}`}
+        style={{ left: globalMenuState.value.x, top: globalMenuState.value.y }}
+        onClick={(e) => e.stopPropagation()}
+        onContextMenu={(e) => e.preventDefault()}
+      >
+        {globalMenuState.value.selectedText && (
+          <>
+            <button
+              type="button"
+              className="context-item"
+              onClick={() => {
+                navigator.clipboard.writeText(globalMenuState.value.selectedText).catch(() => {});
+                closeGlobalMenu();
+              }}
+            >
+              <Copy size={14} />
+              <span>Copy</span>
+            </button>
+            <div className="context-divider" />
+          </>
+        )}
+        <button
+          type="button"
+          className="context-item"
+          onClick={() => {
+            refreshClips();
+            runCheck(false);
+            closeGlobalMenu();
+          }}
+        >
+          <RefreshCw size={14} />
+          <span>Refresh</span>
+        </button>
+        <button
+          type="button"
+          className="context-item"
+          onClick={() => {
+            handleOpenFolder();
+            closeGlobalMenu();
+          }}
+        >
+          <FolderOpen size={14} />
+          <span>Open Clips Folder</span>
+        </button>
+        <div className="context-divider" />
+        <button
+          type="button"
+          className="context-item"
+          onClick={() => {
+            applyZoom(uiZoom + 0.1);
+            closeGlobalMenu();
+          }}
+        >
+          <ZoomIn size={14} />
+          <span>Zoom In</span>
+          <kbd className="menu-kbd">Ctrl+</kbd>
+        </button>
+        <button
+          type="button"
+          className="context-item"
+          onClick={() => {
+            applyZoom(uiZoom - 0.1);
+            closeGlobalMenu();
+          }}
+        >
+          <ZoomOut size={14} />
+          <span>Zoom Out</span>
+          <kbd className="menu-kbd">Ctrl-</kbd>
+        </button>
+        <button
+          type="button"
+          className="context-item"
+          onClick={() => {
+            applyZoom(1);
+            closeGlobalMenu();
+          }}
+        >
+          <RotateCcw size={14} />
+          <span>Reset Zoom</span>
+          <kbd className="menu-kbd">Ctrl+0</kbd>
+        </button>
+      </div>
+    );
+
+  const renderConfirmExitModal = () =>
+    confirmExitOpen && (
+      <div
+        className="modal-backdrop"
+        onClick={(e) => {
+          e.stopPropagation();
+          setConfirmExitOpen(false);
+        }}
+      >
+        <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+          <div className="modal-header">
+            <div className="modal-title-warn">
+              <AlertCircle size={16} />
+              <h3>Are you sure you want to exit?</h3>
+            </div>
+            <button
+              type="button"
+              className="toast-close"
+              onClick={() => setConfirmExitOpen(false)}
+            >
+              <X size={15} />
+            </button>
+          </div>
+          <p className="modal-warn-text">
+            Closing Moment completely will stop background clipping and recording, so you won&apos;t be able to clip or use global shortcuts until you reopen it.
+          </p>
+          <div className="modal-actions">
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => setConfirmExitOpen(false)}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={async () => {
+                await handleChangeStartup(startWithWindows, startMinimized, true);
+                setConfirmExitOpen(false);
+                appWindow.close();
+              }}
+            >
+              Enable Minimize to Tray
+            </button>
+            <button
+              type="button"
+              className="btn btn-danger"
+              onClick={() => {
+                invoke("exit_app").catch(() => {});
+              }}
+            >
+              Exit
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+
+  const handleToggleTelemetry = async (enabled: boolean) => {
+    setTelemetryEnabled(enabled);
+    try {
+      const saved = await invoke<boolean>("set_telemetry_enabled", { enabled });
+      setTelemetryEnabled(saved);
+    } catch (err) {
+      setTelemetryEnabled(!enabled);
+      pushToast("Privacy setting failed", String(err), "error");
+    }
+  };
+
+  const handleToggleNotifications = async (enabled: boolean) => {
+    setNotificationsEnabled(enabled);
+    try {
+      const res = await invoke<boolean>("set_notifications_enabled", { enabled });
+      setNotificationsEnabled(res);
+    } catch (err) {
+      setNotificationsEnabled(!enabled);
+      pushToast("Notification setting failed", String(err), "error");
+    }
+  };
+
+  const handleChangeNotificationDuration = async (durationMs: number) => {
+    setNotificationDurationMs(durationMs);
+    try {
+      const res = await invoke<number>("set_notification_duration", { durationMs });
+      setNotificationDurationMs(res);
+    } catch (err) {
+      pushToast("Notification duration failed", String(err), "error");
+    }
+  };
+
+  const handleChangeNotificationFilters = async (next: NotificationFilters) => {
+    setNotificationFilters(next);
+    try {
+      const saved = await invoke<NotificationFilters>("set_notification_filters", {
+        filters: next,
+      });
+      setNotificationFilters(saved);
+    } catch (err) {
+      pushToast("Notification filter failed", String(err), "error");
+    }
+  };
+
+  const handleChangeStartup = async (
+    nextStartWithWindows: boolean,
+    nextStartMinimized: boolean,
+    nextMinimizeToTrayOnExit: boolean
+  ) => {
+    try {
+      const res = await invoke<{
+        start_with_windows: boolean;
+        start_minimized: boolean;
+        minimize_to_tray_on_exit: boolean;
+      }>("set_startup_settings", {
+        startWithWindows: nextStartWithWindows,
+        startMinimized: nextStartMinimized,
+        minimizeToTrayOnExit: nextMinimizeToTrayOnExit,
+      });
+      setStartWithWindows(res.start_with_windows);
+      setStartMinimized(res.start_minimized);
+      setMinimizeToTrayOnExit(res.minimize_to_tray_on_exit);
+    } catch (err) {
+      pushToast("Startup setting failed", String(err), "error");
+    }
+  };
+
+  const handleToggleClipSound = async (enabled: boolean) => {
+    setClipSoundEnabled(enabled);
+    try {
+      const res = await invoke<boolean>("set_clip_sound_enabled", { enabled });
+      setClipSoundEnabled(res);
+    } catch (err) {
+      setClipSoundEnabled(!enabled);
+      pushToast("Clip sound toggle failed", String(err), "error");
+    }
+  };
+
+  const handleChangeClipSound = async (nextSound: string) => {
+    setClipSound(nextSound);
+    try {
+      const res = await invoke<{
+        clip_sound: string;
+        clip_sound_enabled: boolean;
+        custom_sound_path: string | null;
+      }>("set_clip_sound", { clipSound: nextSound });
+      setClipSound(res.clip_sound);
+      setClipSoundEnabled(res.clip_sound_enabled);
+      setCustomSoundPath(res.custom_sound_path);
+      if (res.clip_sound_enabled && nextSound !== "off") {
+        invoke("preview_clip_sound", { clipSound: nextSound }).catch(() => {});
+      }
+    } catch (err) {
+      pushToast("Clip sound failed", String(err), "error");
+    }
+  };
+
+  const handlePreviewClipSound = () => {
+    invoke("preview_clip_sound", { clipSound }).catch(() => {});
+  };
+
+  const handlePickCustomSound = async () => {
+    try {
+      const res = await invoke<{
+        clip_sound: string;
+        custom_sound_path: string | null;
+      } | null>("pick_custom_sound_file");
+      if (res) {
+        setClipSound(res.clip_sound);
+        setCustomSoundPath(res.custom_sound_path);
+      }
+    } catch (err) {
+      pushToast("Custom sound failed", String(err), "error");
+    }
+  };
+
+  const handleResetSettings = async () => {
+    try {
+      const res = await invoke<{
+        clip_shortcut: string;
+        record_shortcut: string;
+        screenshot_shortcut: string;
+        color_picker_shortcut: string;
+        color_copy_format: string;
+        notifications_enabled: boolean;
+        notification_duration_ms: number;
+        notification_filters: NotificationFilters;
+        start_with_windows: boolean;
+        start_minimized: boolean;
+        minimize_to_tray_on_exit: boolean;
+        clip_sound: string;
+        clip_sound_enabled: boolean;
+        custom_sound_path: string | null;
+        screenshot_copy_to_clipboard: boolean;
+        screenshot_save_to_storage: boolean;
+        screenshot_show_preview: boolean;
+        screenshot_quality: string;
+        screenshot_highlight_style: string;
+        clip_name_format: string;
+        recording_name_format: string;
+        screenshot_name_format: string;
+        telemetry_enabled: boolean;
+        capture: {
+          encoder: string | null;
+          fps: number;
+          resolution: number | null;
+          buffer_seconds: number;
+          audio_tracks: AudioTrackInput[];
+          video_quality?: string;
+          custom_bitrate_mbps?: number;
+          audio_bitrate_kbps?: number;
+          capture_framing?: string;
+        };
+      }>("reset_factory_settings");
+
+      setClipShortcut(res.clip_shortcut);
+      setRecordShortcut(res.record_shortcut);
+      setScreenshotShortcut(res.screenshot_shortcut);
+      setColorPickerShortcut(res.color_picker_shortcut);
+      setColorCopyFormat(res.color_copy_format);
+      setNotificationsEnabled(res.notifications_enabled);
+      setNotificationDurationMs(res.notification_duration_ms);
+      if (res.notification_filters) setNotificationFilters(res.notification_filters);
+      setStartWithWindows(res.start_with_windows);
+      setStartMinimized(res.start_minimized);
+      setMinimizeToTrayOnExit(res.minimize_to_tray_on_exit);
+      setClipSound(res.clip_sound);
+      setClipSoundEnabled(res.clip_sound_enabled);
+      setCustomSoundPath(res.custom_sound_path);
+      setScreenshotCopyToClipboard(res.screenshot_copy_to_clipboard);
+      setScreenshotSaveToStorage(res.screenshot_save_to_storage);
+      setScreenshotShowPreview(Boolean(res.screenshot_show_preview));
+      setScreenshotQuality(res.screenshot_quality || "png");
+      setScreenshotHighlightStyle(res.screenshot_highlight_style || "accent_rounded");
+      setClipNameFormat(res.clip_name_format);
+      setRecordingNameFormat(res.recording_name_format || "Recording_{date}_{time}");
+      setScreenshotNameFormat(res.screenshot_name_format);
+      setTelemetryEnabled(res.telemetry_enabled ?? true);
+      setSelectedEncoder(res.capture.encoder ?? "h264_mf");
+      setFps(res.capture.fps);
+      setResolution(res.capture.resolution ? String(res.capture.resolution) : "");
+      setBufferSeconds(res.capture.buffer_seconds);
+      setAudioTracks(res.capture.audio_tracks);
+      setOutputDevice("");
+      setMicDevice("");
+      setGpuIndex("");
+      setMonitorIndex("");
+      setVideoQuality(res.capture.video_quality || "high");
+      setCustomBitrateMbps(res.capture.custom_bitrate_mbps ?? 45);
+      setAudioBitrateKbps(res.capture.audio_bitrate_kbps ?? 192);
+      setCaptureFraming(res.capture.capture_framing || "original");
+      setSidebarCollapsed(false);
+      localStorage.removeItem("moment_sidebar_collapsed");
+      setTheme("default");
+      localStorage.removeItem("moment_theme");
+      applyZoom(1);
+      pushToast("Settings reset", "All settings restored to factory defaults.", "success", undefined, "reset");
+    } catch (err) {
+      pushToast("Reset failed", String(err), "error");
+    }
+  };
+
+  const handleUpdateKeybinds = async (
+    nextClip: string,
+    nextRecord: string,
+    nextScreenshot: string,
+    nextColorPicker: string
+  ): Promise<void> => {
+    const res = await invoke<{
+      clip_shortcut: string;
+      record_shortcut: string;
+      screenshot_shortcut: string;
+      color_picker_shortcut: string;
+    }>("set_keybinds", {
+      clipShortcut: nextClip,
+      recordShortcut: nextRecord,
+      screenshotShortcut: nextScreenshot,
+      colorPickerShortcut: nextColorPicker,
+    });
+    setClipShortcut(res.clip_shortcut);
+    setRecordShortcut(res.record_shortcut);
+    setScreenshotShortcut(res.screenshot_shortcut);
+    setColorPickerShortcut(res.color_picker_shortcut);
+    pushToast(
+      "Keybinds updated",
+      `Clip: ${res.clip_shortcut} • Record: ${res.record_shortcut} • Screenshot: ${res.screenshot_shortcut} • Color: ${res.color_picker_shortcut}`,
+      "success"
+    );
+  };
+
+  const handleChangeColorCopyFormat = async (nextFormat: string) => {
+    setColorCopyFormat(nextFormat);
+    try {
+      const saved = await invoke<string>("set_color_copy_format", { format: nextFormat });
+      setColorCopyFormat(saved);
+    } catch (err) {
+      pushToast("Color format failed", String(err), "error");
+    }
+  };
+
+  const appWindow = getCurrentWindow();
+
+  const renderTitleBar = () => (
+    <header className="titlebar" data-tauri-drag-region>
+      <div className="titlebar-left" data-tauri-drag-region>
+        <img
+          src="/app-icon.png"
+          alt="Moment"
+          className="titlebar-app-icon"
+          draggable={false}
+          data-tauri-drag-region
+        />
+        <span className="titlebar-title" data-tauri-drag-region>
+          Moment
+        </span>
+        <div className="titlebar-info" data-tauri-drag-region>
+          <span className="titlebar-chip">
+            Clip <kbd className="titlebar-kbd">{clipShortcut}</kbd>
+          </span>
+          <span className="titlebar-chip">
+            Record <kbd className="titlebar-kbd">{recordShortcut}</kbd>
+          </span>
+          <span className="titlebar-chip">
+            Duration <strong>{formatBufferDuration(bufferSeconds)}</strong>
+          </span>
+        </div>
+      </div>
+      <div className="titlebar-actions">
+        <button
+          type="button"
+          className="titlebar-btn"
+          onClick={() => appWindow.minimize()}
+          aria-label="Minimize"
+        >
+          <Minus size={13} />
+        </button>
+        <button
+          type="button"
+          className="titlebar-btn"
+          onClick={() => appWindow.toggleMaximize()}
+          aria-label="Maximize"
+        >
+          <Square size={11} />
+        </button>
+        <button
+          type="button"
+          className="titlebar-btn titlebar-close"
+          onClick={() => appWindow.close()}
+          aria-label="Close"
+        >
+          <X size={14} />
+        </button>
+      </div>
+    </header>
+  );
+
+  if (!enteredApp) {
+    return (
+      <div className="window-frame">
+        {renderTitleBar()}
+        <div className="window-body">
+          <ToastContainer toasts={toasts} onDismiss={dismissToast} />
+          {renderGlobalMenu()}
+          {renderConfirmExitModal()}
+          <SetupScreen
+            report={report}
+            checking={checking}
+            downloading={downloading}
+            installError={installError}
+            onRecheck={() => runCheck(false)}
+            onDownloadFfmpeg={handleDownloadFfmpeg}
+            onUninstallDependencies={handleUninstallDependencies}
+            onSetCustomDir={handleSetCustomDir}
+            onChangeClipsDir={handleChangeClipsDir}
+            onContinue={handleContinue}
+          />
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="window-frame">
+      {renderTitleBar()}
+      <div className="app-shell window-body">
+        <ToastContainer toasts={toasts} onDismiss={dismissToast} />
+        {renderGlobalMenu()}
+        {renderConfirmExitModal()}
+      <aside
+        className={`sidebar ${sidebarCollapsed ? "is-collapsed" : ""}`}
+        onDoubleClick={(e) => {
+          if ((e.target as HTMLElement).closest("button, a, input")) return;
+          setSidebarCollapsed((prev) => {
+            const next = !prev;
+            localStorage.setItem("moment_sidebar_collapsed", next ? "1" : "0");
+            return next;
+          });
+        }}
+      >
+        <div className="brand-row">
+          <div className="brand" title="Moment">
+            <div className="brand-mark">
+              <img
+                src="/app-icon.png"
+                alt="Moment"
+                className="brand-icon-img"
+                draggable={false}
+              />
+            </div>
+            {!sidebarCollapsed && <span className="brand-name">Moment</span>}
+          </div>
+          <button
+            type="button"
+            className="sidebar-collapse-btn"
+            title={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+            onClick={() =>
+              setSidebarCollapsed((prev) => {
+                const next = !prev;
+                localStorage.setItem("moment_sidebar_collapsed", next ? "1" : "0");
+                return next;
+              })
+            }
+          >
+            {sidebarCollapsed ? (
+              <PanelLeftOpen size={14} />
+            ) : (
+              <PanelLeftClose size={14} />
+            )}
+          </button>
+        </div>
+
+        <nav className="nav-list">
+          <button
+            className={`nav-item ${activeTab === "clips" ? "active" : ""}`}
+            onClick={() => setActiveTab("clips")}
+            title="Clips"
+          >
+            <Film size={15} />
+            {!sidebarCollapsed && <span>Clips</span>}
+          </button>
+          <button
+            className={`nav-item ${activeTab === "screenshots" ? "active" : ""}`}
+            onClick={() => setActiveTab("screenshots")}
+            title="Screenshots"
+          >
+            <Camera size={15} />
+            {!sidebarCollapsed && <span>Screenshots</span>}
+          </button>
+        </nav>
+
+        <div className="sidebar-footer">
+          <button
+            className={`nav-item ${activeTab === "settings" ? "active" : ""}`}
+            onClick={() => setActiveTab("settings")}
+            title="Settings"
+          >
+            <Settings size={15} />
+            {!sidebarCollapsed && <span>Settings</span>}
+            {report && !report.all_required_ready && (
+              <span className="nav-dot" />
+            )}
+          </button>
+          <div
+            className="env-mini"
+            title={report?.all_required_ready ? "System ready" : "Setup needed"}
+          >
+            <span
+              className={`mini-dot ${
+                report?.all_required_ready ? "dot-ok" : "dot-warn"
+              }`}
+            />
+            {!sidebarCollapsed && (
+              <span>
+                {report?.all_required_ready ? "System ready" : "Setup needed"}
+              </span>
+            )}
+            {!sidebarCollapsed && uiZoom !== 1 && (
+              <button
+                type="button"
+                className="zoom-reset-pill"
+                onClick={() => applyZoom(1)}
+                title="Reset UI scale (Ctrl+0)"
+              >
+                {Math.round(uiZoom * 100)}%
+              </button>
+            )}
+          </div>
+        </div>
+      </aside>
+
+      <main className="main-content">
+        {windowVisible && activeTab === "clips" && (
+          <div className="tab-pane">
+            <ClipsView
+              report={report}
+              status={status}
+              clips={clips}
+              libraryMeta={libraryMeta}
+              onToggleFavorite={handleToggleFavorite}
+              onCreateFolder={(name) => handleCreateFolder("clips", name)}
+              onRenameFolder={handleRenameFolder}
+              onDeleteFolder={handleDeleteFolder}
+              onAssignToFolder={handleAssignToFolder}
+              clipShortcut={clipShortcut}
+              recordShortcut={recordShortcut}
+              onRefreshClips={refreshClips}
+              onStartRecording={handleStartRecording}
+              onStopRecording={handleStopRecording}
+              onStartBuffer={handleStartBuffer}
+              onSaveReplay={handleSaveReplay}
+              onRestartRecorder={handleRestartRecorder}
+              onDeleteClips={handleDeleteClips}
+              onOpenFolder={handleOpenFolder}
+              onClipTrimmed={(newPath, replaced) => {
+                refreshClips();
+                const fileName = newPath.split(/[\\/]/).pop() ?? newPath;
+                pushToast(
+                  replaced ? "Clip replaced" : "Saved new clip",
+                  fileName,
+                  "success",
+                  undefined,
+                  "film"
+                );
+              }}
+              actionError={actionError}
+            />
+          </div>
+        )}
+
+        {windowVisible && activeTab === "screenshots" && (
+          <div className="tab-pane">
+            <ScreenshotsView
+              report={report}
+              screenshots={screenshots}
+              libraryMeta={libraryMeta}
+              onToggleFavorite={handleToggleFavorite}
+              onCreateFolder={(name) => handleCreateFolder("screenshots", name)}
+              onRenameFolder={handleRenameFolder}
+              onDeleteFolder={handleDeleteFolder}
+              onAssignToFolder={handleAssignToFolder}
+              screenshotsDir={screenshotsDir}
+              screenshotShortcut={screenshotShortcut}
+              colorPickerShortcut={colorPickerShortcut}
+              onRefreshScreenshots={refreshScreenshots}
+              onTakeScreenshot={handleTakeScreenshot}
+              onPickColor={handlePickColor}
+              onDeleteScreenshots={handleDeleteScreenshots}
+              onOpenScreenshotsFolder={handleOpenScreenshotsFolder}
+              onCopyScreenshot={(name) => {
+                pushToast("Copied to clipboard", name, "success", undefined, "check");
+              }}
+              onScreenshotEdited={(newPath, replaced) => {
+                refreshScreenshots();
+                const fileName = newPath.split(/[\\/]/).pop() ?? newPath;
+                pushToast(
+                  replaced ? "Screenshot replaced" : "Saved edited screenshot",
+                  fileName,
+                  "success",
+                  undefined,
+                  "check"
+                );
+              }}
+              actionError={actionError}
+            />
+          </div>
+        )}
+
+        {windowVisible && activeTab === "settings" && (
+          <div className="tab-pane">
+            <SettingsView
+            report={report}
+            checking={checking}
+            downloading={downloading}
+            installError={installError}
+            onRecheck={() => runCheck(false)}
+            onDownloadFfmpeg={handleDownloadFfmpeg}
+            onUninstallDependencies={handleUninstallDependencies}
+            onSetCustomDir={handleSetCustomDir}
+            onChangeClipsDir={handleChangeClipsDir}
+            screenshotsDir={screenshotsDir}
+            onChangeScreenshotsDir={handleChangeScreenshotsDir}
+            screenshotCopyToClipboard={screenshotCopyToClipboard}
+            screenshotSaveToStorage={screenshotSaveToStorage}
+            screenshotShowPreview={screenshotShowPreview}
+            screenshotQuality={screenshotQuality}
+            screenshotHighlightStyle={screenshotHighlightStyle}
+            onChangeScreenshotSettings={handleChangeScreenshotSettings}
+            clipNameFormat={clipNameFormat}
+            recordingNameFormat={recordingNameFormat}
+            screenshotNameFormat={screenshotNameFormat}
+            onChangeNameFormats={handleChangeNameFormats}
+            onContinue={handleContinue}
+            isRecording={status.mode === "recording"}
+            selectedEncoder={selectedEncoder}
+            onChangeEncoder={setSelectedEncoder}
+            resolution={resolution}
+            onChangeResolution={setResolution}
+            fps={fps}
+            onChangeFps={setFps}
+            bufferSeconds={bufferSeconds}
+            onChangeBufferSeconds={setBufferSeconds}
+            audioTracks={audioTracks}
+            onChangeAudioTracks={setAudioTracks}
+            outputDevice={outputDevice}
+            onChangeOutputDevice={setOutputDevice}
+            micDevice={micDevice}
+            onChangeMicDevice={setMicDevice}
+            gpuIndex={gpuIndex}
+            onChangeGpuIndex={setGpuIndex}
+            monitorIndex={monitorIndex}
+            onChangeMonitorIndex={setMonitorIndex}
+            videoQuality={videoQuality}
+            onChangeVideoQuality={setVideoQuality}
+            customBitrateMbps={customBitrateMbps}
+            onChangeCustomBitrateMbps={setCustomBitrateMbps}
+            audioBitrateKbps={audioBitrateKbps}
+            onChangeAudioBitrateKbps={setAudioBitrateKbps}
+            captureFraming={captureFraming}
+            onChangeCaptureFraming={setCaptureFraming}
+            clipShortcut={clipShortcut}
+            recordShortcut={recordShortcut}
+            screenshotShortcut={screenshotShortcut}
+            colorPickerShortcut={colorPickerShortcut}
+            colorCopyFormat={colorCopyFormat}
+            onChangeColorCopyFormat={handleChangeColorCopyFormat}
+            onChangeKeybinds={handleUpdateKeybinds}
+            notificationsEnabled={notificationsEnabled}
+            onToggleNotifications={handleToggleNotifications}
+            telemetryEnabled={telemetryEnabled}
+            onToggleTelemetry={handleToggleTelemetry}
+            notificationDurationMs={notificationDurationMs}
+            onChangeNotificationDuration={handleChangeNotificationDuration}
+            notificationFilters={notificationFilters}
+            onChangeNotificationFilters={handleChangeNotificationFilters}
+            startWithWindows={startWithWindows}
+            startMinimized={startMinimized}
+            minimizeToTrayOnExit={minimizeToTrayOnExit}
+            onChangeStartup={handleChangeStartup}
+            clipSound={clipSound}
+            clipSoundEnabled={clipSoundEnabled}
+            customSoundPath={customSoundPath}
+            onToggleClipSound={handleToggleClipSound}
+            onChangeClipSound={handleChangeClipSound}
+            onPreviewClipSound={handlePreviewClipSound}
+            onPickCustomSound={handlePickCustomSound}
+            theme={theme}
+            onChangeTheme={setTheme}
+            onShowSetup={() => setEnteredApp(false)}
+            onRestartRecorder={handleRestartRecorder}
+            onResetSettings={handleResetSettings}
+          />
+          </div>
+        )}
+      </main>
+      </div>
+    </div>
+  );
+}
+
+export default App;

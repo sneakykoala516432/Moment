@@ -1,0 +1,814 @@
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use serde::Serialize;
+use std::collections::HashSet;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+pub const GAME_AUDIO_ID: &str = "__game__";
+pub const MIC_AUDIO_ID: &str = "__mic__";
+
+/// Prioritized list of popular games and browsers for automatic Game Audio capture.
+const GAME_PROCESS_CANDIDATES: &[(&str, &str)] = &[
+    // Tactical & Competitive Shooters
+    ("VALORANT-Win64-Shipping", "Valorant"),
+    ("VALORANT", "Valorant"),
+    ("cs2", "Counter-Strike 2"),
+    ("csgo", "CS:GO"),
+    ("FortniteClient-Win64-Shipping", "Fortnite"),
+    ("r5apex", "Apex Legends"),
+    ("r5apex_dx12", "Apex Legends"),
+    ("Overwatch", "Overwatch 2"),
+    ("Marvel-Win64-Shipping", "Marvel Rivals"),
+    ("RainbowSix", "Rainbow Six Siege"),
+    ("RainbowSix_Vulkan", "Rainbow Six Siege"),
+    ("RainbowSix_DX11", "Rainbow Six Siege"),
+    ("RainbowSix_BE", "Rainbow Six Siege"),
+    ("cod", "Call of Duty"),
+    ("BlackOpsColdWar", "Call of Duty: Black Ops Cold War"),
+    ("ModernWarfare", "Call of Duty: Modern Warfare"),
+    ("TslGame", "PUBG: Battlegrounds"),
+    ("EscapeFromTarkov", "Escape from Tarkov"),
+    ("EscapeFromTarkov_BE", "Escape from Tarkov"),
+    ("deadlock", "Deadlock"),
+    ("project8", "Deadlock"),
+    ("Discovery", "THE FINALS"),
+    ("DeltaForceClient-Win64-Shipping", "Delta Force"),
+    ("UAGame", "Arena Breakout: Infinite"),
+    ("BF2042", "Battlefield 2042"),
+    ("bfv", "Battlefield V"),
+    ("bf1", "Battlefield 1"),
+    ("bf4", "Battlefield 4"),
+    ("destiny2", "Destiny 2"),
+    ("HaloInfinite", "Halo Infinite"),
+    ("MCC-Win64-Shipping", "Halo: The Master Chief Collection"),
+    ("HuntGame", "Hunt: Showdown"),
+    ("ReadyOrNot-Win64-Shipping", "Ready or Not"),
+    ("HLL-Win64-Shipping", "Hell Let Loose"),
+    ("SquadGame", "Squad"),
+    ("tf_win64", "Team Fortress 2"),
+    ("hl2", "Team Fortress 2 / Source"),
+    ("Bodycam-Win64-Shipping", "Bodycam"),
+    ("SpectreClient-Win64-Shipping", "Spectre Divide"),
+    ("FragPunk", "FragPunk"),
+    ("Strinova-Win64-Shipping", "Strinova"),
+    ("QuakeChampions", "Quake Champions"),
+    ("PortalWars-Win64-Shipping", "Splitgate"),
+    // Sandbox, Survival, Co-op & Extraction
+    ("Minecraft.Windows", "Minecraft"),
+    ("javaw", "Minecraft (Java)"),
+    ("java", "Minecraft (Java)"),
+    ("RobloxPlayerBeta", "Roblox"),
+    ("RustClient", "Rust"),
+    ("ArkAscended", "ARK: Survival Ascended"),
+    ("ShooterGame", "ARK: Survival Evolved"),
+    ("DayZ_x64", "DayZ"),
+    ("Palworld-Win64-Shipping", "Palworld"),
+    ("valheim", "Valheim"),
+    ("Terraria", "Terraria"),
+    ("Subnautica", "Subnautica"),
+    ("SubnauticaZero", "Subnautica: Below Zero"),
+    ("SoTGame", "Sea of Thieves"),
+    ("FSD-Win64-Shipping", "Deep Rock Galactic"),
+    ("helldivers2", "Helldivers 2"),
+    ("Lethal Company", "Lethal Company"),
+    ("Content Warning", "Content Warning"),
+    ("REPO", "R.E.P.O."),
+    ("Phasmophobia", "Phasmophobia"),
+    ("Schedule I", "Schedule I"),
+    ("SonsOfTheForest", "Sons of the Forest"),
+    ("TheForest", "The Forest"),
+    ("7DaysToDie", "7 Days to Die"),
+    ("ProjectZomboid64", "Project Zomboid"),
+    ("FactoryGame-Win64-Shipping", "Satisfactory"),
+    ("factorio", "Factorio"),
+    ("RimWorldWin64", "RimWorld"),
+    ("Stardew Valley", "Stardew Valley"),
+    ("NMS", "No Man's Sky"),
+    ("enshrouded", "Enshrouded"),
+    ("VRising", "V Rising"),
+    // Horror & Resident Evil
+    ("re4", "Resident Evil 4"),
+    ("re8", "Resident Evil Village"),
+    ("re2", "Resident Evil 2"),
+    ("re3", "Resident Evil 3"),
+    ("re7", "Resident Evil 7"),
+    ("re5dx9", "Resident Evil 5"),
+    ("bh6", "Resident Evil 6"),
+    ("SHProto-Win64-Shipping", "Silent Hill 2"),
+    ("DeadByDaylight-Win64-Shipping", "Dead by Daylight"),
+    ("AlanWake2", "Alan Wake 2"),
+    ("TOTClient-Win64-Shipping", "The Outlast Trials"),
+    ("OLGame", "Outlast"),
+    // MOBA, MMO, ARPG & Gacha
+    ("League of Legends", "League of Legends"),
+    ("dota2", "Dota 2"),
+    ("Smite", "SMITE"),
+    ("Hemingway-Win64-Shipping", "SMITE 2"),
+    ("Wow", "World of Warcraft"),
+    ("WowClassic", "World of Warcraft Classic"),
+    ("ffxiv_dx11", "Final Fantasy XIV"),
+    ("LOSTARK", "Lost Ark"),
+    ("PathOfExile2Steam", "Path of Exile 2"),
+    ("PathOfExile2", "Path of Exile 2"),
+    ("PathOfExileSteam", "Path of Exile"),
+    ("PathOfExile_x64", "Path of Exile"),
+    ("PathOfExile", "Path of Exile"),
+    ("Diablo IV", "Diablo IV"),
+    ("Diablo III64", "Diablo III"),
+    ("D2R", "Diablo II: Resurrected"),
+    ("Warframe.x64", "Warframe"),
+    ("BlackDesert64", "Black Desert Online"),
+    ("Gw2-64", "Guild Wars 2"),
+    ("eso64", "The Elder Scrolls Online"),
+    ("Albion-Online", "Albion Online"),
+    ("rs2client", "RuneScape"),
+    ("RuneLite", "Old School RuneScape"),
+    ("osclient", "Old School RuneScape"),
+    ("GenshinImpact", "Genshin Impact"),
+    ("StarRail", "Honkai: Star Rail"),
+    ("ZenlessZoneZero", "Zenless Zone Zero"),
+    ("Client-Win64-Shipping", "Wuthering Waves"),
+    ("QRSL", "Tower of Fantasy"),
+    // Action, RPG & Singleplayer
+    ("eldenring", "Elden Ring"),
+    ("nightreign", "Elden Ring Nightreign"),
+    ("DarkSoulsIII", "Dark Souls III"),
+    ("DarkSoulsII", "Dark Souls II"),
+    ("DarkSoulsRemastered", "Dark Souls: Remastered"),
+    ("sekiro", "Sekiro: Shadows Die Twice"),
+    ("armoredcore6", "Armored Core VI"),
+    ("LOP-Win64-Shipping", "Lies of P"),
+    ("b1-Win64-Shipping", "Black Myth: Wukong"),
+    ("bg3", "Baldur's Gate 3"),
+    ("bg3_dx11", "Baldur's Gate 3"),
+    ("Cyberpunk2077", "Cyberpunk 2077"),
+    ("witcher3", "The Witcher 3"),
+    ("GTA5", "GTA V"),
+    ("GTA5_Enhanced", "GTA V Enhanced"),
+    ("RDR2", "Red Dead Redemption 2"),
+    ("RDR", "Red Dead Redemption"),
+    ("HogwartsLegacy", "Hogwarts Legacy"),
+    ("Starfield", "Starfield"),
+    ("SkyrimSE", "Skyrim Special Edition"),
+    ("TESV", "Skyrim"),
+    ("OblivionRemastered-Win64-Shipping", "Oblivion Remastered"),
+    ("Fallout4", "Fallout 4"),
+    ("Fallout76", "Fallout 76"),
+    ("FalloutNV", "Fallout: New Vegas"),
+    ("MonsterHunterWilds", "Monster Hunter Wilds"),
+    ("MonsterHunterRise", "Monster Hunter Rise"),
+    ("MonsterHunterWorld", "Monster Hunter: World"),
+    ("GhostOfTsushima", "Ghost of Tsushima"),
+    ("GoWR", "God of War Ragnarök"),
+    ("GoW", "God of War"),
+    ("Spider-Man2", "Marvel's Spider-Man 2"),
+    ("Spider-Man", "Marvel's Spider-Man"),
+    ("MilesMorales", "Spider-Man: Miles Morales"),
+    ("tlou-i", "The Last of Us Part I"),
+    ("tlou-i-l", "The Last of Us Part I"),
+    ("tlou-ii", "The Last of Us Part II"),
+    ("HorizonForbiddenWest", "Horizon Forbidden West"),
+    ("HorizonZeroDawn", "Horizon Zero Dawn"),
+    ("DevilMayCry5", "Devil May Cry 5"),
+    ("DOOMEternalx64vk", "DOOM Eternal"),
+    ("DOOMx64vk", "DOOM"),
+    ("JediSurvivor", "Star Wars Jedi: Survivor"),
+    ("starwarsjedifallenorder", "Star Wars Jedi: Fallen Order"),
+    ("Warhammer 40000 Space Marine 2 - Retail", "Space Marine 2"),
+    ("KingdomCome", "Kingdom Come: Deliverance II"),
+    ("SandFall-Win64-Shipping", "Clair Obscur: Expedition 33"),
+    ("hollow_knight", "Hollow Knight"),
+    ("Hades2", "Hades II"),
+    ("Hades", "Hades"),
+    ("Celeste", "Celeste"),
+    ("ULTRAKILL", "ULTRAKILL"),
+    ("GeometryDash", "Geometry Dash"),
+    ("osu!", "osu!"),
+    // Sports, Racing, Sim & Fighting
+    ("RocketLeague", "Rocket League"),
+    ("FC25", "EA SPORTS FC 25"),
+    ("FC24", "EA SPORTS FC 24"),
+    ("FIFA23", "FIFA 23"),
+    ("NBA2K25", "NBA 2K25"),
+    ("NBA2K24", "NBA 2K24"),
+    ("Madden25", "Madden NFL 25"),
+    ("ForzaHorizon5", "Forza Horizon 5"),
+    ("ForzaHorizon4", "Forza Horizon 4"),
+    ("forza_gaming.desktop.x64_release_final", "Forza Motorsport"),
+    ("acs", "Assetto Corsa"),
+    ("AC2-Win64-Shipping", "Assetto Corsa Competizione"),
+    ("iRacingSim64DX11", "iRacing"),
+    ("F1_24", "F1 24"),
+    ("F1_23", "F1 23"),
+    ("BeamNG.drive.x64", "BeamNG.drive"),
+    ("eurotrucks2", "Euro Truck Simulator 2"),
+    ("amtrucks", "American Truck Simulator"),
+    ("FlightSimulator2024", "Microsoft Flight Simulator 2024"),
+    ("FlightSimulator", "Microsoft Flight Simulator"),
+    ("StreetFighter6", "Street Fighter 6"),
+    ("Polaris-Win64-Shipping", "TEKKEN 8"),
+    ("MK12", "Mortal Kombat 1"),
+    ("GGST-Win64-Shipping", "Guilty Gear -Strive-"),
+    ("SparkingZERO-Win64-Shipping", "DRAGON BALL: Sparking! ZERO"),
+];
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AudioAppInfo {
+    pub id: String,
+    pub name: String,
+    pub process_name: String,
+    pub pid: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DetectedGameAudio {
+    pub found: bool,
+    pub label: String,
+    pub process_name: Option<String>,
+}
+
+pub struct PcmAudioStream {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub rx: mpsc::Receiver<Vec<u8>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl PcmAudioStream {
+    /// Capture full system desktop audio via cpal WASAPI loopback directly into an in-process channel.
+    pub fn start_system() -> Result<Self, String> {
+        Self::start_system_device(None)
+    }
+
+    pub fn start_system_device(device_name: Option<&str>) -> Result<Self, String> {
+        let host = cpal::default_host();
+        let device = device_name
+            .and_then(|target| {
+                host.output_devices()
+                    .ok()
+                    .and_then(|mut devs| devs.find(|d| d.name().ok().as_deref() == Some(target)))
+            })
+            .or_else(|| host.default_output_device())
+            .ok_or_else(|| "No output audio device found for desktop capture.".to_string())?;
+
+        let supported = device
+            .default_output_config()
+            .map_err(|e| format!("Failed to get default audio config: {e}"))?;
+
+        let sample_rate = supported.sample_rate().0;
+        let channels = supported.channels();
+        let config: cpal::StreamConfig = supported.into();
+
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(256);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+
+        let handle = thread::spawn(move || {
+            // Silent render stream keeps Windows WASAPI loopback clocking smoothly during silence
+            let keepalive_stream = device
+                .build_output_stream(
+                    &config,
+                    move |out: &mut [f32], _| {
+                        out.fill(0.0);
+                    },
+                    |_err| {},
+                    None,
+                )
+                .ok();
+            if let Some(ref ks) = keepalive_stream {
+                let _ = ks.play();
+            }
+
+            let stream = match device.build_input_stream(
+                &config,
+                move |data: &[f32], _| {
+                    // Direct byte slice copy (no per-sample Vec extension inside audio callback)
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4)
+                    }
+                    .to_vec();
+                    let _ = tx.try_send(bytes);
+                },
+                |_err| {},
+                None,
+            ) {
+                Ok(s) => s,
+                Err(_) => return,
+            };
+
+            if stream.play().is_err() {
+                return;
+            }
+
+            while !stop_thread.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(10));
+            }
+            drop(stream);
+            drop(keepalive_stream);
+        });
+
+        Ok(Self {
+            sample_rate,
+            channels,
+            rx,
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    /// Capture microphone input via cpal directly into an in-process f32 PCM channel.
+    pub fn start_mic(device_name: Option<&str>) -> Result<Self, String> {
+        let host = cpal::default_host();
+        let device = device_name
+            .and_then(|target| {
+                host.input_devices()
+                    .ok()
+                    .and_then(|mut devs| devs.find(|d| d.name().ok().as_deref() == Some(target)))
+            })
+            .or_else(|| host.default_input_device())
+            .ok_or_else(|| "No microphone input device found.".to_string())?;
+
+        let supported = device
+            .default_input_config()
+            .map_err(|e| format!("Failed to get microphone config: {e}"))?;
+
+        let sample_rate = supported.sample_rate().0;
+        let channels = supported.channels();
+        let sample_format = supported.sample_format();
+        let config: cpal::StreamConfig = supported.into();
+
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(256);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+
+        let handle = thread::spawn(move || {
+            let stream = match sample_format {
+                cpal::SampleFormat::F32 => device.build_input_stream(
+                    &config,
+                    move |data: &[f32], _| {
+                        let bytes = unsafe {
+                            std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4)
+                        }
+                        .to_vec();
+                        let _ = tx.try_send(bytes);
+                    },
+                    |_| {},
+                    None,
+                ),
+                cpal::SampleFormat::I16 => device.build_input_stream(
+                    &config,
+                    move |data: &[i16], _| {
+                        let mut bytes = Vec::with_capacity(data.len() * 4);
+                        for &s in data {
+                            let f = (s as f32) / 32768.0;
+                            bytes.extend_from_slice(&f.to_le_bytes());
+                        }
+                        let _ = tx.try_send(bytes);
+                    },
+                    |_| {},
+                    None,
+                ),
+                cpal::SampleFormat::U16 => device.build_input_stream(
+                    &config,
+                    move |data: &[u16], _| {
+                        let mut bytes = Vec::with_capacity(data.len() * 4);
+                        for &s in data {
+                            let f = ((s as f32) / 32768.0) - 1.0;
+                            bytes.extend_from_slice(&f.to_le_bytes());
+                        }
+                        let _ = tx.try_send(bytes);
+                    },
+                    |_| {},
+                    None,
+                ),
+                _ => return,
+            };
+
+            let Ok(stream) = stream else { return };
+            if stream.play().is_err() {
+                return;
+            }
+            while !stop_thread.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(10));
+            }
+            drop(stream);
+        });
+
+        Ok(Self {
+            sample_rate,
+            channels,
+            rx,
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    /// Capture audio from a specific Windows process tree (e.g. Fortnite, Brave, Discord, Spotify).
+    pub fn start_process(process_name: &str) -> Result<Self, String> {
+        let pid = find_process_pid(process_name)
+            .ok_or_else(|| format!("'{process_name}' is not currently running."))?;
+        Self::start_pid(pid)
+    }
+
+    /// Globally capture and mix audio from ALL running games into a single "Game Audio" track.
+    /// Automatically attaches to newly launched games and outputs silence when none are running.
+    pub fn start_game_auto() -> Self {
+        let sample_rate = 48000u32;
+        let channels = 2u16;
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(128);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+
+        // Scan game PIDs on a separate thread so PowerShell never stalls the audio mixer.
+        let (pid_tx, pid_rx) = mpsc::sync_channel::<Vec<u32>>(4);
+        let stop_scan = Arc::clone(&stop);
+        let _scan_handle = thread::spawn(move || {
+            while !stop_scan.load(Ordering::Relaxed) {
+                let pids = find_all_game_pids();
+                let _ = pid_tx.try_send(pids);
+                for _ in 0..15 {
+                    if stop_scan.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+            }
+        });
+
+        let handle = thread::spawn(move || {
+            let chunk_frames = (sample_rate / 100).max(1) as usize; // 10ms @ 48kHz = 480 frames
+            let chunk_floats = chunk_frames * (channels as usize);
+            let chunk_bytes = chunk_floats * 4;
+
+            let mut active: std::collections::HashMap<
+                u32,
+                (PcmAudioStream, std::collections::VecDeque<f32>),
+            > = std::collections::HashMap::new();
+            let mut mix_buf = vec![0.0f32; chunk_floats];
+            let mut out_bytes = vec![0u8; chunk_bytes];
+            let start_time = std::time::Instant::now();
+            let mut tick_idx: u64 = 0;
+
+            while !stop_thread.load(Ordering::Relaxed) {
+                while let Ok(pids) = pid_rx.try_recv() {
+                    let pid_set: HashSet<u32> = pids.into_iter().collect();
+                    active.retain(|pid, _| pid_set.contains(pid));
+                    for pid in pid_set {
+                        if !active.contains_key(&pid) {
+                            if let Ok(stream) = Self::start_pid(pid) {
+                                active.insert(pid, (stream, std::collections::VecDeque::new()));
+                            }
+                        }
+                    }
+                }
+
+                mix_buf.fill(0.0);
+                for (stream, q) in active.values_mut() {
+                    while let Ok(bytes) = stream.rx.try_recv() {
+                        for c in bytes.chunks_exact(4) {
+                            q.push_back(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+                        }
+                    }
+                    // Keep latency ultra-tight (<= 20ms) so Game Audio stays synced with Desktop Audio
+                    let max_q = chunk_floats * 2;
+                    if q.len() > max_q {
+                        let excess = q.len() - max_q;
+                        q.drain(..excess);
+                    }
+                    let take = q.len().min(chunk_floats);
+                    for (i, sample) in q.drain(..take).enumerate() {
+                        mix_buf[i] += sample;
+                    }
+                }
+
+                for (i, &s) in mix_buf.iter().enumerate() {
+                    let b = s.clamp(-1.0, 1.0).to_le_bytes();
+                    out_bytes[i * 4..i * 4 + 4].copy_from_slice(&b);
+                }
+
+                let _ = tx.try_send(out_bytes.clone());
+                tick_idx += 1;
+                let next_tick = start_time + Duration::from_millis(tick_idx * 10);
+                let now = std::time::Instant::now();
+                if next_tick > now {
+                    thread::sleep(next_tick - now);
+                }
+            }
+        });
+
+        Self {
+            sample_rate,
+            channels,
+            rx,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn start_pid(pid: u32) -> Result<Self, String> {
+        let sample_rate = 48000u32;
+        let channels = 2u16;
+
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(128);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+
+        let handle = thread::spawn(move || {
+            let _ = wasapi::initialize_mta();
+
+            let chunk_frames = (sample_rate / 50).max(1) as usize;
+            let silence = vec![0u8; chunk_frames * (channels as usize) * 4];
+
+            let desired_format = wasapi::WaveFormat::new(
+                32,
+                32,
+                &wasapi::SampleType::Float,
+                sample_rate as usize,
+                channels as usize,
+                None,
+            );
+
+            let mode = wasapi::StreamMode::EventsShared {
+                autoconvert: true,
+                buffer_duration_hns: 100_000,
+            };
+
+            let init_result = wasapi::AudioClient::new_application_loopback_client(pid, true)
+                .and_then(|mut client| {
+                    client.initialize_client(
+                        &desired_format,
+                        &wasapi::Direction::Capture,
+                        &mode,
+                    )?;
+                    let h_event = client.set_get_eventhandle()?;
+                    let capture_client = client.get_audiocaptureclient()?;
+                    client.start_stream()?;
+                    Ok((client, h_event, capture_client))
+                });
+
+            let Ok((audio_client, h_event, capture_client)) = init_result else {
+                while !stop_thread.load(Ordering::Relaxed) {
+                    let _ = tx.try_send(silence.clone());
+                    thread::sleep(Duration::from_millis(20));
+                }
+                return;
+            };
+
+            let block_align = desired_format.get_blockalign() as usize;
+            let mut sample_queue = std::collections::VecDeque::new();
+
+            while !stop_thread.load(Ordering::Relaxed) {
+                if h_event.wait_for_event(25).is_err() {
+                    continue;
+                }
+
+                if capture_client
+                    .read_from_device_to_deque(&mut sample_queue)
+                    .is_err()
+                {
+                    break;
+                }
+
+                let available_bytes = (sample_queue.len() / block_align) * block_align;
+                if available_bytes > 0 {
+                    let buf: Vec<u8> = sample_queue.drain(..available_bytes).collect();
+                    let _ = tx.try_send(buf);
+                }
+            }
+
+            let _ = audio_client.stop_stream();
+        });
+
+        Ok(Self {
+            sample_rate,
+            channels,
+            rx,
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    pub fn signal_stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for PcmAudioStream {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Fast in-process process list (name without `.exe`, pid, parent pid) via a Toolhelp snapshot.
+/// This replaces spawning PowerShell, which burned 100-300 ms of CPU on every call.
+#[cfg(target_os = "windows")]
+fn snapshot_processes() -> Vec<(String, u32, u32)> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    let mut out = Vec::with_capacity(256);
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return out;
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                let len = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let full = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                let name = if full.to_ascii_lowercase().ends_with(".exe") {
+                    full[..full.len() - 4].to_string()
+                } else {
+                    full
+                };
+                out.push((name, entry.th32ProcessID, entry.th32ParentProcessID));
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+    out
+}
+
+fn find_process_pid(process_name: &str) -> Option<u32> {
+    let clean = process_name.trim().trim_end_matches(".exe");
+    #[cfg(target_os = "windows")]
+    {
+        let procs = snapshot_processes();
+        // Prefer the root of the process tree (parent is not the same executable) so
+        // application-loopback capture with include-tree covers every child audio process.
+        let matches: Vec<&(String, u32, u32)> = procs
+            .iter()
+            .filter(|(n, _, _)| n.eq_ignore_ascii_case(clean))
+            .collect();
+        let root = matches.iter().find(|(_, _, ppid)| {
+            !matches
+                .iter()
+                .any(|(_, pid, _)| pid == ppid)
+        });
+        return root.or(matches.first()).map(|(_, pid, _)| *pid);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = clean;
+        None
+    }
+}
+
+pub fn find_all_game_pids() -> Vec<u32> {
+    #[cfg(target_os = "windows")]
+    {
+        let mut pids = Vec::new();
+        let mut seen = HashSet::new();
+        for (name, pid, _) in snapshot_processes() {
+            if GAME_PROCESS_CANDIDATES
+                .iter()
+                .any(|&(cand, _)| name.eq_ignore_ascii_case(cand))
+                && seen.insert(pid)
+            {
+                pids.push(pid);
+            }
+        }
+        return pids;
+    }
+    #[cfg(not(target_os = "windows"))]
+    Vec::new()
+}
+
+pub fn find_game_audio_process() -> Option<(String, String, u32)> {
+    #[cfg(target_os = "windows")]
+    {
+        let running = snapshot_processes();
+        for &(proc_name, friendly) in GAME_PROCESS_CANDIDATES {
+            if let Some((_, pid, _)) = running
+                .iter()
+                .find(|(r, _, _)| r.eq_ignore_ascii_case(proc_name))
+            {
+                return Some((proc_name.to_string(), friendly.to_string(), *pid));
+            }
+        }
+    }
+    None
+}
+
+pub fn list_cpal_audio_devices() -> (Vec<String>, Vec<String>) {
+    let host = cpal::default_host();
+    let outputs = host
+        .output_devices()
+        .map(|devs| devs.filter_map(|d| d.name().ok()).collect())
+        .unwrap_or_default();
+    let inputs = host
+        .input_devices()
+        .map(|devs| devs.filter_map(|d| d.name().ok()).collect())
+        .unwrap_or_default();
+    (outputs, inputs)
+}
+
+#[tauri::command]
+pub async fn get_detected_game_audio() -> DetectedGameAudio {
+    tauri::async_runtime::spawn_blocking(|| {
+        if let Some((proc_name, _, _)) = find_game_audio_process() {
+            DetectedGameAudio {
+                found: true,
+                label: "Game Audio".to_string(),
+                process_name: Some(proc_name),
+            }
+        } else {
+            DetectedGameAudio {
+                found: false,
+                label: "Game Audio".to_string(),
+                process_name: None,
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| DetectedGameAudio {
+        found: false,
+        label: "Game Audio".to_string(),
+        process_name: None,
+    })
+}
+
+#[tauri::command]
+pub async fn list_audio_apps() -> Vec<AudioAppInfo> {
+    #[cfg(not(target_os = "windows"))]
+    {
+        return Vec::new();
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        tauri::async_runtime::spawn_blocking(|| {
+            let ps = r#"
+Get-Process | Where-Object { $_.MainWindowTitle -ne '' -or $_.ProcessName -match '^(Spotify|Discord|DiscordCanary|DiscordPTB|chrome|msedge|firefox|brave|vlc|obs64|steam)$' } |
+Sort-Object { $_.MainWindowHandle -eq 0 }, ProcessName |
+ForEach-Object { "$($_.ProcessName)|$($_.Id)" }
+"#;
+            let mut cmd = Command::new("powershell");
+            cmd.args(["-NoProfile", "-Command", ps])
+                .creation_flags(CREATE_NO_WINDOW);
+
+            let Ok(out) = cmd.output() else {
+                return Vec::new();
+            };
+            if !out.status.success() {
+                return Vec::new();
+            }
+
+            let mut seen = HashSet::new();
+            let mut apps = Vec::new();
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let mut parts = line.trim().splitn(2, '|');
+                let Some(proc_name) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let Some(pid) = parts.next().and_then(|s| s.trim().parse::<u32>().ok()) else {
+                    continue;
+                };
+                let key = proc_name.to_lowercase();
+                if key == "moment" || key == "explorer" || key == "textinputhost" || !seen.insert(key) {
+                    continue;
+                }
+                apps.push(AudioAppInfo {
+                    id: format!("app:{proc_name}"),
+                    name: proc_name.to_string(),
+                    process_name: proc_name.to_string(),
+                    pid,
+                });
+            }
+            apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+            apps
+        })
+        .await
+        .unwrap_or_default()
+    }
+}

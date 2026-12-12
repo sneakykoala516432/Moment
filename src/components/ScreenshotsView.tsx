@@ -1,0 +1,1376 @@
+import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import {
+  AlertCircle,
+  Camera,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Copy,
+  ExternalLink,
+  Folder,
+  FolderMinus,
+  FolderOpen,
+  FolderPlus,
+  Image as ImageIcon,
+  Pencil,
+  Pipette,
+  RefreshCw,
+  Star,
+  Trash2,
+  X,
+} from "lucide-react";
+import type {
+  EnvironmentReport,
+  LibraryFolder,
+  LibraryMeta,
+  ScreenshotItem,
+} from "../types";
+import { useMarqueeSelection } from "../hooks/useMarqueeSelection";
+import { useAnimatedMenu } from "../hooks/useAnimatedMenu";
+import { ImageEditor } from "./ImageEditor";
+
+interface ScreenshotsViewProps {
+  report: EnvironmentReport | null;
+  screenshots: ScreenshotItem[];
+  libraryMeta: LibraryMeta;
+  onToggleFavorite: (paths: string[], favorite: boolean) => Promise<void>;
+  onCreateFolder: (name: string) => Promise<void>;
+  onRenameFolder: (folderId: string, name: string) => Promise<void>;
+  onDeleteFolder: (folderId: string, folderName: string) => Promise<void>;
+  onAssignToFolder: (
+    paths: string[],
+    folderId: string | null,
+    folderName?: string
+  ) => Promise<void>;
+  screenshotsDir: string;
+  screenshotShortcut: string;
+  colorPickerShortcut: string;
+  onRefreshScreenshots: () => void;
+  onTakeScreenshot: () => Promise<void>;
+  onPickColor: () => Promise<void>;
+  onDeleteScreenshots: (paths: string[]) => Promise<void>;
+  onOpenScreenshotsFolder: () => Promise<void>;
+  onCopyScreenshot: (name: string) => void;
+  onScreenshotEdited: (newPath: string, replaced: boolean) => void;
+  actionError: string | null;
+}
+
+type ContextMenuState =
+  | { kind: "screenshot"; x: number; y: number; screenshot: ScreenshotItem }
+  | { kind: "folder"; x: number; y: number; folder: LibraryFolder }
+  | { kind: "empty"; x: number; y: number };
+
+interface FolderModalState {
+  mode: "create" | "rename";
+  folderId?: string;
+  assignPaths?: string[];
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+/**
+ * Dedicated library page for captured screenshots, supporting multi-select,
+ * marquee drag selection, context menu actions, lightbox preview, and deletion.
+ */
+export const ScreenshotsView = memo(function ScreenshotsView({
+  report,
+  screenshots,
+  libraryMeta,
+  onToggleFavorite,
+  onCreateFolder,
+  onRenameFolder,
+  onDeleteFolder,
+  onAssignToFolder,
+  screenshotsDir,
+  screenshotShortcut,
+  colorPickerShortcut,
+  onRefreshScreenshots,
+  onTakeScreenshot,
+  onPickColor,
+  onDeleteScreenshots,
+  onOpenScreenshotsFolder,
+  onCopyScreenshot,
+  onScreenshotEdited,
+  actionError,
+}: ScreenshotsViewProps) {
+  const [busy, setBusy] = useState(false);
+  const [viewingShot, setViewingShot] = useState<ScreenshotItem | null>(null);
+  const [editingShot, setEditingShot] = useState<ScreenshotItem | null>(null);
+  const [imgCacheBust, setImgCacheBust] = useState(0);
+  const [activeView, setActiveView] = useState<"all" | "favorites" | string>("all");
+  const [folderModal, setFolderModal] = useState<FolderModalState | null>(null);
+  const [folderNameInput, setFolderNameInput] = useState("");
+  const [folderModalError, setFolderModalError] = useState<string | null>(null);
+  const [savingFolder, setSavingFolder] = useState(false);
+  const [dragOverFolderId, setDragOverFolderId] = useState<string | null>(null);
+
+  const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
+  const lastSelectedIdxRef = useRef<number | null>(null);
+  const {
+    menu: contextMenuState,
+    open: openContextMenu,
+    close: closeContextMenu,
+  } = useAnimatedMenu<ContextMenuState>();
+  const {
+    menu: folderSubmenuState,
+    open: openFolderSubmenu,
+    close: closeFolderSubmenu,
+    closeImmediate: closeFolderSubmenuImmediate,
+  } = useAnimatedMenu<true>(100);
+  const contextMenu = contextMenuState?.value ?? null;
+  const [pendingDeletePaths, setPendingDeletePaths] = useState<string[]>([]);
+  const [deleting, setDeleting] = useState(false);
+  const gridRef = useRef<HTMLDivElement>(null);
+
+  const favoriteSet = useMemo(
+    () => new Set(libraryMeta.favorites),
+    [libraryMeta.favorites]
+  );
+  const shotFolders = useMemo(
+    () => libraryMeta.folders.filter((f) => f.kind === "screenshots"),
+    [libraryMeta.folders]
+  );
+  const folderById = useMemo(() => {
+    const map = new Map<string, LibraryFolder>();
+    for (const f of shotFolders) map.set(f.id, f);
+    return map;
+  }, [shotFolders]);
+
+  const activeFolder =
+    activeView !== "all" && activeView !== "favorites"
+      ? folderById.get(activeView) ?? null
+      : null;
+
+  useEffect(() => {
+    if (activeView !== "all" && activeView !== "favorites" && !folderById.has(activeView)) {
+      setActiveView("all");
+    }
+  }, [activeView, folderById]);
+
+  const favCount = useMemo(
+    () => screenshots.filter((s) => favoriteSet.has(s.path)).length,
+    [screenshots, favoriteSet]
+  );
+
+  const folderCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const s of screenshots) {
+      const fid = libraryMeta.folder_items[s.path];
+      if (fid && folderById.has(fid)) {
+        counts.set(fid, (counts.get(fid) ?? 0) + 1);
+      }
+    }
+    return counts;
+  }, [screenshots, libraryMeta.folder_items, folderById]);
+
+  const visibleShots = useMemo(() => {
+    if (activeView === "favorites") {
+      return screenshots.filter((s) => favoriteSet.has(s.path));
+    }
+    if (activeFolder) {
+      return screenshots.filter(
+        (s) => libraryMeta.folder_items[s.path] === activeFolder.id
+      );
+    }
+    return screenshots;
+  }, [screenshots, activeView, activeFolder, favoriteSet, libraryMeta.folder_items]);
+
+  const { marquee, justDraggedRef, handleMarqueeMouseDown } =
+    useMarqueeSelection({
+      selectedPaths,
+      setSelectedPaths,
+      gridRef,
+    });
+
+  useEffect(() => {
+    const valid = new Set(screenshots.map((s) => s.path));
+    if (viewingShot && !valid.has(viewingShot.path)) {
+      setViewingShot(null);
+    }
+    if (editingShot && !valid.has(editingShot.path)) {
+      setEditingShot(null);
+    }
+    setSelectedPaths((prev) => {
+      const next = new Set([...prev].filter((p) => valid.has(p)));
+      return next.size === prev.size ? prev : next;
+    });
+  }, [screenshots, viewingShot, editingShot]);
+
+  const viewingIdx = useMemo(
+    () => (viewingShot ? visibleShots.findIndex((s) => s.path === viewingShot.path) : -1),
+    [viewingShot, visibleShots]
+  );
+
+  const stepViewingShot = (delta: number) => {
+    if (!viewingShot || visibleShots.length <= 1) return;
+    const idx = visibleShots.findIndex((s) => s.path === viewingShot.path);
+    if (idx === -1) return;
+    const nextIdx = idx + delta;
+    if (nextIdx < 0 || nextIdx >= visibleShots.length) return;
+    const nextShot = visibleShots[nextIdx];
+    setViewingShot(nextShot);
+    setSelectedPaths(new Set([nextShot.path]));
+    lastSelectedIdxRef.current = nextIdx;
+  };
+
+  useEffect(() => {
+    const closeMenu = () => {
+      closeContextMenu();
+      closeFolderSubmenu();
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isTyping =
+        target?.tagName === "INPUT" ||
+        target?.tagName === "TEXTAREA" ||
+        target?.isContentEditable;
+
+      if (e.key === "Escape") {
+        closeContextMenu();
+        closeFolderSubmenu();
+        setFolderModal(null);
+        setViewingShot(null);
+        setPendingDeletePaths([]);
+        setSelectedPaths(new Set());
+        return;
+      }
+
+      if (isTyping || editingShot || folderModal || pendingDeletePaths.length > 0) return;
+
+      // Lightbox arrow navigation (Right = next item / older screenshot, Left = newer)
+      if (viewingShot) {
+        if (e.key === "ArrowRight") {
+          e.preventDefault();
+          stepViewingShot(1);
+        } else if (e.key === "ArrowLeft") {
+          e.preventDefault();
+          stepViewingShot(-1);
+        }
+        return;
+      }
+
+      // Grid arrow navigation + Enter to open
+      if (visibleShots.length === 0) return;
+      if (
+        e.key === "ArrowRight" ||
+        e.key === "ArrowLeft" ||
+        e.key === "ArrowDown" ||
+        e.key === "ArrowUp"
+      ) {
+        e.preventDefault();
+        closeContextMenu();
+        closeFolderSubmenu();
+        const cols = gridRef.current
+          ? Math.max(
+              1,
+              window
+                .getComputedStyle(gridRef.current)
+                .gridTemplateColumns.split(" ")
+                .filter(Boolean).length
+            )
+          : 1;
+        const curIdx =
+          lastSelectedIdxRef.current !== null &&
+          lastSelectedIdxRef.current >= 0 &&
+          lastSelectedIdxRef.current < visibleShots.length &&
+          selectedPaths.has(visibleShots[lastSelectedIdxRef.current].path)
+            ? lastSelectedIdxRef.current
+            : visibleShots.findIndex((s) => selectedPaths.has(s.path));
+
+        let nextIdx: number;
+        if (curIdx === -1) {
+          nextIdx = 0;
+        } else if (e.key === "ArrowRight") {
+          nextIdx = Math.min(visibleShots.length - 1, curIdx + 1);
+        } else if (e.key === "ArrowLeft") {
+          nextIdx = Math.max(0, curIdx - 1);
+        } else if (e.key === "ArrowDown") {
+          nextIdx = Math.min(visibleShots.length - 1, curIdx + cols);
+        } else {
+          nextIdx = Math.max(0, curIdx - cols);
+        }
+        const nextShot = visibleShots[nextIdx];
+        setSelectedPaths(new Set([nextShot.path]));
+        lastSelectedIdxRef.current = nextIdx;
+        const card = gridRef.current?.querySelector<HTMLElement>(
+          `[data-clip-path="${CSS.escape(nextShot.path)}"]`
+        );
+        card?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      } else if (e.key === "Enter" && selectedPaths.size === 1) {
+        const onlyPath = [...selectedPaths][0];
+        const match = visibleShots.find((s) => s.path === onlyPath);
+        if (match) {
+          e.preventDefault();
+          setViewingShot(match);
+        }
+      }
+    };
+    window.addEventListener("click", closeMenu);
+    window.addEventListener("contextmenu", closeMenu);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("click", closeMenu);
+      window.removeEventListener("contextmenu", closeMenu);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [
+    closeContextMenu,
+    closeFolderSubmenu,
+    viewingShot,
+    editingShot,
+    visibleShots,
+    selectedPaths,
+    folderModal,
+    pendingDeletePaths.length,
+  ]);
+
+  const handleCapture = async () => {
+    setBusy(true);
+    try {
+      await onTakeScreenshot();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleColorPick = async () => {
+    setBusy(true);
+    try {
+      await onPickColor();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCardClick = (
+    e: React.MouseEvent,
+    shot: ScreenshotItem,
+    index: number
+  ) => {
+    e.stopPropagation();
+    closeContextMenu();
+    closeFolderSubmenu();
+
+    if (e.shiftKey && lastSelectedIdxRef.current !== null) {
+      const start = Math.min(lastSelectedIdxRef.current, index);
+      const end = Math.max(lastSelectedIdxRef.current, index);
+      const range = visibleShots.slice(start, end + 1).map((s) => s.path);
+      setSelectedPaths((prev) => {
+        const next = new Set(e.ctrlKey || e.metaKey ? prev : []);
+        range.forEach((p) => next.add(p));
+        return next;
+      });
+      return;
+    }
+
+    if (e.ctrlKey || e.metaKey) {
+      setSelectedPaths((prev) => {
+        const next = new Set(prev);
+        if (next.has(shot.path)) {
+          next.delete(shot.path);
+        } else {
+          next.add(shot.path);
+        }
+        return next;
+      });
+      lastSelectedIdxRef.current = index;
+      return;
+    }
+
+    setSelectedPaths(new Set([shot.path]));
+    lastSelectedIdxRef.current = index;
+  };
+
+  const handleCardContextMenu = (
+    e: React.MouseEvent,
+    screenshot: ScreenshotItem,
+    index: number
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+
+    if (!selectedPaths.has(screenshot.path)) {
+      setSelectedPaths(new Set([screenshot.path]));
+      lastSelectedIdxRef.current = index;
+    }
+
+    const menuWidth = 210;
+    const menuHeight = 250;
+    const x = Math.min(e.clientX, window.innerWidth - menuWidth - 10);
+    const y = Math.min(e.clientY, window.innerHeight - menuHeight - 10);
+    closeFolderSubmenuImmediate();
+    openContextMenu({ kind: "screenshot", x, y, screenshot });
+  };
+
+  const handleFolderContextMenu = (e: React.MouseEvent, folder: LibraryFolder) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const menuWidth = 188;
+    const menuHeight = 140;
+    const x = Math.min(e.clientX, window.innerWidth - menuWidth - 10);
+    const y = Math.min(e.clientY, window.innerHeight - menuHeight - 10);
+    closeFolderSubmenuImmediate();
+    openContextMenu({ kind: "folder", x, y, folder });
+  };
+
+  const handleEmptyContextMenu = (e: React.MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const menuWidth = 196;
+    const menuHeight = 140;
+    const x = Math.min(e.clientX, window.innerWidth - menuWidth - 10);
+    const y = Math.min(e.clientY, window.innerHeight - menuHeight - 10);
+    closeFolderSubmenuImmediate();
+    openContextMenu({ kind: "empty", x, y });
+  };
+
+  const openCreateFolderModal = (assignPaths?: string[]) => {
+    closeContextMenu();
+    closeFolderSubmenu();
+    setFolderNameInput("");
+    setFolderModalError(null);
+    setFolderModal({ mode: "create", assignPaths });
+  };
+
+  const openRenameFolderModal = (folder: LibraryFolder) => {
+    closeContextMenu();
+    setFolderNameInput(folder.name);
+    setFolderModalError(null);
+    setFolderModal({ mode: "rename", folderId: folder.id });
+  };
+
+  const submitFolderModal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!folderModal) return;
+    const trimmed = folderNameInput.trim();
+    if (!trimmed) {
+      setFolderModalError("Please enter a folder name.");
+      return;
+    }
+    setSavingFolder(true);
+    setFolderModalError(null);
+    try {
+      if (folderModal.mode === "create") {
+        const beforeIds = new Set(shotFolders.map((f) => f.id));
+        await onCreateFolder(trimmed);
+        if (folderModal.assignPaths && folderModal.assignPaths.length > 0) {
+          const fresh = await invoke<LibraryMeta>("get_library_meta");
+          const created = fresh.folders.find(
+            (f) => f.kind === "screenshots" && !beforeIds.has(f.id)
+          );
+          if (created) {
+            await onAssignToFolder(folderModal.assignPaths, created.id, created.name);
+          }
+        }
+      } else if (folderModal.folderId) {
+        await onRenameFolder(folderModal.folderId, trimmed);
+      }
+      setFolderModal(null);
+    } catch (err) {
+      setFolderModalError(String(err));
+    } finally {
+      setSavingFolder(false);
+    }
+  };
+
+  const handleOpenFile = async (path: string) => {
+    closeContextMenu();
+    try {
+      await invoke("open_clip_file", { path });
+    } catch {
+      // Handled silently if opener fails
+    }
+  };
+
+  const handleShowInFiles = async (path: string) => {
+    closeContextMenu();
+    try {
+      await invoke("show_clip_in_files", { path });
+    } catch {
+      // Handled silently if Explorer fails
+    }
+  };
+
+  const handleCopyScreenshot = async (shot: ScreenshotItem) => {
+    try {
+      await invoke("copy_screenshot_to_clipboard", { path: shot.path });
+      onCopyScreenshot(shot.name);
+    } catch {
+      // ignore
+    }
+  };
+
+  const requestDelete = (targets: string[]) => {
+    closeContextMenu();
+    if (targets.length > 0) {
+      setPendingDeletePaths(targets);
+    }
+  };
+
+  const confirmDelete = async () => {
+    if (pendingDeletePaths.length === 0) return;
+    setDeleting(true);
+    try {
+      await onDeleteScreenshots(pendingDeletePaths);
+      setSelectedPaths(new Set());
+      setPendingDeletePaths([]);
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  const selectedCount = selectedPaths.size;
+
+  if (editingShot) {
+    return (
+      <div className="clips-view clips-editor-mode">
+        <ImageEditor
+          screenshot={editingShot}
+          onClose={() => setEditingShot(null)}
+          onSaved={(newPath, replaced) => {
+            if (replaced) setImgCacheBust((v) => v + 1);
+            onScreenshotEdited(newPath, replaced);
+          }}
+          onCopied={onCopyScreenshot}
+        />
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className="clips-view"
+      onMouseDown={handleMarqueeMouseDown}
+      onContextMenu={handleEmptyContextMenu}
+      onClick={() => {
+        if (justDraggedRef.current) return;
+        setSelectedPaths(new Set());
+        closeContextMenu();
+        closeFolderSubmenu();
+      }}
+    >
+      {marquee && (
+        <div
+          className="marquee-select-box"
+          style={{
+            left: marquee.left,
+            top: marquee.top,
+            width: marquee.width,
+            height: marquee.height,
+          }}
+        />
+      )}
+
+      {/* Top Bar: Screenshot Capture Action */}
+      <section className="capture-bar" onClick={(e) => e.stopPropagation()}>
+        <div className="capture-bar-top">
+          <div className="capture-status">
+            <span className="live-pill pill-idle">
+              <Camera size={13} />
+              Region Snipping Ready
+            </span>
+          </div>
+
+          <div className="capture-controls">
+            <button
+              className="btn btn-secondary"
+              disabled={busy}
+              onClick={handleColorPick}
+              title="Freeze screen and pick any pixel color with a magnifying glass"
+            >
+              <Pipette size={14} /> Color Picker
+              <kbd className="kbd-hint">{colorPickerShortcut}</kbd>
+            </button>
+            <button
+              className="btn btn-accent"
+              disabled={busy}
+              onClick={handleCapture}
+              title="Freeze screen and drag to capture a screenshot"
+            >
+              <Camera size={14} /> Take Screenshot
+              <kbd className="kbd-hint kbd-dark">{screenshotShortcut}</kbd>
+            </button>
+          </div>
+        </div>
+
+        {actionError && <div className="error-inline">{actionError}</div>}
+      </section>
+
+      {/* Screenshots Library */}
+      <section className="library-section">
+        <div
+          className="library-header"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div>
+            <h2>{activeFolder ? activeFolder.name : "Screenshots"}</h2>
+            <span className="library-count">
+              {selectedCount > 0 ? (
+                <>
+                  <strong>{selectedCount} selected</strong> •{" "}
+                </>
+              ) : null}
+              {visibleShots.length}{" "}
+              {visibleShots.length === 1 ? "screenshot" : "screenshots"}
+              {activeFolder ? (
+                <> in folder</>
+              ) : activeView === "favorites" ? (
+                <> favorited</>
+              ) : (
+                <>
+                  {" "}
+                  in{" "}
+                  <code>
+                    {screenshotsDir ||
+                      `${report?.clips_dir ?? "Videos/Moment"}\\Screenshots`}
+                  </code>
+                </>
+              )}
+            </span>
+          </div>
+          <div className="library-actions">
+            {selectedCount > 0 && (
+              <>
+                <button
+                  className="btn btn-secondary"
+                  onClick={() => {
+                    const targets = [...selectedPaths];
+                    const allFav = targets.every((p) => favoriteSet.has(p));
+                    onToggleFavorite(targets, !allFav);
+                  }}
+                >
+                  <Star
+                    size={14}
+                    fill={[...selectedPaths].every((p) => favoriteSet.has(p)) ? "currentColor" : "none"}
+                  />{" "}
+                  {[...selectedPaths].every((p) => favoriteSet.has(p)) ? "Unfavorite" : "Favorite"}
+                </button>
+                <button
+                  className="btn btn-danger"
+                  onClick={() => requestDelete([...selectedPaths])}
+                >
+                  <Trash2 size={14} /> Delete ({selectedCount})
+                </button>
+                <button
+                  className="btn btn-ghost"
+                  onClick={() => setSelectedPaths(new Set())}
+                >
+                  Clear
+                </button>
+              </>
+            )}
+            <button
+              className="btn btn-secondary"
+              onClick={() => openCreateFolderModal()}
+            >
+              <FolderPlus size={14} /> New Folder
+            </button>
+            <button className="btn btn-secondary" onClick={onRefreshScreenshots}>
+              <RefreshCw size={14} /> Refresh
+            </button>
+            <button
+              className="btn btn-secondary"
+              onClick={onOpenScreenshotsFolder}
+            >
+              <FolderOpen size={14} /> Open Folder
+            </button>
+          </div>
+        </div>
+
+        {/* Filter Pills / Folder Breadcrumb */}
+        <div className="library-filter-bar" onClick={(e) => e.stopPropagation()}>
+          {activeFolder ? (
+            <button
+              type="button"
+              className="filter-pill is-back"
+              onClick={() => {
+                setActiveView("all");
+                setSelectedPaths(new Set());
+              }}
+            >
+              <ChevronLeft size={13} /> All Screenshots
+            </button>
+          ) : (
+            <>
+              <button
+                type="button"
+                className={`filter-pill ${activeView === "all" ? "is-active" : ""}`}
+                onClick={() => {
+                  setActiveView("all");
+                  setSelectedPaths(new Set());
+                }}
+              >
+                All <span className="filter-pill-count">{screenshots.length}</span>
+              </button>
+              <button
+                type="button"
+                className={`filter-pill ${activeView === "favorites" ? "is-active" : ""}`}
+                onClick={() => {
+                  setActiveView("favorites");
+                  setSelectedPaths(new Set());
+                }}
+              >
+                <Star size={12} fill={activeView === "favorites" ? "currentColor" : "none"} />
+                Favorites <span className="filter-pill-count">{favCount}</span>
+              </button>
+            </>
+          )}
+        </div>
+
+        {/* Custom Folders Row (shown in All view) */}
+        {activeView === "all" && shotFolders.length > 0 && (
+          <div className="folders-grid" onClick={(e) => e.stopPropagation()}>
+            {shotFolders.map((folder) => {
+              const count = folderCounts.get(folder.id) ?? 0;
+              const isDropTarget = dragOverFolderId === folder.id;
+              return (
+                <div
+                  key={folder.id}
+                  className={`folder-card ${isDropTarget ? "is-drop-target" : ""}`}
+                  onClick={() => {
+                    setActiveView(folder.id);
+                    setSelectedPaths(new Set());
+                  }}
+                  onContextMenu={(e) => handleFolderContextMenu(e, folder)}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = "move";
+                    if (dragOverFolderId !== folder.id) setDragOverFolderId(folder.id);
+                  }}
+                  onDragLeave={() => {
+                    if (dragOverFolderId === folder.id) setDragOverFolderId(null);
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    setDragOverFolderId(null);
+                    const raw = e.dataTransfer.getData("application/x-moment-paths");
+                    if (!raw) return;
+                    try {
+                      const paths: string[] = JSON.parse(raw);
+                      if (paths.length > 0) {
+                        onAssignToFolder(paths, folder.id, folder.name);
+                      }
+                    } catch {
+                      // ignore
+                    }
+                  }}
+                >
+                  <div className="folder-card-icon">
+                    <Folder size={18} />
+                  </div>
+                  <div className="folder-card-info">
+                    <div className="folder-card-name" title={folder.name}>
+                      {folder.name}
+                    </div>
+                    <div className="folder-card-count">
+                      {count} {count === 1 ? "screenshot" : "screenshots"}
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {visibleShots.length === 0 ? (
+          <div className="empty-clips">
+            {activeView === "favorites" ? (
+              <>
+                <Star size={32} />
+                <h3>No favorite screenshots yet</h3>
+                <p>
+                  Click the star on any screenshot or right-click one and select{" "}
+                  <strong>Favorite</strong> to pin it here.
+                </p>
+              </>
+            ) : activeFolder ? (
+              <>
+                <Folder size={32} />
+                <h3>This folder is empty</h3>
+                <p>
+                  Right-click any screenshot and choose{" "}
+                  <strong>Add to Folder → {activeFolder.name}</strong>, or drag screenshots
+                  onto this folder from <strong>All Screenshots</strong>.
+                </p>
+              </>
+            ) : (
+              <>
+                <Camera size={32} />
+                <h3>No screenshots yet</h3>
+                <p>
+                  Click Take Screenshot above or press{" "}
+                  <kbd className="kbd-hint">{screenshotShortcut}</kbd> to freeze the
+                  screen and capture a region to your library.
+                </p>
+              </>
+            )}
+          </div>
+        ) : (
+          <div className="clips-grid" ref={gridRef}>
+            {visibleShots.map((shot, idx) => {
+              const isSelected = selectedPaths.has(shot.path);
+              const isFav = favoriteSet.has(shot.path);
+              const assignedFolderId = libraryMeta.folder_items[shot.path];
+              const assignedFolder = assignedFolderId ? folderById.get(assignedFolderId) : undefined;
+              return (
+                <div
+                  key={shot.path}
+                  data-clip-path={shot.path}
+                  draggable
+                  onDragStart={(e) => {
+                    const targets = selectedPaths.has(shot.path)
+                      ? [...selectedPaths]
+                      : [shot.path];
+                    e.dataTransfer.setData("application/x-moment-paths", JSON.stringify(targets));
+                    e.dataTransfer.effectAllowed = "move";
+                  }}
+                  onDragEnd={() => setDragOverFolderId(null)}
+                  className={`clip-card ${isSelected ? "clip-selected" : ""}`}
+                  onClick={(e) => handleCardClick(e, shot, idx)}
+                  onDoubleClick={(e) => {
+                    e.stopPropagation();
+                    setViewingShot(shot);
+                  }}
+                  onContextMenu={(e) => handleCardContextMenu(e, shot, idx)}
+                >
+                  <div className="clip-thumb">
+                    <img
+                      src={`${convertFileSrc(shot.thumbnail_path || shot.path)}?v=${imgCacheBust}`}
+                      alt={shot.name}
+                      className="clip-thumb-img"
+                      loading="lazy"
+                      decoding="async"
+                      draggable={false}
+                    />
+                    <button
+                      type="button"
+                      className={`clip-fav-btn ${isFav ? "is-fav" : ""}`}
+                      title={isFav ? "Remove from Favorites" : "Add to Favorites"}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onToggleFavorite([shot.path], !isFav);
+                      }}
+                    >
+                      <Star size={13} fill={isFav ? "currentColor" : "none"} />
+                    </button>
+                    {!activeFolder && assignedFolder && (
+                      <span
+                        className="clip-folder-badge"
+                        title={`Folder: ${assignedFolder.name}`}
+                      >
+                        <Folder size={10} /> {assignedFolder.name}
+                      </span>
+                    )}
+                    {shot.width > 0 && shot.height > 0 && (
+                      <span className="clip-duration">
+                        {shot.width}×{shot.height}
+                      </span>
+                    )}
+                  </div>
+                  <div className="clip-meta">
+                    <div className="clip-name" title={shot.name}>
+                      {shot.name}
+                    </div>
+                    <div className="clip-sub">
+                      <span>{shot.created_at}</span>
+                      <span>{formatBytes(shot.size_bytes)}</span>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      {/* Custom Right-Click Context Menu */}
+      {contextMenuState && contextMenu && (
+        <div
+          key={contextMenuState.key}
+          className={`context-menu ${contextMenuState.closing ? "is-closing" : ""}`}
+          style={{ left: contextMenu.x, top: contextMenu.y }}
+          onClick={(e) => e.stopPropagation()}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+          }}
+        >
+          {contextMenu.kind === "empty" && (
+            <>
+              <button
+                type="button"
+                className="context-item"
+                onClick={() => openCreateFolderModal()}
+              >
+                <FolderPlus size={14} />
+                <span>Create Folder</span>
+              </button>
+              <button
+                type="button"
+                className="context-item"
+                onClick={() => {
+                  closeContextMenu();
+                  onRefreshScreenshots();
+                }}
+              >
+                <RefreshCw size={14} />
+                <span>Refresh</span>
+              </button>
+              <div className="context-divider" />
+              <button
+                type="button"
+                className="context-item"
+                onClick={() => {
+                  closeContextMenu();
+                  onOpenScreenshotsFolder();
+                }}
+              >
+                <FolderOpen size={14} />
+                <span>Open Storage Folder</span>
+              </button>
+            </>
+          )}
+
+          {contextMenu.kind === "folder" && (
+            <>
+              <button
+                type="button"
+                className="context-item"
+                onClick={() => {
+                  setActiveView(contextMenu.folder.id);
+                  setSelectedPaths(new Set());
+                  closeContextMenu();
+                }}
+              >
+                <FolderOpen size={14} />
+                <span>Open Folder</span>
+              </button>
+              <button
+                type="button"
+                className="context-item"
+                onClick={() => openRenameFolderModal(contextMenu.folder)}
+              >
+                <Pencil size={14} />
+                <span>Rename Folder</span>
+              </button>
+              <div className="context-divider" />
+              <button
+                type="button"
+                className="context-item context-danger"
+                onClick={() => {
+                  const f = contextMenu.folder;
+                  closeContextMenu();
+                  onDeleteFolder(f.id, f.name);
+                }}
+              >
+                <Trash2 size={14} />
+                <span>Delete Folder</span>
+              </button>
+            </>
+          )}
+
+          {contextMenu.kind === "screenshot" && (() => {
+            const s = contextMenu.screenshot;
+            const targets = selectedPaths.has(s.path) ? [...selectedPaths] : [s.path];
+            const allFav = targets.every((p) => favoriteSet.has(p));
+            const currentFolderId =
+              targets.length === 1 ? libraryMeta.folder_items[s.path] : undefined;
+            const anyInFolder = targets.some((p) => Boolean(libraryMeta.folder_items[p]));
+            const submenuActive = Boolean(folderSubmenuState && !folderSubmenuState.closing);
+            return (
+              <>
+                <button
+                  type="button"
+                  className="context-item"
+                  onClick={() => {
+                    closeContextMenu();
+                    handleCopyScreenshot(s);
+                  }}
+                >
+                  <Copy size={14} />
+                  <span>Copy to Clipboard</span>
+                </button>
+                <button
+                  type="button"
+                  className="context-item"
+                  onClick={() => handleOpenFile(s.path)}
+                >
+                  <ExternalLink size={14} />
+                  <span>Open</span>
+                </button>
+                <button
+                  type="button"
+                  className="context-item"
+                  onClick={() => {
+                    setViewingShot(s);
+                    closeContextMenu();
+                  }}
+                >
+                  <ImageIcon size={14} />
+                  <span>Open In Viewer</span>
+                </button>
+                <button
+                  type="button"
+                  className="context-item"
+                  onClick={() => {
+                    setEditingShot(s);
+                    closeContextMenu();
+                  }}
+                >
+                  <Pencil size={14} />
+                  <span>Open In Editor</span>
+                </button>
+                <button
+                  type="button"
+                  className="context-item"
+                  onClick={() => {
+                    closeContextMenu();
+                    onToggleFavorite(targets, !allFav);
+                  }}
+                >
+                  <Star size={14} fill={allFav ? "currentColor" : "none"} />
+                  <span>
+                    {allFav ? "Unfavorite" : "Favorite"}
+                    {targets.length > 1 ? ` (${targets.length})` : ""}
+                  </span>
+                </button>
+                <div
+                  className="context-submenu-wrap"
+                  onMouseEnter={() => openFolderSubmenu(true)}
+                  onMouseLeave={() => closeFolderSubmenu()}
+                >
+                  <button
+                    type="button"
+                    className={`context-item context-item-sub ${submenuActive ? "is-open" : ""}`}
+                    onClick={() =>
+                      submenuActive ? closeFolderSubmenu() : openFolderSubmenu(true)
+                    }
+                  >
+                    <Folder size={14} />
+                    <span>Add to Folder</span>
+                    <ChevronRight size={13} style={{ marginLeft: "auto" }} />
+                  </button>
+                  {folderSubmenuState && (
+                    <div
+                      key={folderSubmenuState.key}
+                      className={`context-menu context-submenu ${
+                        contextMenu.x + 420 > window.innerWidth ? "flip-left" : ""
+                      } ${folderSubmenuState.closing ? "is-closing" : ""}`}
+                    >
+                      {shotFolders.map((f) => {
+                        const isAssigned = currentFolderId === f.id;
+                        return (
+                          <button
+                            key={f.id}
+                            type="button"
+                            className="context-item"
+                            onClick={() => {
+                              closeContextMenu();
+                              closeFolderSubmenu();
+                              onAssignToFolder(targets, f.id, f.name);
+                            }}
+                          >
+                            {isAssigned ? <Check size={13} /> : <Folder size={13} />}
+                            <span>{f.name}</span>
+                          </button>
+                        );
+                      })}
+                      {shotFolders.length > 0 && <div className="context-divider" />}
+                      <button
+                        type="button"
+                        className="context-item"
+                        onClick={() => openCreateFolderModal(targets)}
+                      >
+                        <FolderPlus size={13} />
+                        <span>New Folder…</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+                {anyInFolder && (
+                  <button
+                    type="button"
+                    className="context-item"
+                    onClick={() => {
+                      closeContextMenu();
+                      closeFolderSubmenu();
+                      onAssignToFolder(targets, null);
+                    }}
+                  >
+                    <FolderMinus size={14} />
+                    <span>Remove from Folder</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="context-item"
+                  onClick={() => handleShowInFiles(s.path)}
+                >
+                  <FolderOpen size={14} />
+                  <span>Show In Files</span>
+                </button>
+                <div className="context-divider" />
+                <button
+                  type="button"
+                  className="context-item context-danger"
+                  onClick={() => requestDelete(targets)}
+                >
+                  <Trash2 size={14} />
+                  <span>
+                    Delete
+                    {selectedCount > 1 && selectedPaths.has(s.path)
+                      ? ` (${selectedCount})`
+                      : ""}
+                  </span>
+                </button>
+              </>
+            );
+          })()}
+        </div>
+      )}
+
+      {/* Create / Rename Folder Modal */}
+      {folderModal && (
+        <div
+          className="modal-backdrop"
+          onClick={(e) => {
+            e.stopPropagation();
+            if (!savingFolder) setFolderModal(null);
+          }}
+        >
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h3>
+                {folderModal.mode === "create" ? "Create Folder" : "Rename Folder"}
+              </h3>
+              <button
+                type="button"
+                className="toast-close"
+                disabled={savingFolder}
+                onClick={() => setFolderModal(null)}
+              >
+                <X size={15} />
+              </button>
+            </div>
+            <form onSubmit={submitFolderModal}>
+              <input
+                type="text"
+                className="folder-name-input"
+                placeholder="e.g. Wallpapers, Memes, UI Bugs..."
+                value={folderNameInput}
+                autoFocus
+                maxLength={60}
+                onChange={(e) => {
+                  setFolderNameInput(e.target.value);
+                  setFolderModalError(null);
+                }}
+              />
+              {folderModalError && (
+                <div className="error-inline" style={{ marginTop: 8 }}>
+                  {folderModalError}
+                </div>
+              )}
+              <div className="modal-actions" style={{ marginTop: 14 }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={savingFolder}
+                  onClick={() => setFolderModal(null)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  disabled={savingFolder || !folderNameInput.trim()}
+                >
+                  {folderModal.mode === "create" ? "Create" : "Rename"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Screenshot Lightbox Modal */}
+      {viewingShot && (
+        <div
+          className="modal-backdrop"
+          onClick={(e) => {
+            e.stopPropagation();
+            setViewingShot(null);
+          }}
+        >
+          <div
+            className="modal-card screenshot-lightbox-card"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-header">
+              <div>
+                <h3 style={{ margin: 0 }}>{viewingShot.name}</h3>
+                <span className="library-count">
+                  {viewingIdx >= 0 && visibleShots.length > 1 && (
+                    <>
+                      <strong>
+                        {viewingIdx + 1} / {visibleShots.length}
+                      </strong>{" "}
+                      •{" "}
+                    </>
+                  )}
+                  {viewingShot.width}×{viewingShot.height} •{" "}
+                  {formatBytes(viewingShot.size_bytes)}
+                </span>
+              </div>
+              <div className="sound-controls">
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={() => handleCopyScreenshot(viewingShot)}
+                >
+                  <Copy size={13} /> Copy
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => {
+                    const s = viewingShot;
+                    setViewingShot(null);
+                    setEditingShot(s);
+                  }}
+                >
+                  <Pencil size={13} /> Edit
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => handleOpenFile(viewingShot.path)}
+                >
+                  <ExternalLink size={13} /> Open
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-danger btn-sm"
+                  onClick={() => {
+                    const p = viewingShot.path;
+                    setViewingShot(null);
+                    requestDelete([p]);
+                  }}
+                >
+                  <Trash2 size={13} /> Delete
+                </button>
+                <button
+                  type="button"
+                  className="toast-close"
+                  onClick={() => setViewingShot(null)}
+                >
+                  <X size={15} />
+                </button>
+              </div>
+            </div>
+            <div className="screenshot-lightbox-img-wrap">
+              {visibleShots.length > 1 && viewingIdx > 0 && (
+                <button
+                  type="button"
+                  className="lightbox-nav-btn lightbox-nav-prev"
+                  title="Newer screenshot (Left Arrow)"
+                  onClick={() => stepViewingShot(-1)}
+                >
+                  <ChevronLeft size={20} />
+                </button>
+              )}
+              <img
+                src={`${convertFileSrc(viewingShot.path)}?v=${imgCacheBust}`}
+                alt={viewingShot.name}
+                className="screenshot-lightbox-img"
+              />
+              {visibleShots.length > 1 &&
+                viewingIdx >= 0 &&
+                viewingIdx < visibleShots.length - 1 && (
+                  <button
+                    type="button"
+                    className="lightbox-nav-btn lightbox-nav-next"
+                    title="Previous screenshot (Right Arrow)"
+                    onClick={() => stepViewingShot(1)}
+                  >
+                    <ChevronRight size={20} />
+                  </button>
+                )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Confirmation Warning Modal */}
+      {pendingDeletePaths.length > 0 && (
+        <div
+          className="modal-backdrop"
+          onClick={(e) => {
+            e.stopPropagation();
+            if (!deleting) setPendingDeletePaths([]);
+          }}
+        >
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <div className="modal-title-warn">
+                <AlertCircle size={16} />
+                <h3>
+                  Delete{" "}
+                  {pendingDeletePaths.length === 1
+                    ? "screenshot"
+                    : `${pendingDeletePaths.length} screenshots`}
+                  ?
+                </h3>
+              </div>
+              <button
+                type="button"
+                className="toast-close"
+                disabled={deleting}
+                onClick={() => setPendingDeletePaths([])}
+              >
+                <X size={15} />
+              </button>
+            </div>
+            <p className="modal-warn-text">
+              This will permanently remove{" "}
+              {pendingDeletePaths.length === 1
+                ? "this file"
+                : `these ${pendingDeletePaths.length} files`}{" "}
+              from disk. This action cannot be undone.
+            </p>
+            <div className="delete-file-list">
+              {pendingDeletePaths.slice(0, 3).map((p) => (
+                <code key={p}>{p.split(/[\\/]/).pop()}</code>
+              ))}
+              {pendingDeletePaths.length > 3 && (
+                <span>+{pendingDeletePaths.length - 3} more</span>
+              )}
+            </div>
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={deleting}
+                onClick={() => setPendingDeletePaths([])}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger"
+                disabled={deleting}
+                onClick={confirmDelete}
+              >
+                <Trash2 size={14} />{" "}
+                {deleting ? "Deleting..." : "Delete Permanently"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+});

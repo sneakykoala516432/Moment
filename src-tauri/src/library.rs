@@ -1,0 +1,216 @@
+use crate::config::app_data_dir;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LibraryFolder {
+    pub id: String,
+    pub name: String,
+    pub kind: String, // "clips" | "screenshots"
+    pub created_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct LibraryMeta {
+    #[serde(default)]
+    pub favorites: Vec<String>,
+    #[serde(default)]
+    pub folders: Vec<LibraryFolder>,
+    #[serde(default)]
+    pub folder_items: HashMap<String, String>, // item path -> folder_id
+}
+
+fn meta_path() -> PathBuf {
+    app_data_dir().join("library_meta.json")
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn load_meta() -> LibraryMeta {
+    let path = meta_path();
+    if let Ok(raw) = fs::read_to_string(&path) {
+        if let Ok(meta) = serde_json::from_str::<LibraryMeta>(&raw) {
+            return meta;
+        }
+    }
+    LibraryMeta::default()
+}
+
+fn save_meta(meta: &LibraryMeta) -> Result<(), String> {
+    let path = meta_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Failed to create metadata dir: {e}"))?;
+    }
+    let json = serde_json::to_string_pretty(meta)
+        .map_err(|e| format!("Failed to serialize library metadata: {e}"))?;
+    fs::write(&path, json).map_err(|e| format!("Failed to write library metadata: {e}"))
+}
+
+#[tauri::command]
+pub fn get_library_meta() -> LibraryMeta {
+    load_meta()
+}
+
+#[tauri::command]
+pub fn toggle_favorite(paths: Vec<String>, favorite: bool) -> Result<LibraryMeta, String> {
+    let mut meta = load_meta();
+    for p in paths {
+        let trimmed = p.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if favorite {
+            if !meta.favorites.iter().any(|x| x == trimmed) {
+                meta.favorites.push(trimmed.to_string());
+            }
+        } else {
+            meta.favorites.retain(|x| x != trimmed);
+        }
+    }
+    save_meta(&meta)?;
+    Ok(meta)
+}
+
+#[tauri::command]
+pub fn create_library_folder(kind: String, name: String) -> Result<LibraryMeta, String> {
+    let clean_name: String = name
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(60)
+        .collect();
+    if clean_name.is_empty() {
+        return Err("Folder name cannot be empty.".into());
+    }
+    let clean_kind = match kind.as_str() {
+        "clips" | "screenshots" => kind,
+        _ => return Err("Invalid folder kind.".into()),
+    };
+
+    let mut meta = load_meta();
+    if meta
+        .folders
+        .iter()
+        .any(|f| f.kind == clean_kind && f.name.eq_ignore_ascii_case(&clean_name))
+    {
+        return Err(format!("A folder named \"{clean_name}\" already exists."));
+    }
+
+    let ts = now_ms();
+    let id = format!("fld_{ts}_{}", meta.folders.len() + 1);
+    meta.folders.push(LibraryFolder {
+        id,
+        name: clean_name,
+        kind: clean_kind,
+        created_at: ts,
+    });
+    save_meta(&meta)?;
+    Ok(meta)
+}
+
+#[tauri::command]
+pub fn rename_library_folder(folder_id: String, name: String) -> Result<LibraryMeta, String> {
+    let clean_name: String = name
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(60)
+        .collect();
+    if clean_name.is_empty() {
+        return Err("Folder name cannot be empty.".into());
+    }
+
+    let mut meta = load_meta();
+    let target_kind = meta
+        .folders
+        .iter()
+        .find(|f| f.id == folder_id)
+        .map(|f| f.kind.clone())
+        .ok_or_else(|| "Folder not found.".to_string())?;
+
+    if meta
+        .folders
+        .iter()
+        .any(|f| f.id != folder_id && f.kind == target_kind && f.name.eq_ignore_ascii_case(&clean_name))
+    {
+        return Err(format!("A folder named \"{clean_name}\" already exists."));
+    }
+
+    if let Some(folder) = meta.folders.iter_mut().find(|f| f.id == folder_id) {
+        folder.name = clean_name;
+    }
+    save_meta(&meta)?;
+    Ok(meta)
+}
+
+#[tauri::command]
+pub fn delete_library_folder(folder_id: String) -> Result<LibraryMeta, String> {
+    let mut meta = load_meta();
+    meta.folders.retain(|f| f.id != folder_id);
+    meta.folder_items.retain(|_, fid| fid != &folder_id);
+    save_meta(&meta)?;
+    Ok(meta)
+}
+
+#[tauri::command]
+pub fn assign_items_to_folder(
+    paths: Vec<String>,
+    folder_id: Option<String>,
+) -> Result<LibraryMeta, String> {
+    let mut meta = load_meta();
+    if let Some(ref fid) = folder_id {
+        if !meta.folders.iter().any(|f| &f.id == fid) {
+            return Err("Target folder not found.".into());
+        }
+    }
+    for p in paths {
+        let trimmed = p.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(ref fid) = folder_id {
+            meta.folder_items.insert(trimmed.to_string(), fid.clone());
+        } else {
+            meta.folder_items.remove(trimmed);
+        }
+    }
+    save_meta(&meta)?;
+    Ok(meta)
+}
+
+/// Remove a deleted clip/screenshot path from favorites and folder assignments
+/// so deleted filenames do not linger in metadata on disk.
+pub fn prune_deleted_path(path: &str) {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let mut meta = load_meta();
+    let before_fav = meta.favorites.len();
+    meta.favorites.retain(|x| !x.eq_ignore_ascii_case(trimmed));
+    let removed_folder = meta.folder_items.remove(trimmed).is_some()
+        || {
+            let key = meta
+                .folder_items
+                .keys()
+                .find(|k| k.eq_ignore_ascii_case(trimmed))
+                .cloned();
+            if let Some(k) = key {
+                meta.folder_items.remove(&k);
+                true
+            } else {
+                false
+            }
+        };
+    if meta.favorites.len() != before_fav || removed_folder {
+        let _ = save_meta(&meta);
+    }
+}
