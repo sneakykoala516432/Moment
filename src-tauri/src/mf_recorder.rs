@@ -18,22 +18,24 @@ use windows::Win32::Media::MediaFoundation::{
     MF_SINK_WRITER_D3D_MANAGER, IMFMediaBuffer, IMFSample, IMFSinkWriter, MFAudioFormat_AAC,
     MFAudioFormat_Float, MFCreateAttributes, MFCreateMemoryBuffer, MFCreateSample,
     MFCreateSinkWriterFromURL, MFMediaType_Audio, MFMediaType_Video,
-    MFNominalRange_16_235, MFShutdown, MFStartup, MFVideoFormat_AV1, MFVideoFormat_H264,
-    MFVideoFormat_HEVC, MFVideoFormat_NV12,
+    MFNominalRange_16_235, MFShutdown, MFStartup, MFVideoChromaSubsampling_MPEG2,
+    MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
     MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransFunc_709,
-    MFVideoTransferMatrix_BT709, CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
-    CODECAPI_AVEncCommonQuality, CODECAPI_AVEncCommonQualityVsSpeed,
-    CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
+    MFVideoTransferMatrix_BT709, CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonMaxBitRate,
+    CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQuality,
+    CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncCommonRateControlMode,
+    CODECAPI_AVEncH264CABACEnable, CODECAPI_AVEncMPVDefaultBPictureCount,
     CODECAPI_AVEncMPVGOPSize, MFSTARTUP_NOSOCKET, MF_MT_AAC_PAYLOAD_TYPE,
     MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT,
     MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE,
     MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
     MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
-    MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX,
-    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SINK_WRITER_DISABLE_THROTTLING, MF_VERSION,
+    MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_CHROMA_SITING, MF_MT_VIDEO_NOMINAL_RANGE,
+    MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+    MF_SINK_WRITER_DISABLE_THROTTLING, MF_VERSION,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
-use windows::Win32::System::Variant::{VARIANT, VT_UI4};
+use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_UI4};
 use windows::Win32::System::Threading::{
     AvSetMmThreadCharacteristicsW, AvRevertMmThreadCharacteristics, CreateWaitableTimerExW,
     GetCurrentThread, SetThreadPriority, SetWaitableTimer, WaitForSingleObject,
@@ -127,6 +129,19 @@ fn variant_u32(val: u32) -> VARIANT {
     unsafe {
         (*v.Anonymous.Anonymous).vt = VT_UI4;
         (*v.Anonymous.Anonymous).Anonymous.ulVal = val;
+    }
+    v
+}
+
+fn variant_bool(val: bool) -> VARIANT {
+    let mut v = VARIANT::default();
+    unsafe {
+        (*v.Anonymous.Anonymous).vt = VT_BOOL;
+        (*v.Anonymous.Anonymous).Anonymous.boolVal = if val {
+            windows::Win32::Foundation::VARIANT_TRUE
+        } else {
+            windows::Win32::Foundation::VARIANT_FALSE
+        };
     }
     v
 }
@@ -356,6 +371,10 @@ fn create_mf_writer(
         let _ = v_out.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
         let _ = v_out.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
         let _ = v_out.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
+        let _ = v_out.SetUINT32(
+            &MF_MT_VIDEO_CHROMA_SITING,
+            MFVideoChromaSubsampling_MPEG2.0 as u32,
+        );
         mf_set_u64_pair(&v_out, &MF_MT_FRAME_SIZE, out_w, out_h)?;
         mf_set_u64_pair(&v_out, &MF_MT_FRAME_RATE, fps, 1)?;
         mf_set_u64_pair(&v_out, &MF_MT_PIXEL_ASPECT_RATIO, 1, 1)?;
@@ -372,31 +391,40 @@ fn create_mf_writer(
         let _ = v_in.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
         let _ = v_in.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
         let _ = v_in.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
+        let _ = v_in.SetUINT32(
+            &MF_MT_VIDEO_CHROMA_SITING,
+            MFVideoChromaSubsampling_MPEG2.0 as u32,
+        );
         mf_set_u64_pair(&v_in, &MF_MT_FRAME_SIZE, in_w, in_h)?;
         mf_set_u64_pair(&v_in, &MF_MT_FRAME_RATE, fps, 1)?;
         mf_set_u64_pair(&v_in, &MF_MT_PIXEL_ASPECT_RATIO, 1, 1)?;
         writer.SetInputMediaType(video_stream, &v_in, None)?;
 
-        // Configure encoder rate control, GOP & 0 B-frames cleanly via ICodecAPI
-        // (avoids MF_LOW_LATENCY's low-effort CBR + infinite-GOP bright ghosting!)
+        // Configure encoder rate control, generous VBV buffer, CABAC, GOP & 0 B-frames via ICodecAPI
+        // so sharp high-contrast/glowing UI overlays don't macroblock on sudden scene changes.
         let mut raw_codec: *mut std::ffi::c_void = std::ptr::null_mut();
         if writer
             .GetServiceForStream(video_stream, &GUID::zeroed(), &ICodecAPI::IID, &mut raw_codec)
             .is_ok()
             && !raw_codec.is_null()
         {
-            let codec = ICodecAPI::from_raw(raw_codec);
-            let max_bitrate = (target_bitrate as u64 * 3 / 2).min(200_000_000) as u32;
-            let _ = codec.SetValue(
+            let codec_api = ICodecAPI::from_raw(raw_codec);
+            let max_bitrate = (target_bitrate as u64 * 2).min(200_000_000) as u32;
+            let _ = codec_api.SetValue(
                 &CODECAPI_AVEncCommonRateControlMode,
                 &variant_u32(eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32),
             );
-            let _ = codec.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &variant_u32(target_bitrate));
-            let _ = codec.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &variant_u32(max_bitrate));
-            let _ = codec.SetValue(&CODECAPI_AVEncCommonQuality, &variant_u32(quality.codec_quality));
-            let _ = codec.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &variant_u32(quality.quality_vs_speed));
-            let _ = codec.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &variant_u32(0));
-            let _ = codec.SetValue(&CODECAPI_AVEncMPVGOPSize, &variant_u32(fps.clamp(15, 240)));
+            let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &variant_u32(target_bitrate));
+            let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &variant_u32(max_bitrate));
+            // 1-second VBV buffer prevents hardware MFTs from starving sudden bright UI popups
+            let _ = codec_api.SetValue(&CODECAPI_AVEncCommonBufferSize, &variant_u32(target_bitrate));
+            let _ = codec_api.SetValue(&CODECAPI_AVEncCommonQuality, &variant_u32(quality.codec_quality));
+            let _ = codec_api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &variant_u32(quality.quality_vs_speed));
+            if matches!(codec, VideoCodec::H264Hw | VideoCodec::H264Sw) {
+                let _ = codec_api.SetValue(&CODECAPI_AVEncH264CABACEnable, &variant_bool(true));
+            }
+            let _ = codec_api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &variant_u32(0));
+            let _ = codec_api.SetValue(&CODECAPI_AVEncMPVGOPSize, &variant_u32(fps.clamp(15, 240)));
         }
 
         // 3. Audio Streams (AAC output, Float32 PCM input — empty in SegmentRing mode)

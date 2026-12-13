@@ -3,9 +3,9 @@ use serde::Serialize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
-use tauri::{
-    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, WebviewUrl, WebviewWindowBuilder,
-};
+use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
+#[cfg(not(target_os = "windows"))]
+use tauri::{LogicalPosition, LogicalSize};
 
 static OVERLAY_SEQ: AtomicU64 = AtomicU64::new(0);
 static LATEST_TOAST: Mutex<Option<OverlayToastPayload>> = Mutex::new(None);
@@ -24,6 +24,96 @@ const OVERLAY_H: f64 = 112.0;
 const OVERLAY_PREVIEW_H: f64 = 260.0;
 const OVERLAY_MARGIN: f64 = 20.0;
 
+#[cfg(target_os = "windows")]
+fn configure_non_activating_overlay(win: &tauri::WebviewWindow) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    };
+
+    let _ = win.set_focusable(false);
+    if let Ok(raw) = win.hwnd() {
+        let hwnd = HWND(raw.0);
+        unsafe {
+            let cur = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let desired = (cur & !(WS_EX_APPWINDOW.0 as isize))
+                | (WS_EX_NOACTIVATE.0 as isize)
+                | (WS_EX_TOOLWINDOW.0 as isize)
+                | (WS_EX_TRANSPARENT.0 as isize)
+                | (WS_EX_TOPMOST.0 as isize);
+            if desired != cur {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired);
+            }
+            let disable_anim: i32 = 1;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                &disable_anim as *const i32 as *const std::ffi::c_void,
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn show_overlay_no_activate(win: &tauri::WebviewWindow, x: i32, y: i32, w: i32, h: i32) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_SHOWWINDOW,
+        SW_SHOWNOACTIVATE,
+    };
+
+    configure_non_activating_overlay(win);
+    if let Ok(raw) = win.hwnd() {
+        let hwnd = HWND(raw.0);
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                x,
+                y,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+            );
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn hide_overlay_no_activate(win: &tauri::WebviewWindow) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetWindowPos, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+        SWP_NOZORDER,
+    };
+
+    if let Ok(raw) = win.hwnd() {
+        let hwnd = HWND(raw.0);
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE
+                    | SWP_NOSIZE
+                    | SWP_NOACTIVATE
+                    | SWP_NOZORDER
+                    | SWP_NOOWNERZORDER
+                    | SWP_HIDEWINDOW,
+            );
+        }
+    } else {
+        let _ = win.hide();
+    }
+}
+
 fn build_overlay_window(app_main: &AppHandle) -> Option<tauri::WebviewWindow> {
     if let Some(existing) = app_main.get_webview_window("overlay") {
         return Some(existing);
@@ -41,6 +131,7 @@ fn build_overlay_window(app_main: &AppHandle) -> Option<tauri::WebviewWindow> {
     .skip_taskbar(true)
     .resizable(false)
     .focused(false)
+    .focusable(false)
     .visible(false)
     .inner_size(OVERLAY_W, OVERLAY_H);
 
@@ -60,6 +151,8 @@ fn build_overlay_window(app_main: &AppHandle) -> Option<tauri::WebviewWindow> {
         Ok(w) => {
             let _ = w.set_shadow(false);
             let _ = w.set_ignore_cursor_events(true);
+            #[cfg(target_os = "windows")]
+            configure_non_activating_overlay(&w);
             Some(w)
         }
         Err(_) => None,
@@ -160,30 +253,47 @@ pub fn show_screen_notification_with_preview(
             return;
         };
 
-        if let Ok(Some(mon)) = app_main.primary_monitor() {
-            let scale = mon.scale_factor();
-            let pos = mon.position();
-            let size = mon.size();
-            let logical_right = (pos.x as f64 + size.width as f64) / scale;
-            let logical_top = (pos.y as f64) / scale;
-            let _ = win.set_position(LogicalPosition::new(
-                logical_right - OVERLAY_W - OVERLAY_MARGIN,
-                logical_top + OVERLAY_MARGIN,
-            ));
-        }
-
-        let _ = win.set_size(LogicalSize::new(
-            OVERLAY_W,
-            if has_preview {
-                OVERLAY_PREVIEW_H
-            } else {
-                OVERLAY_H
-            },
-        ));
+        let overlay_h = if has_preview {
+            OVERLAY_PREVIEW_H
+        } else {
+            OVERLAY_H
+        };
         let _ = win.set_shadow(false);
         let _ = win.set_ignore_cursor_events(true);
         crate::resume_webview(&win);
-        let _ = win.show();
+
+        #[cfg(target_os = "windows")]
+        {
+            let (phys_x, phys_y, phys_w, phys_h) = if let Ok(Some(mon)) = app_main.primary_monitor() {
+                let scale = mon.scale_factor();
+                let pos = mon.position();
+                let size = mon.size();
+                let pw = (OVERLAY_W * scale).round() as i32;
+                let ph = (overlay_h * scale).round() as i32;
+                let margin = (OVERLAY_MARGIN * scale).round() as i32;
+                (pos.x + size.width as i32 - pw - margin, pos.y + margin, pw, ph)
+            } else {
+                (20, 20, OVERLAY_W as i32, overlay_h as i32)
+            };
+            // Position, size, and show atomically WITHOUT activating or stealing focus from games!
+            show_overlay_no_activate(&win, phys_x, phys_y, phys_w, phys_h);
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            if let Ok(Some(mon)) = app_main.primary_monitor() {
+                let scale = mon.scale_factor();
+                let pos = mon.position();
+                let size = mon.size();
+                let logical_right = (pos.x as f64 + size.width as f64) / scale;
+                let logical_top = (pos.y as f64) / scale;
+                let _ = win.set_position(LogicalPosition::new(
+                    logical_right - OVERLAY_W - OVERLAY_MARGIN,
+                    logical_top + OVERLAY_MARGIN,
+                ));
+            }
+            let _ = win.set_size(LogicalSize::new(OVERLAY_W, overlay_h));
+            let _ = win.show();
+        }
         let _ = win.emit("overlay-toast", payload_main);
     });
 
@@ -209,6 +319,9 @@ pub fn show_screen_notification_with_preview(
             let app_hide = app_handle.clone();
             let _ = app_handle.run_on_main_thread(move || {
                 if let Some(w) = app_hide.get_webview_window("overlay") {
+                    #[cfg(target_os = "windows")]
+                    hide_overlay_no_activate(&w);
+                    #[cfg(not(target_os = "windows"))]
                     let _ = w.hide();
                     crate::suspend_webview(&w);
                 }

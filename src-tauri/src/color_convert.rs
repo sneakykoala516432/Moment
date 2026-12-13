@@ -16,6 +16,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
     D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
     D3D11_VIDEO_COLOR, D3D11_VIDEO_COLOR_0, D3D11_VIDEO_COLOR_RGBA,
+    D3D11_VIDEO_PROCESSOR_FILTER_EDGE_ENHANCEMENT, D3D11_VIDEO_PROCESSOR_FILTER_NOISE_REDUCTION,
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
     D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_OPTIMAL_QUALITY, D3D11_VPIV_DIMENSION_TEXTURE2D,
@@ -308,24 +309,76 @@ pub fn bgra_to_nv12_bt709_framed(
     let sw = layout.src_w as usize;
     let sh = layout.src_h as usize;
 
+    #[inline(always)]
+    fn sample_bgra_bilinear(
+        src: &[u8],
+        src_stride: usize,
+        sx0: usize,
+        sy0: usize,
+        sw: usize,
+        sh: usize,
+        fx_256: usize,
+        fy_256: usize,
+    ) -> (i32, i32, i32) {
+        let x0 = (fx_256 >> 8).min(sw.saturating_sub(1));
+        let y0 = (fy_256 >> 8).min(sh.saturating_sub(1));
+        let x1 = (x0 + 1).min(sw.saturating_sub(1));
+        let y1 = (y0 + 1).min(sh.saturating_sub(1));
+        let wx = (fx_256 & 0xFF) as i32;
+        let wy = (fy_256 & 0xFF) as i32;
+        let iwx = 256 - wx;
+        let iwy = 256 - wy;
+
+        let r0 = (sy0 + y0) * src_stride;
+        let r1 = (sy0 + y1) * src_stride;
+        let c0 = (sx0 + x0) * 4;
+        let c1 = (sx0 + x1) * 4;
+
+        let w00 = iwx * iwy;
+        let w01 = wx * iwy;
+        let w10 = iwx * wy;
+        let w11 = wx * wy;
+
+        let b = (src[r0 + c0] as i32 * w00
+            + src[r0 + c1] as i32 * w01
+            + src[r1 + c0] as i32 * w10
+            + src[r1 + c1] as i32 * w11
+            + 32768)
+            >> 16;
+        let g = (src[r0 + c0 + 1] as i32 * w00
+            + src[r0 + c1 + 1] as i32 * w01
+            + src[r1 + c0 + 1] as i32 * w10
+            + src[r1 + c1 + 1] as i32 * w11
+            + 32768)
+            >> 16;
+        let r = (src[r0 + c0 + 2] as i32 * w00
+            + src[r0 + c1 + 2] as i32 * w01
+            + src[r1 + c0 + 2] as i32 * w10
+            + src[r1 + c1 + 2] as i32 * w11
+            + 32768)
+            >> 16;
+        (b, g, r)
+    }
+
+    let step_x_256 = (sw << 8) / dw;
+    let step_y_256 = (sh << 8) / dh;
+
     for pair in 0..(dh / 2) {
         let out_y0 = dy0 + pair * 2;
-        let src_y0 = sy0 + (pair * 2 * sh) / dh;
-        let src_y1 = sy0 + ((pair * 2 + 1) * sh) / dh;
-        let s0 = &src[src_y0 * src_stride..];
-        let s1 = &src[src_y1 * src_stride..];
+        let fy0 = (pair * 2) * step_y_256;
+        let fy1 = (pair * 2 + 1) * step_y_256;
         let (y_row0, y_row1) = y_plane[out_y0 * out_w..(out_y0 + 2) * out_w].split_at_mut(out_w);
         let uv_row = &mut uv_plane[(out_y0 / 2) * out_w..(out_y0 / 2 + 1) * out_w];
 
         for x_off in (0..dw).step_by(2) {
             let ox = dx0 + x_off;
-            let sx_a = (sx0 + (x_off * sw) / dw) * 4;
-            let sx_b = (sx0 + ((x_off + 1) * sw) / dw) * 4;
+            let fx0 = x_off * step_x_256;
+            let fx1 = (x_off + 1) * step_x_256;
 
-            let (b00, g00, r00) = (s0[sx_a] as i32, s0[sx_a + 1] as i32, s0[sx_a + 2] as i32);
-            let (b01, g01, r01) = (s0[sx_b] as i32, s0[sx_b + 1] as i32, s0[sx_b + 2] as i32);
-            let (b10, g10, r10) = (s1[sx_a] as i32, s1[sx_a + 1] as i32, s1[sx_a + 2] as i32);
-            let (b11, g11, r11) = (s1[sx_b] as i32, s1[sx_b + 1] as i32, s1[sx_b + 2] as i32);
+            let (b00, g00, r00) = sample_bgra_bilinear(src, src_stride, sx0, sy0, sw, sh, fx0, fy0);
+            let (b01, g01, r01) = sample_bgra_bilinear(src, src_stride, sx0, sy0, sw, sh, fx1, fy0);
+            let (b10, g10, r10) = sample_bgra_bilinear(src, src_stride, sx0, sy0, sw, sh, fx0, fy1);
+            let (b11, g11, r11) = sample_bgra_bilinear(src, src_stride, sx0, sy0, sw, sh, fx1, fy1);
 
             y_row0[ox] = y_of(r00, g00, b00);
             y_row0[ox + 1] = y_of(r01, g01, b01);
@@ -395,8 +448,23 @@ impl GpuNv12Converter {
                 0,
                 D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
             );
-            // No driver "enhancements" (auto contrast / colour / sharpening) that would alter colours.
+            // No driver "enhancements" (auto contrast / colour / edge sharpening / denoise)
+            // that would distort colours or add pixelation/ringing around glowing UI edges.
             video_ctx.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
+            video_ctx.VideoProcessorSetStreamFilter(
+                &processor,
+                0,
+                D3D11_VIDEO_PROCESSOR_FILTER_EDGE_ENHANCEMENT,
+                false,
+                0,
+            );
+            video_ctx.VideoProcessorSetStreamFilter(
+                &processor,
+                0,
+                D3D11_VIDEO_PROCESSOR_FILTER_NOISE_REDUCTION,
+                false,
+                0,
+            );
 
             let bg = D3D11_VIDEO_COLOR {
                 Anonymous: D3D11_VIDEO_COLOR_0 {
