@@ -1,3 +1,4 @@
+use crate::desktop_audio::MIC_AUDIO_ID;
 use crate::recorder::{AudioTrackInput, DESKTOP_AUDIO_ID};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -393,10 +394,16 @@ impl Default for CaptureSettings {
             fps: 60,
             resolution: None,
             buffer_seconds: 30,
-            audio_tracks: vec![AudioTrackInput {
-                id: DESKTOP_AUDIO_ID.to_string(),
-                label: "Desktop Audio".to_string(),
-            }],
+            audio_tracks: vec![
+                AudioTrackInput {
+                    id: DESKTOP_AUDIO_ID.to_string(),
+                    label: "Desktop Audio".to_string(),
+                },
+                AudioTrackInput {
+                    id: MIC_AUDIO_ID.to_string(),
+                    label: "Microphone".to_string(),
+                },
+            ],
             output_device: None,
             mic_device: None,
             gpu_index: None,

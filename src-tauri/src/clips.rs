@@ -131,7 +131,10 @@ pub fn cleanup_orphan_caches() {
             for entry in entries.flatten() {
                 let p = entry.path();
                 if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                    if name.starts_with(".tmp_snip_") || name.starts_with(".tmp_edit_") {
+                    if name.starts_with(".tmp_snip_")
+                        || name.starts_with(".tmp_edit_")
+                        || name.starts_with(".moment_del_")
+                    {
                         let _ = fs::remove_file(&p);
                     } else if p.is_file() {
                         existing_names.insert(name.to_string());
@@ -159,7 +162,11 @@ pub fn cleanup_orphan_caches() {
             let p = entry.path();
             if p.is_file() {
                 if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                    existing_shots.insert(name.to_string());
+                    if name.starts_with(".moment_del_") {
+                        let _ = fs::remove_file(&p);
+                    } else {
+                        existing_shots.insert(name.to_string());
+                    }
                 }
             }
         }
@@ -372,25 +379,103 @@ pub async fn prepare_clip_preview(path: String) -> ClipPreview {
     })
 }
 
-#[tauri::command]
-pub fn delete_clip(path: String) -> Result<(), String> {
-    let canon_target = validate_clip_path(&path)?;
-    if let Some(stem) = canon_target.file_name() {
-        let s = stem.to_string_lossy().to_string();
-        let _ = fs::remove_file(thumbnails_dir().join(format!("{s}.jpg")));
-        let _ = fs::remove_file(thumbnails_dir().join(format!("{s}_960.jpg")));
-        if let Ok(entries) = fs::read_dir(audio_cache_dir()) {
-            let prefix = format!("{s}_track_");
-            for entry in entries.flatten() {
-                if entry.file_name().to_string_lossy().starts_with(&prefix) {
-                    let _ = fs::remove_file(entry.path());
-                }
+/// Safely delete a media file even if a reader (e.g. WebView2 media cache,
+/// Explorer preview, or Defender scan) momentarily holds a handle to it.
+///
+/// 1. Clears any read-only attribute.
+/// 2. Retries direct deletion over ~1 second for transient locks.
+/// 3. Falls back to renaming the file to a hidden `.moment_del_*.tmp` staging
+///    name in the same folder and deleting it in a background retry thread
+///    (with a startup sweep in `cleanup_orphan_caches`).
+pub fn force_delete_media_file(target: &Path) -> Result<(), String> {
+    if let Ok(meta) = fs::metadata(target) {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(target, perms);
+        }
+    }
+
+    let mut last_err = None;
+    for attempt in 0..10u64 {
+        match fs::remove_file(target) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(50 + attempt * 20));
             }
         }
     }
-    fs::remove_file(&canon_target).map_err(|e| format!("Failed to delete clip: {e}"))?;
-    crate::library::prune_deleted_path(&path);
-    Ok(())
+
+    // Fallback: if the locking process opened the file with FILE_SHARE_DELETE
+    // (standard for WebView2/Chromium and Windows Explorer), renaming it to a
+    // hidden temp file succeeds immediately and we can finish removing it once
+    // the handle closes.
+    if let Some(parent) = target.parent() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let orig = target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file");
+        let hidden = parent.join(format!(".moment_del_{stamp}_{orig}.tmp"));
+        if fs::rename(target, &hidden).is_ok() {
+            #[cfg(target_os = "windows")]
+            {
+                let mut cmd = Command::new("attrib");
+                cmd.arg("+H").arg(&hidden).creation_flags(CREATE_NO_WINDOW);
+                let _ = cmd.output();
+            }
+            if fs::remove_file(&hidden).is_err() {
+                std::thread::spawn(move || {
+                    for _ in 0..90 {
+                        std::thread::sleep(std::time::Duration::from_secs(2));
+                        match fs::remove_file(&hidden) {
+                            Ok(()) => break,
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                            Err(_) => {}
+                        }
+                    }
+                });
+            }
+            return Ok(());
+        }
+    }
+
+    let detail = last_err
+        .map(|e| e.to_string())
+        .unwrap_or_else(|| "file is in use".to_string());
+    Err(format!(
+        "File is locked by another program and couldn't be removed ({detail}). Close any player or editor using it and try again."
+    ))
+}
+
+#[tauri::command]
+pub async fn delete_clip(path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let canon_target = validate_clip_path(&path)?;
+        if let Some(stem) = canon_target.file_name() {
+            let s = stem.to_string_lossy().to_string();
+            let _ = fs::remove_file(thumbnails_dir().join(format!("{s}.jpg")));
+            let _ = fs::remove_file(thumbnails_dir().join(format!("{s}_960.jpg")));
+            if let Ok(entries) = fs::read_dir(audio_cache_dir()) {
+                let prefix = format!("{s}_track_");
+                for entry in entries.flatten() {
+                    if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                        let _ = fs::remove_file(entry.path());
+                    }
+                }
+            }
+        }
+        force_delete_media_file(&canon_target).map_err(|e| format!("Failed to delete clip: {e}"))?;
+        crate::library::prune_deleted_path(&path);
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Delete clip task failed: {e}"))?
 }
 
 #[tauri::command]

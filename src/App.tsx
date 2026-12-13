@@ -97,6 +97,7 @@ export function App() {
   const [bufferSeconds, setBufferSeconds] = useState<number>(30);
   const [audioTracks, setAudioTracks] = useState<AudioTrackInput[]>([
     { id: "__desktop__", label: "Desktop Audio" },
+    { id: "__mic__", label: "Microphone" },
   ]);
   const [outputDevice, setOutputDevice] = useState<string>("");
   const [micDevice, setMicDevice] = useState<string>("");
@@ -1038,6 +1039,20 @@ export function App() {
 
   const handleDeleteClips = async (paths: string[]) => {
     setActionError(null);
+    // Release any active <video>/<audio> elements in WebView2 so they drop file handles before deletion
+    const mediaEls = document.querySelectorAll<HTMLMediaElement>("video, audio");
+    if (mediaEls.length > 0) {
+      mediaEls.forEach((el) => {
+        try {
+          el.pause();
+          el.removeAttribute("src");
+          el.load();
+        } catch {
+          // ignore
+        }
+      });
+      await new Promise((r) => window.setTimeout(r, 60));
+    }
     try {
       for (const path of paths) {
         await invoke("delete_clip", { path });

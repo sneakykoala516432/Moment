@@ -974,14 +974,19 @@ pub async fn list_screenshots() -> Vec<ScreenshotItem> {
 }
 
 #[tauri::command]
-pub fn delete_screenshot(path: String) -> Result<(), String> {
-    let canon_target = validate_screenshot_path(&path)?;
-    if let Some(thumb) = screenshot_thumbnail_file(&canon_target) {
-        let _ = fs::remove_file(thumb);
-    }
-    fs::remove_file(&canon_target).map_err(|e| format!("Failed to delete screenshot: {e}"))?;
-    crate::library::prune_deleted_path(&path);
-    Ok(())
+pub async fn delete_screenshot(path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let canon_target = validate_screenshot_path(&path)?;
+        if let Some(thumb) = screenshot_thumbnail_file(&canon_target) {
+            let _ = fs::remove_file(thumb);
+        }
+        crate::clips::force_delete_media_file(&canon_target)
+            .map_err(|e| format!("Failed to delete screenshot: {e}"))?;
+        crate::library::prune_deleted_path(&path);
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Delete screenshot task failed: {e}"))?
 }
 
 #[tauri::command]
