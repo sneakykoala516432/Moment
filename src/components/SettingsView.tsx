@@ -2042,7 +2042,7 @@ export const SettingsView = memo(function SettingsView({
           <ul className="telemetry-fields-list">
             <li>
               <code>build_version</code> — App version and build profile (e.g.{" "}
-              {appInfo ? `v${appInfo.version} ${appInfo.build_profile}` : "v1.0.3"})
+              {appInfo ? `v${appInfo.version} ${appInfo.build_profile}` : "v1.0.4"})
             </li>
             <li>
               <code>error_origin</code> — The feature or module where an error occurred

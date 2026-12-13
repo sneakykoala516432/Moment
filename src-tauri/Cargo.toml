@@ -1,6 +1,6 @@
 [package]
 name = "moment"
-version = "1.0.3"
+version = "1.0.4"
 description = "Lightweight clipping and instant replay software"
 authors = ["moment"]
 edition = "2024"
