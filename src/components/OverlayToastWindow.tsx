@@ -56,15 +56,23 @@ export function OverlayToastWindow() {
       setToast(event.payload);
     });
 
+    let clearTimer: number | null = null;
     const unlistenHide = listen<number>("overlay-toast-hide", (event) => {
       if (disposed) return;
       if (latestSeqRef.current === event.payload) {
         setExiting(true);
+        if (clearTimer) window.clearTimeout(clearTimer);
+        clearTimer = window.setTimeout(() => {
+          if (!disposed && latestSeqRef.current === event.payload) {
+            setToast(null);
+          }
+        }, 280);
       }
     });
 
     return () => {
       disposed = true;
+      if (clearTimer) window.clearTimeout(clearTimer);
       window.removeEventListener("storage", syncTheme);
       unlistenTheme.then((u) => u());
       document.documentElement.classList.remove("overlay-mode");

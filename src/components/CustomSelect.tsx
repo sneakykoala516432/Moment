@@ -13,6 +13,7 @@ interface CustomSelectProps {
   options: SelectOption[];
   onChange: (value: string) => void;
   disabled?: boolean;
+  closeOnSelect?: boolean;
 }
 
 export function CustomSelect({
@@ -21,6 +22,7 @@ export function CustomSelect({
   options,
   onChange,
   disabled = false,
+  closeOnSelect = true,
 }: CustomSelectProps) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
@@ -85,7 +87,7 @@ export function CustomSelect({
                   onClick={(e) => {
                     e.stopPropagation();
                     onChange(opt.value);
-                    setOpen(false);
+                    if (closeOnSelect) setOpen(false);
                   }}
                 >
                   <span className="option-check">

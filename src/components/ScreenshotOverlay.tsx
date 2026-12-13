@@ -269,6 +269,18 @@ export function ScreenshotOverlay() {
       });
     });
 
+    const unlistenClear = listen("screenshot-clear", () => {
+      if (disposed) return;
+      setDrag(null);
+      setShot(null);
+      setColorPreview(null);
+      if (sourceCanvasRef.current) {
+        sourceCanvasRef.current.width = 0;
+        sourceCanvasRef.current.height = 0;
+        sourceCanvasRef.current = null;
+      }
+    });
+
     const onFocusOrVis = () => {
       if (!document.hidden) fetchFrozen();
     };
@@ -313,6 +325,7 @@ export function ScreenshotOverlay() {
       window.removeEventListener("keyup", onKeyUp);
       unlisten.then((u) => u());
       unlistenTheme.then((u) => u());
+      unlistenClear.then((u) => u());
     };
   }, []);
 

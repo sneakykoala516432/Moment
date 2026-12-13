@@ -57,7 +57,7 @@ interface ClipsViewProps {
   onStartBuffer: () => Promise<void>;
   onSaveReplay: () => Promise<void>;
   onRestartRecorder: () => Promise<void>;
-  onDeleteClips: (paths: string[]) => Promise<void>;
+  onDeleteClips: (paths: string[], useRecycleBin: boolean) => Promise<void>;
   onOpenFolder: () => Promise<void>;
   onClipTrimmed: (newPath: string, replaced: boolean) => void;
   actionError: string | null;
@@ -147,6 +147,9 @@ export const ClipsView = memo(function ClipsView({
   const [loadingDetails, setLoadingDetails] = useState(false);
   const [pendingDeletePaths, setPendingDeletePaths] = useState<string[]>([]);
   const [deleting, setDeleting] = useState(false);
+  const [useRecycleBin, setUseRecycleBin] = useState<boolean>(
+    () => localStorage.getItem("moment_use_recycle_bin") !== "0"
+  );
   const gridRef = useRef<HTMLDivElement>(null);
 
   const favoriteSet = useMemo(
@@ -518,7 +521,7 @@ export const ClipsView = memo(function ClipsView({
     if (pendingDeletePaths.length === 0) return;
     setDeleting(true);
     try {
-      await onDeleteClips(pendingDeletePaths);
+      await onDeleteClips(pendingDeletePaths, useRecycleBin);
       setSelectedPaths(new Set());
       setPendingDeletePaths([]);
     } finally {
@@ -1355,11 +1358,23 @@ export const ClipsView = memo(function ClipsView({
               </button>
             </div>
             <p className="modal-warn-text">
-              This will permanently remove{" "}
-              {pendingDeletePaths.length === 1
-                ? "this file"
-                : `these ${pendingDeletePaths.length} files`}{" "}
-              from disk. This action cannot be undone.
+              {useRecycleBin ? (
+                <>
+                  This will move{" "}
+                  {pendingDeletePaths.length === 1
+                    ? "this file"
+                    : `these ${pendingDeletePaths.length} files`}{" "}
+                  to the Recycle Bin.
+                </>
+              ) : (
+                <>
+                  This will permanently remove{" "}
+                  {pendingDeletePaths.length === 1
+                    ? "this file"
+                    : `these ${pendingDeletePaths.length} files`}{" "}
+                  from disk. This action cannot be undone.
+                </>
+              )}
             </p>
             <div className="delete-file-list">
               {pendingDeletePaths.slice(0, 3).map((p) => (
@@ -1369,6 +1384,19 @@ export const ClipsView = memo(function ClipsView({
                 <span>+{pendingDeletePaths.length - 3} more</span>
               )}
             </div>
+            <label className="delete-recycle-option">
+              <input
+                type="checkbox"
+                checked={useRecycleBin}
+                disabled={deleting}
+                onChange={(e) => {
+                  const next = e.target.checked;
+                  setUseRecycleBin(next);
+                  localStorage.setItem("moment_use_recycle_bin", next ? "1" : "0");
+                }}
+              />
+              <span>Use recycle bin</span>
+            </label>
             <div className="modal-actions">
               <button
                 type="button"
@@ -1385,7 +1413,11 @@ export const ClipsView = memo(function ClipsView({
                 onClick={confirmDelete}
               >
                 <Trash2 size={14} />{" "}
-                {deleting ? "Deleting..." : "Delete Permanently"}
+                {deleting
+                  ? "Deleting..."
+                  : useRecycleBin
+                  ? "Move to Recycle Bin"
+                  : "Delete Permanently"}
               </button>
             </div>
           </div>

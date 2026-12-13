@@ -113,7 +113,7 @@ fn default_screenshot_shortcut() -> String {
 }
 
 fn default_color_picker_shortcut() -> String {
-    "F12".to_string()
+    "Alt+F12".to_string()
 }
 
 fn default_color_copy_format() -> String {

@@ -574,29 +574,37 @@ pub fn save_replay_clip_inner(
 
     let (rotate_now, active_seg_seq, current_seg_frames, completed_segments, audio_rings) = handles;
 
-    // Ensure the active segment has at least 2 frames so IMFSinkWriter::Finalize succeeds cleanly.
-    let frame_deadline = Instant::now() + Duration::from_millis(80);
+    // Wait briefly until the recorder has advanced past `last_clipped_seq` and
+    // captured at least 2 frames into the active segment (exits immediately in
+    // normal use, or in ~33ms on rapid back-to-back clips) so Finalize() never
+    // runs on an empty segment.
+    let frame_deadline = Instant::now() + Duration::from_millis(600);
     while Instant::now() < frame_deadline {
-        if current_seg_frames.load(Ordering::Acquire) >= 2 {
+        let cur_seq = active_seg_seq.load(Ordering::Acquire);
+        let cur_frames = current_seg_frames.load(Ordering::Acquire);
+        if cur_seq > last_clipped_seq && cur_frames >= 2 {
             break;
         }
-        std::thread::sleep(Duration::from_millis(5));
+        std::thread::sleep(Duration::from_millis(4));
     }
 
     // Trigger rotation and wait briefly for IMFSinkWriter::Finalize() to seal the tail segment.
     let target_seq = active_seg_seq.load(Ordering::Acquire);
-    rotate_now.store(true, Ordering::Release);
+    let has_new_active = target_seq > last_clipped_seq && current_seg_frames.load(Ordering::Acquire) >= 1;
+    if has_new_active {
+        rotate_now.store(true, Ordering::Release);
 
-    let fin_deadline = Instant::now() + Duration::from_millis(2500);
-    while Instant::now() < fin_deadline {
-        let ready = completed_segments
-            .lock()
-            .map(|q| q.iter().any(|s| s.seq >= target_seq))
-            .unwrap_or(false);
-        if ready {
-            break;
+        let fin_deadline = Instant::now() + Duration::from_millis(2500);
+        while Instant::now() < fin_deadline {
+            let ready = completed_segments
+                .lock()
+                .map(|q| q.iter().any(|s| s.seq >= target_seq))
+                .unwrap_or(false);
+            if ready {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(4));
         }
-        std::thread::sleep(Duration::from_millis(5));
     }
 
     let eligible: Vec<CompletedSegment> = {

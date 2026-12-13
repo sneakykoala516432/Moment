@@ -148,7 +148,7 @@ export function App() {
   const [checking, setChecking] = useState(true);
   const [downloading, setDownloading] = useState(false);
   const [installError, setInstallError] = useState<string | null>(null);
-  const [enteredApp, setEnteredApp] = useState(false);
+  const [enteredApp, setEnteredApp] = useState(true);
   const [activeTab, setActiveTab] = useState<Tab>("clips");
   const [windowVisible, setWindowVisible] = useState<boolean>(true);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(
@@ -185,7 +185,7 @@ export function App() {
   const [clipShortcut, setClipShortcut] = useState<string>("F9");
   const [recordShortcut, setRecordShortcut] = useState<string>("F10");
   const [screenshotShortcut, setScreenshotShortcut] = useState<string>("F11");
-  const [colorPickerShortcut, setColorPickerShortcut] = useState<string>("F12");
+  const [colorPickerShortcut, setColorPickerShortcut] = useState<string>("Alt+F12");
   const [colorCopyFormat, setColorCopyFormat] = useState<string>("hex");
   const [notificationsEnabled, setNotificationsEnabled] = useState<boolean>(true);
   const [notificationDurationMs, setNotificationDurationMs] = useState<number>(3000);
@@ -434,8 +434,8 @@ export function App() {
     try {
       const res = await invoke<EnvironmentReport>("check_environment");
       setReport(res);
-      if (autoEnterIfReady && res.setup_completed && res.all_required_ready) {
-        setEnteredApp(true);
+      if (autoEnterIfReady) {
+        setEnteredApp(res.all_required_ready);
       }
     } catch (err) {
       setInstallError(String(err));
@@ -933,6 +933,19 @@ export function App() {
         refreshStatus();
         refreshClips();
         refreshScreenshots();
+      } else {
+        // Release media elements and drop cached library lists while hidden in the tray
+        document.querySelectorAll<HTMLMediaElement>("video, audio").forEach((el) => {
+          try {
+            el.pause();
+            el.removeAttribute("src");
+            el.load();
+          } catch {
+            // ignore
+          }
+        });
+        setClips([]);
+        setScreenshots([]);
       }
     });
 
@@ -1119,7 +1132,7 @@ export function App() {
     }
   };
 
-  const handleDeleteClips = async (paths: string[]) => {
+  const handleDeleteClips = async (paths: string[], useRecycleBin = true) => {
     setActionError(null);
     // Release any active <video>/<audio> elements in WebView2 so they drop file handles before deletion
     const mediaEls = document.querySelectorAll<HTMLMediaElement>("video, audio");
@@ -1137,11 +1150,17 @@ export function App() {
     }
     try {
       for (const path of paths) {
-        await invoke("delete_clip", { path });
+        await invoke("delete_clip", { path, useRecycleBin });
       }
       await refreshClips();
       pushToast(
-        paths.length === 1 ? "Clip deleted" : `${paths.length} clips deleted`,
+        paths.length === 1
+          ? useRecycleBin
+            ? "Clip moved to Recycle Bin"
+            : "Clip deleted"
+          : useRecycleBin
+          ? `${paths.length} clips moved to Recycle Bin`
+          : `${paths.length} clips deleted`,
         undefined,
         "default",
         undefined,
@@ -1312,15 +1331,21 @@ export function App() {
     }
   };
 
-  const handleDeleteScreenshots = async (paths: string[]) => {
+  const handleDeleteScreenshots = async (paths: string[], useRecycleBin = true) => {
     setActionError(null);
     try {
       for (const path of paths) {
-        await invoke("delete_screenshot", { path });
+        await invoke("delete_screenshot", { path, useRecycleBin });
       }
       await refreshScreenshots();
       pushToast(
-        paths.length === 1 ? "Screenshot deleted" : `${paths.length} screenshots deleted`,
+        paths.length === 1
+          ? useRecycleBin
+            ? "Screenshot moved to Recycle Bin"
+            : "Screenshot deleted"
+          : useRecycleBin
+          ? `${paths.length} screenshots moved to Recycle Bin`
+          : `${paths.length} screenshots deleted`,
         undefined,
         "default",
         undefined,

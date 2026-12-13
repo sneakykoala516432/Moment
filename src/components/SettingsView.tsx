@@ -730,6 +730,15 @@ export const SettingsView = memo(function SettingsView({
     { value: "shutter", label: "Camera Shutter" },
     { value: "retro", label: "Retro Coin" },
     { value: "chord", label: "Warm Chord" },
+    { value: "duck", label: "Duck Quack", tag: "Fun" },
+    { value: "meow", label: "Cat Meow", tag: "Fun" },
+    { value: "dog", label: "Dog Bark", tag: "Fun" },
+    { value: "frog", label: "Frog Ribbit", tag: "Fun" },
+    { value: "laser", label: "Laser Pew", tag: "Fun" },
+    { value: "levelup", label: "Level Up", tag: "Fun" },
+    { value: "bubble", label: "Water Bubble", tag: "Fun" },
+    { value: "boing", label: "Cartoon Boing", tag: "Fun" },
+    { value: "horn", label: "Mini Airhorn", tag: "Fun" },
     { value: "custom", label: "Custom File" },
   ];
 
@@ -1757,6 +1766,7 @@ export const SettingsView = memo(function SettingsView({
                 options={soundOptions}
                 onChange={onChangeClipSound}
                 disabled={!clipSoundEnabled}
+                closeOnSelect={false}
               />
               {clipSound === "custom" && (
                 <button

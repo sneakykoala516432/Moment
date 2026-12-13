@@ -122,9 +122,11 @@ pub fn cleanup_orphan_caches() {
     let clips_root = resolve_clips_dir();
     let mut existing_names = std::collections::HashSet::<String>::new();
     let mut scan_dirs = vec![clips_root.clone()];
-    let sub_clips = clips_root.join("Clips");
-    if sub_clips.is_dir() {
-        scan_dirs.push(sub_clips);
+    for sub in ["Edits", "Clips"] {
+        let sub_dir = clips_root.join(sub);
+        if sub_dir.is_dir() {
+            scan_dirs.push(sub_dir);
+        }
     }
     for d in &scan_dirs {
         if let Ok(entries) = fs::read_dir(d) {
@@ -297,11 +299,13 @@ fn cached_thumbnail_only(file: &Path) -> Option<String> {
 #[tauri::command]
 pub fn list_clips() -> Vec<ClipItem> {
     let dir = resolve_clips_dir();
-    let sub_clips_dir = dir.join("Clips");
 
-    let mut search_dirs = vec![dir];
-    if sub_clips_dir.is_dir() {
-        search_dirs.push(sub_clips_dir);
+    let mut search_dirs = vec![dir.clone()];
+    for sub in ["Edits", "Clips"] {
+        let sub_dir = dir.join(sub);
+        if sub_dir.is_dir() {
+            search_dirs.push(sub_dir);
+        }
     }
 
     let mut items: Vec<(std::time::SystemTime, ClipItem)> = Vec::new();
@@ -453,8 +457,64 @@ pub fn force_delete_media_file(target: &Path) -> Result<(), String> {
     ))
 }
 
+#[cfg(target_os = "windows")]
+fn move_file_to_recycle_bin(target: &Path) -> Result<(), String> {
+    use windows::Win32::UI::Shell::{
+        FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE,
+        SHFileOperationW, SHFILEOPSTRUCTW,
+    };
+    use windows::core::PCWSTR;
+
+    let clean = target
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .to_string();
+    let wide: Vec<u16> = clean
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .chain(std::iter::once(0))
+        .collect();
+
+    let mut last_code: i32 = 0;
+    for attempt in 0..10u64 {
+        if !target.exists() {
+            return Ok(());
+        }
+        let mut op = SHFILEOPSTRUCTW {
+            hwnd: Default::default(),
+            wFunc: FO_DELETE,
+            pFrom: PCWSTR(wide.as_ptr()),
+            pTo: PCWSTR::null(),
+            fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT).0 as u16,
+            fAnyOperationsAborted: Default::default(),
+            hNameMappings: std::ptr::null_mut(),
+            lpszProgressTitle: PCWSTR::null(),
+        };
+        let code = unsafe { SHFileOperationW(&mut op) };
+        if code == 0 && !op.fAnyOperationsAborted.as_bool() {
+            return Ok(());
+        }
+        last_code = code;
+        std::thread::sleep(std::time::Duration::from_millis(50 + attempt * 20));
+    }
+    Err(format!(
+        "Could not move file to Recycle Bin (Windows error 0x{last_code:X}). It may be locked by another program."
+    ))
+}
+
+pub fn delete_media_file(target: &Path, use_recycle_bin: bool) -> Result<(), String> {
+    if use_recycle_bin {
+        #[cfg(target_os = "windows")]
+        {
+            return move_file_to_recycle_bin(target);
+        }
+    }
+    force_delete_media_file(target)
+}
+
 #[tauri::command]
-pub async fn delete_clip(path: String) -> Result<(), String> {
+pub async fn delete_clip(path: String, use_recycle_bin: Option<bool>) -> Result<(), String> {
+    let recycle = use_recycle_bin.unwrap_or(true);
     tauri::async_runtime::spawn_blocking(move || {
         let canon_target = validate_clip_path(&path)?;
         if let Some(stem) = canon_target.file_name() {
@@ -470,7 +530,8 @@ pub async fn delete_clip(path: String) -> Result<(), String> {
                 }
             }
         }
-        force_delete_media_file(&canon_target).map_err(|e| format!("Failed to delete clip: {e}"))?;
+        delete_media_file(&canon_target, recycle)
+            .map_err(|e| format!("Failed to delete clip: {e}"))?;
         crate::library::prune_deleted_path(&path);
         Ok(())
     })
@@ -901,10 +962,10 @@ fn trim_clip_sync(
         let tmp = canon_target.with_file_name(format!(".tmp_snip_{ts}_{stem}.mp4"));
         (tmp, canon_target.clone())
     } else {
-        let snips_dir = clips_root.join("Clips");
-        fs::create_dir_all(&snips_dir)
-            .map_err(|e| format!("Failed to create clips subfolder: {e}"))?;
-        let out = snips_dir.join(format!("{stem}_snip_{ts}.mp4"));
+        let edits_dir = clips_root.join("Edits");
+        fs::create_dir_all(&edits_dir)
+            .map_err(|e| format!("Failed to create Edits subfolder: {e}"))?;
+        let out = edits_dir.join(format!("{stem}_snip_{ts}.mp4"));
         (out.clone(), out)
     };
 

@@ -1456,6 +1456,8 @@ code {
   min-width: 100%;
   width: max-content;
   max-width: 280px;
+  max-height: 280px;
+  overflow-y: auto;
   background: var(--surface);
   border: 1px solid var(--border-strong);
   border-radius: 9px;
@@ -3720,6 +3722,25 @@ body.overlay-mode #root {
   display: flex;
   justify-content: flex-end;
   gap: 8px;
+}
+
+.delete-recycle-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+  margin-bottom: 14px;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.delete-recycle-option input[type="checkbox"] {
+  width: 14px;
+  height: 14px;
+  accent-color: var(--accent);
+  cursor: pointer;
 }
 
 .modal-card.update-modal-card {

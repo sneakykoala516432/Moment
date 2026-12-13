@@ -241,6 +241,7 @@ pub fn prewarm_screenshot_overlay(app: &AppHandle) {
             .always_on_top(true)
             .skip_taskbar(true)
             .resizable(false)
+            .inner_size(1.0, 1.0)
             .visible(false)
             .build()
             {
@@ -654,13 +655,7 @@ pub async fn pick_color_from_frozen(
     rx: f64,
     ry: f64,
 ) -> Result<ColorPickedPayload, String> {
-    let app_hide = app.clone();
-    let _ = app.run_on_main_thread(move || {
-        if let Some(w) = app_hide.get_webview_window("screenshot-overlay") {
-            let _ = w.hide();
-            crate::suspend_webview(&w);
-        }
-    });
+    hide_and_suspend_screenshot_overlay(&app);
 
     let frozen = FROZEN_CAPTURE
         .lock()
@@ -741,16 +736,34 @@ fn validate_screenshot_path(path: &str) -> Result<PathBuf, String> {
     Ok(canon_target)
 }
 
-#[tauri::command]
-pub fn cancel_screenshot_overlay(app: AppHandle) {
-    clear_frozen_capture();
+fn hide_and_suspend_screenshot_overlay(app: &AppHandle) {
     let app_main = app.clone();
     let _ = app.run_on_main_thread(move || {
         if let Some(w) = app_main.get_webview_window("screenshot-overlay") {
+            let _ = w.emit("screenshot-clear", ());
             let _ = w.hide();
-            crate::suspend_webview(&w);
+            // Shrink back to 1x1 so DWM & Chromium immediately free the huge multi-monitor swapchain
+            let _ = w.set_size(PhysicalSize::new(1, 1));
+            let app_sus = app_main.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(80));
+                let app_m = app_sus.clone();
+                let _ = app_sus.run_on_main_thread(move || {
+                    if let Some(win) = app_m.get_webview_window("screenshot-overlay") {
+                        if !win.is_visible().unwrap_or(false) {
+                            crate::suspend_webview(&win);
+                        }
+                    }
+                });
+            });
         }
     });
+}
+
+#[tauri::command]
+pub fn cancel_screenshot_overlay(app: AppHandle) {
+    clear_frozen_capture();
+    hide_and_suspend_screenshot_overlay(&app);
 }
 
 #[tauri::command]
@@ -761,13 +774,7 @@ pub async fn save_screenshot_crop(
     rw: f64,
     rh: f64,
 ) -> Result<String, String> {
-    let app_hide = app.clone();
-    let _ = app.run_on_main_thread(move || {
-        if let Some(w) = app_hide.get_webview_window("screenshot-overlay") {
-            let _ = w.hide();
-            crate::suspend_webview(&w);
-        }
-    });
+    hide_and_suspend_screenshot_overlay(&app);
 
     let frozen = FROZEN_CAPTURE
         .lock()
@@ -974,13 +981,14 @@ pub async fn list_screenshots() -> Vec<ScreenshotItem> {
 }
 
 #[tauri::command]
-pub async fn delete_screenshot(path: String) -> Result<(), String> {
+pub async fn delete_screenshot(path: String, use_recycle_bin: Option<bool>) -> Result<(), String> {
+    let recycle = use_recycle_bin.unwrap_or(true);
     tauri::async_runtime::spawn_blocking(move || {
         let canon_target = validate_screenshot_path(&path)?;
         if let Some(thumb) = screenshot_thumbnail_file(&canon_target) {
             let _ = fs::remove_file(thumb);
         }
-        crate::clips::force_delete_media_file(&canon_target)
+        crate::clips::delete_media_file(&canon_target, recycle)
             .map_err(|e| format!("Failed to delete screenshot: {e}"))?;
         crate::library::prune_deleted_path(&path);
         Ok(())

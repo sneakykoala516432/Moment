@@ -201,6 +201,11 @@ pub fn show_screen_notification_with_preview(
         });
         std::thread::sleep(Duration::from_millis(320));
         if OVERLAY_SEQ.load(Ordering::SeqCst) == seq {
+            if let Ok(mut guard) = LATEST_TOAST.lock() {
+                if guard.as_ref().is_some_and(|t| t.seq == seq) {
+                    *guard = None;
+                }
+            }
             let app_hide = app_handle.clone();
             let _ = app_handle.run_on_main_thread(move || {
                 if let Some(w) = app_hide.get_webview_window("overlay") {

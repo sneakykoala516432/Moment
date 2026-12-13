@@ -13,6 +13,7 @@ import {
   FolderOpen,
   FolderPlus,
   Image as ImageIcon,
+  Info,
   Pencil,
   Pipette,
   RefreshCw,
@@ -49,7 +50,7 @@ interface ScreenshotsViewProps {
   onRefreshScreenshots: () => void;
   onTakeScreenshot: () => Promise<void>;
   onPickColor: () => Promise<void>;
-  onDeleteScreenshots: (paths: string[]) => Promise<void>;
+  onDeleteScreenshots: (paths: string[], useRecycleBin: boolean) => Promise<void>;
   onOpenScreenshotsFolder: () => Promise<void>;
   onCopyScreenshot: (name: string) => void;
   onScreenshotEdited: (newPath: string, replaced: boolean) => void;
@@ -100,6 +101,7 @@ export const ScreenshotsView = memo(function ScreenshotsView({
   const [busy, setBusy] = useState(false);
   const [viewingShot, setViewingShot] = useState<ScreenshotItem | null>(null);
   const [editingShot, setEditingShot] = useState<ScreenshotItem | null>(null);
+  const [detailsShot, setDetailsShot] = useState<ScreenshotItem | null>(null);
   const [imgCacheBust, setImgCacheBust] = useState(0);
   const [activeView, setActiveView] = useState<"all" | "favorites" | string>("all");
   const [folderModal, setFolderModal] = useState<FolderModalState | null>(null);
@@ -124,6 +126,9 @@ export const ScreenshotsView = memo(function ScreenshotsView({
   const contextMenu = contextMenuState?.value ?? null;
   const [pendingDeletePaths, setPendingDeletePaths] = useState<string[]>([]);
   const [deleting, setDeleting] = useState(false);
+  const [useRecycleBin, setUseRecycleBin] = useState<boolean>(
+    () => localStorage.getItem("moment_use_recycle_bin") !== "0"
+  );
   const gridRef = useRef<HTMLDivElement>(null);
 
   const favoriteSet = useMemo(
@@ -234,12 +239,13 @@ export const ScreenshotsView = memo(function ScreenshotsView({
         closeFolderSubmenu();
         setFolderModal(null);
         setViewingShot(null);
+        setDetailsShot(null);
         setPendingDeletePaths([]);
         setSelectedPaths(new Set());
         return;
       }
 
-      if (isTyping || editingShot || folderModal || pendingDeletePaths.length > 0) return;
+      if (isTyping || editingShot || detailsShot || folderModal || pendingDeletePaths.length > 0) return;
 
       // Lightbox arrow navigation (Right = next item / older screenshot, Left = newer)
       if (viewingShot) {
@@ -330,6 +336,7 @@ export const ScreenshotsView = memo(function ScreenshotsView({
     closeFolderSubmenu,
     viewingShot,
     editingShot,
+    detailsShot,
     visibleShots,
     selectedPaths,
     folderModal,
@@ -523,7 +530,7 @@ export const ScreenshotsView = memo(function ScreenshotsView({
     if (pendingDeletePaths.length === 0) return;
     setDeleting(true);
     try {
-      await onDeleteScreenshots(pendingDeletePaths);
+      await onDeleteScreenshots(pendingDeletePaths, useRecycleBin);
       setSelectedPaths(new Set());
       setPendingDeletePaths([]);
     } finally {
@@ -1121,6 +1128,18 @@ export const ScreenshotsView = memo(function ScreenshotsView({
                   <FolderOpen size={14} />
                   <span>Show In Files</span>
                 </button>
+                <button
+                  type="button"
+                  className="context-item"
+                  onClick={() => {
+                    closeContextMenu();
+                    closeFolderSubmenu();
+                    setDetailsShot(s);
+                  }}
+                >
+                  <Info size={14} />
+                  <span>Details</span>
+                </button>
                 <div className="context-divider" />
                 <button
                   type="button"
@@ -1312,6 +1331,74 @@ export const ScreenshotsView = memo(function ScreenshotsView({
         </div>
       )}
 
+      {/* Screenshot Details Modal */}
+      {detailsShot && (
+        <div
+          className="modal-backdrop"
+          onClick={(e) => {
+            e.stopPropagation();
+            setDetailsShot(null);
+          }}
+        >
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h3>Screenshot Details</h3>
+              <button
+                type="button"
+                className="toast-close"
+                onClick={() => setDetailsShot(null)}
+              >
+                <X size={15} />
+              </button>
+            </div>
+            <div className="details-grid">
+              <div className="detail-row">
+                <span>File</span>
+                <strong>{detailsShot.name}</strong>
+              </div>
+              <div className="detail-row">
+                <span>Resolution</span>
+                <strong>
+                  {detailsShot.width > 0 && detailsShot.height > 0
+                    ? `${detailsShot.width} × ${detailsShot.height}`
+                    : "Unknown"}
+                </strong>
+              </div>
+              {detailsShot.width > 0 && detailsShot.height > 0 && (
+                <div className="detail-row">
+                  <span>Aspect Ratio</span>
+                  <strong>
+                    {(() => {
+                      const gcd = (a: number, b: number): number => (b === 0 ? a : gcd(b, a % b));
+                      const g = gcd(detailsShot.width, detailsShot.height);
+                      return `${detailsShot.width / g}:${detailsShot.height / g}`;
+                    })()}
+                  </strong>
+                </div>
+              )}
+              <div className="detail-row">
+                <span>Format</span>
+                <strong>
+                  {(detailsShot.name.split(".").pop() || "Unknown").toUpperCase()}
+                </strong>
+              </div>
+              <div className="detail-row">
+                <span>Size</span>
+                <strong>{formatBytes(detailsShot.size_bytes)}</strong>
+              </div>
+              <div className="detail-row">
+                <span>Created</span>
+                <strong>{detailsShot.created_at}</strong>
+              </div>
+              <div className="detail-row detail-path">
+                <span>Location</span>
+                <code>{detailsShot.path}</code>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Delete Confirmation Warning Modal */}
       {pendingDeletePaths.length > 0 && (
         <div
@@ -1343,11 +1430,23 @@ export const ScreenshotsView = memo(function ScreenshotsView({
               </button>
             </div>
             <p className="modal-warn-text">
-              This will permanently remove{" "}
-              {pendingDeletePaths.length === 1
-                ? "this file"
-                : `these ${pendingDeletePaths.length} files`}{" "}
-              from disk. This action cannot be undone.
+              {useRecycleBin ? (
+                <>
+                  This will move{" "}
+                  {pendingDeletePaths.length === 1
+                    ? "this file"
+                    : `these ${pendingDeletePaths.length} files`}{" "}
+                  to the Recycle Bin.
+                </>
+              ) : (
+                <>
+                  This will permanently remove{" "}
+                  {pendingDeletePaths.length === 1
+                    ? "this file"
+                    : `these ${pendingDeletePaths.length} files`}{" "}
+                  from disk. This action cannot be undone.
+                </>
+              )}
             </p>
             <div className="delete-file-list">
               {pendingDeletePaths.slice(0, 3).map((p) => (
@@ -1357,6 +1456,19 @@ export const ScreenshotsView = memo(function ScreenshotsView({
                 <span>+{pendingDeletePaths.length - 3} more</span>
               )}
             </div>
+            <label className="delete-recycle-option">
+              <input
+                type="checkbox"
+                checked={useRecycleBin}
+                disabled={deleting}
+                onChange={(e) => {
+                  const next = e.target.checked;
+                  setUseRecycleBin(next);
+                  localStorage.setItem("moment_use_recycle_bin", next ? "1" : "0");
+                }}
+              />
+              <span>Use recycle bin</span>
+            </label>
             <div className="modal-actions">
               <button
                 type="button"
@@ -1373,7 +1485,11 @@ export const ScreenshotsView = memo(function ScreenshotsView({
                 onClick={confirmDelete}
               >
                 <Trash2 size={14} />{" "}
-                {deleting ? "Deleting..." : "Delete Permanently"}
+                {deleting
+                  ? "Deleting..."
+                  : useRecycleBin
+                  ? "Move to Recycle Bin"
+                  : "Delete Permanently"}
               </button>
             </div>
           </div>

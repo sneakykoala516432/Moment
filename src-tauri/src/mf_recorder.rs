@@ -1259,7 +1259,7 @@ impl NativeRecorderHandle {
                     ..
                 } = &target
                 {
-                    let forced = rotate_worker.swap(false, Ordering::AcqRel);
+                    let forced = seg_local_frame >= 1 && rotate_worker.swap(false, Ordering::AcqRel);
                     let target_frames = (*segment_seconds as i64) * (clamped_fps as i64);
                     if forced || seg_local_frame >= target_frames {
                         let done_seq = cur_seg_seq;

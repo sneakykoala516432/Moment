@@ -120,12 +120,25 @@ fn toggle_record_background(app: &AppHandle) {
     }
 }
 
-fn register_shortcuts(
+fn format_shortcut_error(key: &str, err: impl std::fmt::Display) -> String {
+    let raw = err.to_string();
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("already registered") || lower.contains("hotkey registered") {
+        format!(
+            "'{key}' is already reserved by Windows or another app. Try a different key or combo (e.g. Alt+{key})."
+        )
+    } else {
+        format!("Failed to register '{key}': {raw}")
+    }
+}
+
+fn register_shortcuts_inner(
     app: &AppHandle,
     clip_str: &str,
     record_str: &str,
     screenshot_str: &str,
     color_picker_str: &str,
+    strict_mask: [bool; 4],
 ) -> Result<(), String> {
     let clip_sc =
         Shortcut::from_str(clip_str).map_err(|_| format!("Invalid clip keybind: '{clip_str}'"))?;
@@ -150,9 +163,14 @@ fn register_shortcuts(
 
     let gs = app.global_shortcut();
     let _ = gs.unregister_all();
+    for sc in [clip_sc, record_sc, screenshot_sc, color_picker_sc] {
+        if gs.is_registered(sc) {
+            let _ = gs.unregister(sc);
+        }
+    }
 
     let handle_clip = app.clone();
-    gs.on_shortcut(clip_sc, move |_app, _shortcut, event| {
+    let clip_res = gs.on_shortcut(clip_sc, move |_app, _shortcut, event| {
         if event.state == ShortcutState::Pressed {
             let app_bg = handle_clip.clone();
             let mode = {
@@ -216,43 +234,77 @@ fn register_shortcuts(
                 }
             });
         }
-    })
-    .map_err(|e| format!("Failed to register '{clip_str}': {e}"))?;
+    });
+    if let Err(e) = clip_res {
+        if strict_mask[0] {
+            return Err(format_shortcut_error(clip_str, e));
+        }
+    }
 
     let handle_rec = app.clone();
-    gs.on_shortcut(record_sc, move |_app, _shortcut, event| {
+    let rec_res = gs.on_shortcut(record_sc, move |_app, _shortcut, event| {
         if event.state == ShortcutState::Pressed {
             let app_bg = handle_rec.clone();
             std::thread::spawn(move || {
                 toggle_record_background(&app_bg);
             });
         }
-    })
-    .map_err(|e| format!("Failed to register '{record_str}': {e}"))?;
+    });
+    if let Err(e) = rec_res {
+        if strict_mask[1] {
+            return Err(format_shortcut_error(record_str, e));
+        }
+    }
 
     let handle_shot = app.clone();
-    gs.on_shortcut(screenshot_sc, move |_app, _shortcut, event| {
+    let shot_res = gs.on_shortcut(screenshot_sc, move |_app, _shortcut, event| {
         if event.state == ShortcutState::Pressed {
             let app_bg = handle_shot.clone();
             std::thread::spawn(move || {
                 let _ = screenshots::begin_screenshot_overlay(&app_bg);
             });
         }
-    })
-    .map_err(|e| format!("Failed to register '{screenshot_str}': {e}"))?;
+    });
+    if let Err(e) = shot_res {
+        if strict_mask[2] {
+            return Err(format_shortcut_error(screenshot_str, e));
+        }
+    }
 
     let handle_picker = app.clone();
-    gs.on_shortcut(color_picker_sc, move |_app, _shortcut, event| {
+    let picker_res = gs.on_shortcut(color_picker_sc, move |_app, _shortcut, event| {
         if event.state == ShortcutState::Pressed {
             let app_bg = handle_picker.clone();
             std::thread::spawn(move || {
                 let _ = screenshots::begin_color_picker_overlay(&app_bg);
             });
         }
-    })
-    .map_err(|e| format!("Failed to register '{color_picker_str}': {e}"))?;
+    });
+    if let Err(e) = picker_res {
+        if strict_mask[3] {
+            return Err(format_shortcut_error(color_picker_str, e));
+        }
+    }
 
     Ok(())
+}
+
+fn register_shortcuts(
+    app: &AppHandle,
+    clip_str: &str,
+    record_str: &str,
+    screenshot_str: &str,
+    color_picker_str: &str,
+) -> Result<(), String> {
+    // Best-effort on startup / reset so one OS-reserved key never breaks the other shortcuts
+    register_shortcuts_inner(
+        app,
+        clip_str,
+        record_str,
+        screenshot_str,
+        color_picker_str,
+        [false, false, false, false],
+    )
 }
 
 #[tauri::command]
@@ -278,9 +330,35 @@ fn set_keybinds(
     let rec_clean = record_shortcut.trim().to_string();
     let shot_clean = screenshot_shortcut.trim().to_string();
     let picker_clean = color_picker_shortcut.trim().to_string();
-    register_shortcuts(&app, &clip_clean, &rec_clean, &shot_clean, &picker_clean)?;
 
-    let mut cfg = load_config();
+    let prev = load_config();
+    let strict_mask = [
+        !clip_clean.eq_ignore_ascii_case(&prev.clip_shortcut),
+        !rec_clean.eq_ignore_ascii_case(&prev.record_shortcut),
+        !shot_clean.eq_ignore_ascii_case(&prev.screenshot_shortcut),
+        !picker_clean.eq_ignore_ascii_case(&prev.color_picker_shortcut),
+    ];
+
+    if let Err(err) = register_shortcuts_inner(
+        &app,
+        &clip_clean,
+        &rec_clean,
+        &shot_clean,
+        &picker_clean,
+        strict_mask,
+    ) {
+        // Roll back to previous working shortcuts on failure
+        let _ = register_shortcuts(
+            &app,
+            &prev.clip_shortcut,
+            &prev.record_shortcut,
+            &prev.screenshot_shortcut,
+            &prev.color_picker_shortcut,
+        );
+        return Err(err);
+    }
+
+    let mut cfg = prev;
     cfg.clip_shortcut = clip_clean.clone();
     cfg.record_shortcut = rec_clean.clone();
     cfg.screenshot_shortcut = shot_clean.clone();
@@ -1478,33 +1556,110 @@ fn list_system_fonts() -> Vec<String> {
 
 #[cfg(target_os = "windows")]
 pub fn trim_process_working_set() {
-    use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+    use std::collections::{HashMap, HashSet};
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, SetProcessWorkingSetSize, PROCESS_SET_QUOTA,
+    };
+
     unsafe {
         let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+
+        // Also trim working sets of our own child WebView2 processes (msedgewebview2.exe)
+        // without ever touching any unrelated system or user processes.
+        let my_pid = std::process::id();
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return;
+        };
+        let mut children_by_parent: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                children_by_parent
+                    .entry(entry.th32ParentProcessID)
+                    .or_default()
+                    .push(entry.th32ProcessID);
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+
+        // BFS from our PID to collect all descendant PIDs (WebView2 browser, GPU, renderer, utility)
+        let mut visited = HashSet::new();
+        let mut stack = vec![my_pid];
+        let mut descendants = Vec::new();
+        while let Some(pid) = stack.pop() {
+            if let Some(kids) = children_by_parent.get(&pid) {
+                for &kid in kids {
+                    if kid != my_pid && visited.insert(kid) {
+                        descendants.push(kid);
+                        stack.push(kid);
+                    }
+                }
+            }
+        }
+
+        for pid in descendants {
+            if let Ok(handle) = OpenProcess(PROCESS_SET_QUOTA, false, pid) {
+                let _ = SetProcessWorkingSetSize(handle, usize::MAX, usize::MAX);
+                let _ = CloseHandle(handle);
+            }
+        }
     }
 }
 
 #[cfg(not(target_os = "windows"))]
 pub fn trim_process_working_set() {}
 
-/// Suspend a hidden WebView2 window so Windows reclaims its JS heap & GPU compositor memory
-/// while Rust background recording/clipping continues unaffected.
+/// Suspend a hidden WebView2 window so Windows reclaims its JS heap, decoded images,
+/// and GPU compositor memory while Rust background recording/clipping continues unaffected.
 pub fn suspend_webview(win: &tauri::WebviewWindow) {
     #[cfg(target_os = "windows")]
     {
         let _ = win.with_webview(|wv| unsafe {
-            use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
+            use webview2_com::Microsoft::Web::WebView2::Win32::{
+                ICoreWebView2_19, ICoreWebView2_3, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+            };
             use webview2_com::TrySuspendCompletedHandler;
             use windows_core::Interface;
-            if let Ok(core) = wv.controller().CoreWebView2() {
+
+            let controller = wv.controller();
+            // CRITICAL: TrySuspend silently fails in WebView2 unless IsVisible is FALSE first!
+            let _ = controller.SetIsVisible(false);
+            if let Ok(core) = controller.CoreWebView2() {
+                if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
+                    let _ = core19
+                        .SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
+                }
                 if let Ok(core3) = core.cast::<ICoreWebView2_3>() {
-                    let handler = TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(())));
+                    let handler = TrySuspendCompletedHandler::create(Box::new(|_, _| {
+                        std::thread::spawn(|| {
+                            trim_process_working_set();
+                        });
+                        Ok(())
+                    }));
                     let _ = core3.TrySuspend(&handler);
                 }
             }
         });
     }
-    trim_process_working_set();
+    // Trim immediately and again once Chromium finishes async GC / GPU cache eviction
+    std::thread::spawn(|| {
+        trim_process_working_set();
+        std::thread::sleep(std::time::Duration::from_millis(650));
+        trim_process_working_set();
+        std::thread::sleep(std::time::Duration::from_millis(1800));
+        trim_process_working_set();
+    });
 }
 
 /// Resume a previously suspended WebView2 window right before showing it.
@@ -1512,11 +1667,20 @@ pub fn resume_webview(win: &tauri::WebviewWindow) {
     #[cfg(target_os = "windows")]
     {
         let _ = win.with_webview(|wv| unsafe {
-            use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
+            use webview2_com::Microsoft::Web::WebView2::Win32::{
+                ICoreWebView2_19, ICoreWebView2_3, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+            };
             use windows_core::Interface;
-            if let Ok(core) = wv.controller().CoreWebView2() {
+
+            let controller = wv.controller();
+            let _ = controller.SetIsVisible(true);
+            if let Ok(core) = controller.CoreWebView2() {
                 if let Ok(core3) = core.cast::<ICoreWebView2_3>() {
                     let _ = core3.Resume();
+                }
+                if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
+                    let _ = core19
+                        .SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL);
                 }
             }
         });
