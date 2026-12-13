@@ -1475,16 +1475,20 @@ if ('{exe_esc}' -and (Test-Path '{exe_esc}')) {{
 }
 
 #[tauri::command]
-fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
-    let trimmed = url.trim();
+async fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
+    let trimmed = url.trim().to_string();
     if !trimmed.starts_with("https://")
         || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
     {
         return Err("Only valid HTTPS URLs may be opened externally.".into());
     }
-    app.opener()
-        .open_url(trimmed, None::<&str>)
-        .map_err(|e| format!("Failed to open URL: {e}"))
+    tauri::async_runtime::spawn_blocking(move || {
+        app.opener()
+            .open_url(&trimmed, None::<&str>)
+            .map_err(|e| format!("Failed to open URL: {e}"))
+    })
+    .await
+    .map_err(|e| format!("Open URL task failed: {e}"))?
 }
 
 #[tauri::command]

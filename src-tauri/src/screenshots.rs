@@ -10,6 +10,7 @@ use std::sync::Mutex;
 use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindowBuilder,
 };
+#[cfg(not(target_os = "windows"))]
 use tauri_plugin_opener::OpenerExt;
 
 static SCREENSHOT_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -998,20 +999,28 @@ pub async fn delete_screenshot(path: String, use_recycle_bin: Option<bool>) -> R
 }
 
 #[tauri::command]
-pub fn open_screenshots_folder(app: AppHandle) -> Result<(), String> {
-    let dir = screenshots_dir();
-    let dir_str = dir.to_string_lossy().trim_start_matches(r"\\?\").to_string();
-    if app.opener().open_path(&dir_str, None::<&str>).is_ok() {
-        return Ok(());
-    }
-    #[cfg(target_os = "windows")]
-    {
-        Command::new("explorer")
-            .arg(&dir_str)
-            .spawn()
-            .map_err(|e| format!("Failed to open Explorer: {e}"))?;
-    }
-    Ok(())
+pub async fn open_screenshots_folder(app: AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = screenshots_dir();
+        let dir_str = dir.to_string_lossy().trim_start_matches(r"\\?\").to_string();
+        #[cfg(target_os = "windows")]
+        {
+            let _ = &app;
+            Command::new("explorer.exe")
+                .arg(&dir_str)
+                .spawn()
+                .map_err(|e| format!("Failed to open Explorer: {e}"))?;
+            Ok(())
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            app.opener()
+                .open_path(&dir_str, None::<&str>)
+                .map_err(|e| format!("Failed to open folder: {e}"))
+        }
+    })
+    .await
+    .map_err(|e| format!("Open folder task failed: {e}"))?
 }
 
 const MAX_EDITED_IMAGE_BASE64_BYTES: usize = 68 * 1024 * 1024; // ~50 MB decoded cap

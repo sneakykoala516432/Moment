@@ -540,43 +540,59 @@ pub async fn delete_clip(path: String, use_recycle_bin: Option<bool>) -> Result<
 }
 
 #[tauri::command]
-pub fn open_clips_folder(app: AppHandle) -> Result<(), String> {
-    let dir = resolve_clips_dir();
-    let dir_str = dir.to_string_lossy().trim_start_matches(r"\\?\").to_string();
-    if app.opener().open_path(&dir_str, None::<&str>).is_ok() {
-        return Ok(());
-    }
-    #[cfg(target_os = "windows")]
-    {
-        Command::new("explorer")
-            .arg(&dir_str)
-            .spawn()
-            .map_err(|e| format!("Failed to open Explorer: {e}"))?;
-    }
-    Ok(())
+pub async fn open_clips_folder(app: AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = resolve_clips_dir();
+        let dir_str = dir.to_string_lossy().trim_start_matches(r"\\?\").to_string();
+        #[cfg(target_os = "windows")]
+        {
+            let _ = &app;
+            Command::new("explorer.exe")
+                .arg(&dir_str)
+                .spawn()
+                .map_err(|e| format!("Failed to open Explorer: {e}"))?;
+            Ok(())
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            app.opener()
+                .open_path(&dir_str, None::<&str>)
+                .map_err(|e| format!("Failed to open folder: {e}"))
+        }
+    })
+    .await
+    .map_err(|e| format!("Open folder task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn open_clip_file(app: AppHandle, path: String) -> Result<(), String> {
-    let canon = validate_media_path(&path)?;
-    let clean = canon.to_string_lossy().trim_start_matches(r"\\?\").to_string();
-    app.opener()
-        .open_path(&clean, None::<&str>)
-        .map_err(|e| format!("Failed to open media file: {e}"))
+pub async fn open_clip_file(app: AppHandle, path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let canon = validate_media_path(&path)?;
+        let clean = canon.to_string_lossy().trim_start_matches(r"\\?\").to_string();
+        app.opener()
+            .open_path(&clean, None::<&str>)
+            .map_err(|e| format!("Failed to open media file: {e}"))
+    })
+    .await
+    .map_err(|e| format!("Open file task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn show_clip_in_files(path: String) -> Result<(), String> {
-    let canon = validate_media_path(&path)?;
-    let clean = canon.to_string_lossy().trim_start_matches(r"\\?\").to_string();
-    #[cfg(target_os = "windows")]
-    {
-        Command::new("explorer")
-            .arg(format!("/select,{clean}"))
-            .spawn()
-            .map_err(|e| format!("Failed to reveal file in Explorer: {e}"))?;
-    }
-    Ok(())
+pub async fn show_clip_in_files(path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let canon = validate_media_path(&path)?;
+        let clean = canon.to_string_lossy().trim_start_matches(r"\\?\").to_string();
+        #[cfg(target_os = "windows")]
+        {
+            Command::new("explorer.exe")
+                .arg(format!("/select,{clean}"))
+                .spawn()
+                .map_err(|e| format!("Failed to reveal file in Explorer: {e}"))?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Reveal file task failed: {e}"))?
 }
 
 #[tauri::command]
