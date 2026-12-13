@@ -1054,6 +1054,108 @@ fn dismiss_whats_new() {
 }
 
 #[tauri::command]
+async fn uninstall_app(app: AppHandle) -> Result<(), String> {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = app;
+        return Err("Uninstalling from inside the app is only supported on Windows.".into());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+        let pid = std::process::id();
+        let nsis_uninstaller = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|dir| dir.join("uninstall.exe")))
+            .filter(|p| p.is_file());
+
+        if let Some(uninst) = nsis_uninstaller {
+            let _ = apply_windows_autostart(false);
+            let uninst_esc = uninst.to_string_lossy().replace('\'', "''");
+            let ps = format!(
+                "try {{ Wait-Process -Id {pid} -Timeout 15 -ErrorAction SilentlyContinue }} catch {{}}; Start-Sleep -Milliseconds 300; Start-Process -FilePath '{uninst_esc}'"
+            );
+            Command::new("powershell")
+                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .map_err(|e| format!("Failed to launch uninstaller: {e}"))?;
+
+            let app_exit = app.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                graceful_shutdown(&app_exit);
+            });
+            return Ok(());
+        }
+
+        // Fallback: look up MSI / installed entry in Windows Registry
+        let reg_lookup = r#"
+$paths = @(
+    'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+    'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+    'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+)
+$entry = Get-ItemProperty -Path $paths -ErrorAction SilentlyContinue |
+    Where-Object { $_.DisplayName -eq 'Moment' -and $_.UninstallString } |
+    Select-Object -First 1
+if ($entry) { Write-Output $entry.UninstallString }
+"#;
+        let out = Command::new("powershell")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", reg_lookup])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("Failed to query installed apps: {e}"))?;
+
+        let uninst_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if uninst_str.is_empty() {
+            return Err(
+                "Moment is running as a portable build with no installer registered. Close Moment and delete the executable directly."
+                    .into(),
+            );
+        }
+
+        let _ = apply_windows_autostart(false);
+        let lower = uninst_str.to_ascii_lowercase();
+        let ps = if lower.contains("msiexec") {
+            let args = uninst_str
+                .replace("/I", "/X")
+                .replace("/i", "/X");
+            let args_part = args
+                .split_once(' ')
+                .map(|(_, rest)| rest.trim())
+                .unwrap_or("")
+                .replace('\'', "''");
+            format!(
+                "try {{ Wait-Process -Id {pid} -Timeout 15 -ErrorAction SilentlyContinue }} catch {{}}; Start-Sleep -Milliseconds 300; Start-Process -FilePath 'msiexec.exe' -ArgumentList '{args_part}'"
+            )
+        } else {
+            let exe_clean = uninst_str.trim_matches('"').replace('\'', "''");
+            format!(
+                "try {{ Wait-Process -Id {pid} -Timeout 15 -ErrorAction SilentlyContinue }} catch {{}}; Start-Sleep -Milliseconds 300; Start-Process -FilePath '{exe_clean}'"
+            )
+        };
+
+        Command::new("powershell")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("Failed to launch uninstaller: {e}"))?;
+
+        let app_exit = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            graceful_shutdown(&app_exit);
+        });
+        Ok(())
+    }
+}
+
+#[tauri::command]
 async fn install_update(
     app: AppHandle,
     download_url: String,
@@ -1946,6 +2048,7 @@ pub fn run() {
             install_update,
             get_pending_whats_new,
             dismiss_whats_new,
+            uninstall_app,
             open_external_url,
             set_ui_zoom,
             list_system_fonts,

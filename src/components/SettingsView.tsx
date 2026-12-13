@@ -18,6 +18,7 @@ import {
   RotateCcw,
   ShieldCheck,
   Sliders,
+  Trash2,
   Volume2,
 } from "lucide-react";
 import type {
@@ -298,6 +299,9 @@ export const SettingsView = memo(function SettingsView({
   const [keybindError, setKeybindError] = useState<string | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
   const [resetting, setResetting] = useState(false);
+  const [confirmUninstall, setConfirmUninstall] = useState(false);
+  const [uninstalling, setUninstalling] = useState(false);
+  const [uninstallError, setUninstallError] = useState<string | null>(null);
   const [restartingRecorder, setRestartingRecorder] = useState(false);
   const [appInfo, setAppInfo] = useState<{
     name: string;
@@ -2089,6 +2093,66 @@ export const SettingsView = memo(function SettingsView({
                 <RefreshCw size={13} className={checkingUpdates ? "spin" : ""} />{" "}
                 {checkingUpdates ? "Checking..." : "Check for Updates"}
               </button>
+            </div>
+          </div>
+          <div className="keybind-row">
+            <div>
+              <div className="keybind-name">Uninstall Moment</div>
+              <div className="keybind-desc">
+                Remove Moment from your computer (your saved clips and screenshots are kept)
+              </div>
+              {uninstallError && (
+                <div className="keybind-desc" style={{ marginTop: 4, color: "#fca5a5" }}>
+                  {uninstallError}
+                </div>
+              )}
+            </div>
+            <div className="sound-controls">
+              {confirmUninstall ? (
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={uninstalling}
+                    onClick={() => {
+                      setConfirmUninstall(false);
+                      setUninstallError(null);
+                    }}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-danger btn-sm"
+                    disabled={uninstalling}
+                    onClick={async () => {
+                      setUninstalling(true);
+                      setUninstallError(null);
+                      try {
+                        await invoke("uninstall_app");
+                      } catch (err) {
+                        setUninstallError(String(err));
+                        setUninstalling(false);
+                        setConfirmUninstall(false);
+                      }
+                    }}
+                  >
+                    {uninstalling ? "Uninstalling..." : "Confirm Uninstall"}
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-danger btn-sm"
+                  disabled={uninstalling || installingUpdate}
+                  onClick={() => {
+                    setUninstallError(null);
+                    setConfirmUninstall(true);
+                  }}
+                >
+                  <Trash2 size={13} /> Uninstall
+                </button>
+              )}
             </div>
           </div>
         </div>
