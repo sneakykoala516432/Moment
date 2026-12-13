@@ -253,8 +253,16 @@ export const ScreenshotsView = memo(function ScreenshotsView({
         return;
       }
 
-      // Grid arrow navigation + Enter to open
+      // Grid arrow navigation + Ctrl+A select all + Enter to open
       if (visibleShots.length === 0) return;
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "a") {
+        e.preventDefault();
+        closeContextMenu();
+        closeFolderSubmenu();
+        setSelectedPaths(new Set(visibleShots.map((s) => s.path)));
+        lastSelectedIdxRef.current = visibleShots.length - 1;
+        return;
+      }
       if (
         e.key === "ArrowRight" ||
         e.key === "ArrowLeft" ||

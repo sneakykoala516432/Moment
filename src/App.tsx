@@ -1522,6 +1522,17 @@ export function App() {
     setInstallingUpdate(true);
     setUpdateInstallError(null);
     try {
+      if (info.downloadUrl === "__simulate_update__") {
+        await invoke("simulate_update");
+        setInstallingUpdate(false);
+        setUpdateModalOpen(false);
+        setAvailableUpdate(null);
+        setWhatsNew({
+          version: info.latestVersion,
+          notes: info.notes,
+        });
+        return;
+      }
       await invoke("install_update", {
         downloadUrl: info.downloadUrl,
         version: info.latestVersion,

@@ -543,6 +543,33 @@ export const SettingsView = memo(function SettingsView({
     });
   };
 
+  const handleSimulateUpdate = () => {
+    const current = appInfo?.version ?? "1.0.2";
+    const parts = current.split(".").map((n) => parseInt(n, 10) || 0);
+    const nextVer = `v${parts[0] ?? 1}.${parts[1] ?? 0}.${(parts[2] ?? 0) + 1}`;
+    const simNotes = [
+      `### What's New in ${nextVer} (Simulated)`,
+      "- **Simulated Update Flow** — Tests the Update Available popup, silent background download progress toast, and post-update What's New popup.",
+      "- **Zero Side Effects** — No installer is downloaded or executed, and Moment stays open.",
+      "- Supports inline `code`, **bold text**, headings, and bullet lists from GitHub Releases.",
+    ].join("\n");
+    const info: AvailableUpdateInfo = {
+      latestVersion: nextVer,
+      currentVersion: current,
+      downloadUrl: "__simulate_update__",
+      notes: simNotes,
+    };
+    setUpdateResult({
+      status: "update_available",
+      message: `Simulated update available: ${nextVer} (current: v${current})`,
+      downloadUrl: "__simulate_update__",
+      latestVersion: nextVer,
+      currentVersion: current,
+      notes: simNotes,
+    });
+    onUpdateFound(info);
+  };
+
   useEffect(() => {
     if (!audioMenuOpen) return;
     const onMouseDown = (e: MouseEvent) => {
@@ -2082,6 +2109,17 @@ export const SettingsView = memo(function SettingsView({
                 >
                   <Download size={13} />{" "}
                   {installingUpdate ? "Updating..." : "Install Update"}
+                </button>
+              )}
+              {appInfo?.build_profile === "Debug" && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={checkingUpdates || installingUpdate}
+                  onClick={handleSimulateUpdate}
+                  title="Debug only: simulate finding and installing an update"
+                >
+                  Simulate Update
                 </button>
               )}
               <button

@@ -251,6 +251,15 @@ export const ClipsView = memo(function ClipsView({
         return;
       }
 
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "a") {
+        e.preventDefault();
+        closeContextMenu();
+        closeFolderSubmenu();
+        setSelectedPaths(new Set(visibleClips.map((c) => c.path)));
+        lastSelectedIdxRef.current = visibleClips.length - 1;
+        return;
+      }
+
       if (
         e.key === "ArrowRight" ||
         e.key === "ArrowLeft" ||

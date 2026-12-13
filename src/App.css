@@ -3726,6 +3726,10 @@ body.overlay-mode #root {
   max-width: 520px;
 }
 
+.modal-card.update-modal-card .modal-actions {
+  margin-top: 16px;
+}
+
 .modal-title-update {
   display: flex;
   align-items: center;

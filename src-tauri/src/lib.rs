@@ -1054,6 +1054,47 @@ fn dismiss_whats_new() {
 }
 
 #[tauri::command]
+async fn simulate_update(app: AppHandle) -> Result<(), String> {
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = app;
+        return Err("Update simulation is only available in Debug builds.".into());
+    }
+    #[cfg(debug_assertions)]
+    {
+        let app_dl = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let emit_progress = |stage: &str, percent: Option<u8>, detail: &str| {
+                let _ = app_dl.emit(
+                    "download-progress",
+                    env_check::DownloadProgressEvent {
+                        id: "app-update".to_string(),
+                        title: "Updating Moment (Simulated)".to_string(),
+                        stage: stage.to_string(),
+                        percent,
+                        detail: detail.to_string(),
+                    },
+                );
+            };
+
+            let total_mb = 2.8_f32;
+            emit_progress("downloading", Some(0), "Starting simulated download...");
+            for pct in (10..=100).step_by(10) {
+                std::thread::sleep(std::time::Duration::from_millis(160));
+                let cur_mb = (total_mb * (pct as f32 / 100.0) * 10.0).round() / 10.0;
+                emit_progress("downloading", Some(pct), &format!("{cur_mb:.1} / {total_mb:.1} MB"));
+            }
+            emit_progress("extracting", Some(100), "Installing update silently (simulated)...");
+            std::thread::sleep(std::time::Duration::from_millis(900));
+            emit_progress("done", Some(100), "Simulated update complete.");
+        })
+        .await
+        .map_err(|e| format!("Simulation failed: {e}"))?;
+        Ok(())
+    }
+}
+
+#[tauri::command]
 async fn uninstall_app(app: AppHandle) -> Result<(), String> {
     #[cfg(not(target_os = "windows"))]
     {
@@ -2048,6 +2089,7 @@ pub fn run() {
             install_update,
             get_pending_whats_new,
             dismiss_whats_new,
+            simulate_update,
             uninstall_app,
             open_external_url,
             set_ui_zoom,
