@@ -18,6 +18,8 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   AlertCircle,
+  Download,
+  Sparkles,
 } from "lucide-react";
 import { SetupScreen } from "./components/SetupScreen";
 import { useAnimatedMenu } from "./hooks/useAnimatedMenu";
@@ -29,6 +31,7 @@ import { OverlayToastWindow } from "./components/OverlayToastWindow";
 import { ScreenshotOverlay } from "./components/ScreenshotOverlay";
 import type {
   AudioTrackInput,
+  AvailableUpdateInfo,
   CaptureSettings,
   ClipItem,
   ClipPreview,
@@ -36,6 +39,7 @@ import type {
   EnvironmentReport,
   LibraryMeta,
   NotificationFilters,
+  PendingWhatsNew,
   RecorderStatus,
   ScreenshotItem,
   ToastItem,
@@ -59,6 +63,77 @@ function formatBufferDuration(secs: number): string {
   const m = Math.floor(secs / 60);
   const s = secs % 60;
   return s === 0 ? `${m}m` : `${m}m ${s}s`;
+}
+
+function renderInlineMarkdown(text: string): React.ReactNode[] {
+  const parts: React.ReactNode[] = [];
+  const tokenRe = /(\*\*[^*]+\*\*|`[^`]+`)/g;
+  let lastIdx = 0;
+  let match: RegExpExecArray | null;
+  let key = 0;
+  while ((match = tokenRe.exec(text)) !== null) {
+    if (match.index > lastIdx) {
+      parts.push(text.slice(lastIdx, match.index));
+    }
+    const tok = match[0];
+    if (tok.startsWith("**") && tok.endsWith("**")) {
+      parts.push(<strong key={`b-${key++}`}>{tok.slice(2, -2)}</strong>);
+    } else if (tok.startsWith("`") && tok.endsWith("`")) {
+      parts.push(<code key={`c-${key++}`}>{tok.slice(1, -1)}</code>);
+    }
+    lastIdx = match.index + tok.length;
+  }
+  if (lastIdx < text.length) {
+    parts.push(text.slice(lastIdx));
+  }
+  return parts;
+}
+
+function renderReleaseNotes(notes: string): React.ReactNode {
+  const lines = notes.replace(/\r\n/g, "\n").split("\n");
+  const blocks: React.ReactNode[] = [];
+  let listItems: React.ReactNode[] = [];
+  let key = 0;
+
+  const flushList = () => {
+    if (listItems.length > 0) {
+      blocks.push(
+        <ul key={`ul-${key++}`} className="release-notes-list">
+          {listItems}
+        </ul>
+      );
+      listItems = [];
+    }
+  };
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) {
+      flushList();
+      continue;
+    }
+    if (/^#{1,4}\s+/.test(line)) {
+      flushList();
+      const heading = line.replace(/^#{1,4}\s+/, "");
+      blocks.push(
+        <h4 key={`h-${key++}`} className="release-notes-heading">
+          {renderInlineMarkdown(heading)}
+        </h4>
+      );
+    } else if (/^[-*•]\s+/.test(line)) {
+      const itemText = line.replace(/^[-*•]\s+/, "");
+      listItems.push(<li key={`li-${key++}`}>{renderInlineMarkdown(itemText)}</li>);
+    } else {
+      flushList();
+      blocks.push(
+        <p key={`p-${key++}`} className="release-notes-para">
+          {renderInlineMarkdown(line)}
+        </p>
+      );
+    }
+  }
+  flushList();
+  return blocks;
 }
 
 export function App() {
@@ -130,11 +205,11 @@ export function App() {
   const [minimizeToTrayOnExit, setMinimizeToTrayOnExit] = useState<boolean>(true);
   const [telemetryEnabled, setTelemetryEnabled] = useState<boolean>(true);
   const [autoCheckUpdates, setAutoCheckUpdates] = useState<boolean>(true);
-  const [availableUpdate, setAvailableUpdate] = useState<{
-    latestVersion: string;
-    currentVersion: string;
-    downloadUrl: string | null;
-  } | null>(null);
+  const [availableUpdate, setAvailableUpdate] = useState<AvailableUpdateInfo | null>(null);
+  const [updateModalOpen, setUpdateModalOpen] = useState<boolean>(false);
+  const [installingUpdate, setInstallingUpdate] = useState<boolean>(false);
+  const [updateInstallError, setUpdateInstallError] = useState<string | null>(null);
+  const [whatsNew, setWhatsNew] = useState<PendingWhatsNew | null>(null);
   const autoCheckedUpdatesRef = useRef<boolean>(false);
   const [confirmExitOpen, setConfirmExitOpen] = useState<boolean>(false);
   const [clipSound, setClipSound] = useState<string>("chime");
@@ -593,6 +668,13 @@ export function App() {
       .catch(() => {});
     invoke<boolean>("get_auto_check_updates")
       .then((enabled) => setAutoCheckUpdates(Boolean(enabled)))
+      .catch(() => {});
+    invoke<PendingWhatsNew | null>("get_pending_whats_new")
+      .then((pending) => {
+        if (pending && pending.version) {
+          setWhatsNew(pending);
+        }
+      })
       .catch(() => {});
     invoke<{
       copy_to_clipboard: boolean;
@@ -1426,6 +1508,142 @@ export function App() {
     }
   };
 
+  const handleUpdateFound = useCallback((info: AvailableUpdateInfo) => {
+    setAvailableUpdate(info);
+    setUpdateInstallError(null);
+    setUpdateModalOpen(true);
+  }, []);
+
+  const handleInstallUpdate = useCallback(async (info: AvailableUpdateInfo) => {
+    if (!info.downloadUrl) {
+      setUpdateInstallError("No downloadable Windows installer was found on this release.");
+      return;
+    }
+    setInstallingUpdate(true);
+    setUpdateInstallError(null);
+    try {
+      await invoke("install_update", {
+        downloadUrl: info.downloadUrl,
+        version: info.latestVersion,
+        notes: info.notes,
+      });
+    } catch (err) {
+      setUpdateInstallError(String(err));
+      setInstallingUpdate(false);
+    }
+  }, []);
+
+  const renderUpdateAvailableModal = () =>
+    updateModalOpen &&
+    availableUpdate && (
+      <div
+        className="modal-backdrop"
+        onClick={(e) => {
+          e.stopPropagation();
+          if (!installingUpdate) setUpdateModalOpen(false);
+        }}
+      >
+        <div
+          className="modal-card update-modal-card"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="modal-header">
+            <div className="modal-title-update">
+              <Download size={16} />
+              <h3>Update Available</h3>
+              <span className="update-version-badge">
+                v{availableUpdate.currentVersion} → {availableUpdate.latestVersion}
+              </span>
+            </div>
+            <button
+              type="button"
+              className="toast-close"
+              disabled={installingUpdate}
+              onClick={() => setUpdateModalOpen(false)}
+            >
+              <X size={15} />
+            </button>
+          </div>
+          <p className="modal-warn-text">
+            A new version of Moment is available. Would you like to download and install it silently now, or save it for later?
+          </p>
+          {availableUpdate.notes && (
+            <div className="release-notes-box">
+              {renderReleaseNotes(availableUpdate.notes)}
+            </div>
+          )}
+          {updateInstallError && (
+            <div className="error-inline" style={{ marginTop: 10 }}>
+              <span>{updateInstallError}</span>
+            </div>
+          )}
+          <div className="modal-actions">
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={installingUpdate}
+              onClick={() => setUpdateModalOpen(false)}
+            >
+              Save for Later
+            </button>
+            <button
+              type="button"
+              className="btn btn-accent"
+              disabled={installingUpdate || !availableUpdate.downloadUrl}
+              onClick={() => handleInstallUpdate(availableUpdate)}
+            >
+              <Download size={14} />{" "}
+              {installingUpdate ? "Updating..." : "Update Now"}
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+
+  const renderWhatsNewModal = () =>
+    whatsNew && (
+      <div
+        className="modal-backdrop"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div
+          className="modal-card update-modal-card"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="modal-header">
+            <div className="modal-title-update">
+              <Sparkles size={16} />
+              <h3>Updated to Moment {whatsNew.version}</h3>
+            </div>
+          </div>
+          <p className="modal-warn-text">
+            Moment has been updated. Here&apos;s what&apos;s new in {whatsNew.version}:
+          </p>
+          <div className="release-notes-box">
+            {whatsNew.notes ? (
+              renderReleaseNotes(whatsNew.notes)
+            ) : (
+              <p className="release-notes-para">
+                Bug fixes, stability improvements, and performance optimizations.
+              </p>
+            )}
+          </div>
+          <div className="modal-actions">
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => {
+                setWhatsNew(null);
+                invoke("dismiss_whats_new").catch(() => {});
+              }}
+            >
+              Continue
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+
   useEffect(() => {
     if (!settingsLoaded || !autoCheckUpdates || autoCheckedUpdatesRef.current) return;
     autoCheckedUpdatesRef.current = true;
@@ -1437,27 +1655,22 @@ export function App() {
           latest_version: string | null;
           release_url: string | null;
           download_url: string | null;
+          notes: string | null;
         }>("check_for_updates");
         if (res.status === "update_available" && res.latest_version) {
-          setAvailableUpdate({
+          handleUpdateFound({
             latestVersion: res.latest_version,
             currentVersion: res.current_version,
             downloadUrl: res.download_url,
+            notes: res.notes ?? null,
           });
-          pushToast(
-            `Update available (${res.latest_version})`,
-            "Open Settings → About & Updates to install.",
-            "default",
-            8000,
-            "info"
-          );
         }
       } catch {
         // Silent fail on background update check
       }
     }, 3000);
     return () => window.clearTimeout(timer);
-  }, [settingsLoaded, autoCheckUpdates, pushToast]);
+  }, [settingsLoaded, autoCheckUpdates, handleUpdateFound]);
 
   const handleToggleNotifications = async (enabled: boolean) => {
     setNotificationsEnabled(enabled);
@@ -1754,6 +1967,8 @@ export function App() {
           <ToastContainer toasts={toasts} onDismiss={dismissToast} />
           {renderGlobalMenu()}
           {renderConfirmExitModal()}
+          {renderUpdateAvailableModal()}
+          {renderWhatsNewModal()}
           <SetupScreen
             report={report}
             checking={checking}
@@ -1778,6 +1993,8 @@ export function App() {
         <ToastContainer toasts={toasts} onDismiss={dismissToast} />
         {renderGlobalMenu()}
         {renderConfirmExitModal()}
+        {renderUpdateAvailableModal()}
+        {renderWhatsNewModal()}
       <aside
         className={`sidebar ${sidebarCollapsed ? "is-collapsed" : ""}`}
         onDoubleClick={(e) => {
@@ -2023,6 +2240,9 @@ export function App() {
             autoCheckUpdates={autoCheckUpdates}
             onToggleAutoCheckUpdates={handleToggleAutoCheckUpdates}
             availableUpdate={availableUpdate}
+            installingUpdate={installingUpdate}
+            onUpdateFound={handleUpdateFound}
+            onInstallUpdate={handleInstallUpdate}
             notificationDurationMs={notificationDurationMs}
             onChangeNotificationDuration={handleChangeNotificationDuration}
             notificationFilters={notificationFilters}

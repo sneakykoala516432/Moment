@@ -51,7 +51,7 @@ export function CustomSelect({
 
   return (
     <div className="custom-select" ref={rootRef}>
-      <span className="custom-select-label">{label}</span>
+      {label && <span className="custom-select-label">{label}</span>}
       <div className="custom-select-control">
         <button
           type="button"

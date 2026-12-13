@@ -1025,11 +1025,44 @@ async fn check_for_updates() -> Result<UpdateCheckResult, String> {
     .map_err(|e| format!("Update check task failed: {e}"))?
 }
 
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+struct PendingWhatsNew {
+    version: String,
+    notes: Option<String>,
+}
+
+fn pending_whats_new_path() -> std::path::PathBuf {
+    config::app_data_dir().join("pending_whats_new.json")
+}
+
 #[tauri::command]
-async fn install_update(app: AppHandle, download_url: String) -> Result<(), String> {
+fn get_pending_whats_new() -> Option<PendingWhatsNew> {
+    let path = pending_whats_new_path();
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let pending: PendingWhatsNew = serde_json::from_str(&raw).ok()?;
+    let current = env!("CARGO_PKG_VERSION");
+    if parse_semver(current) >= parse_semver(&pending.version) {
+        Some(pending)
+    } else {
+        None
+    }
+}
+
+#[tauri::command]
+fn dismiss_whats_new() {
+    let _ = std::fs::remove_file(pending_whats_new_path());
+}
+
+#[tauri::command]
+async fn install_update(
+    app: AppHandle,
+    download_url: String,
+    version: Option<String>,
+    notes: Option<String>,
+) -> Result<(), String> {
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (app, download_url);
+        let _ = (app, download_url, version, notes);
         return Err("Silent auto-install is currently only implemented on Windows.".into());
     }
 
@@ -1192,6 +1225,17 @@ if ('{exe_esc}' -and (Test-Path '{exe_esc}')) {{
 }}
 "#
         );
+
+        if let Some(ver) = version.map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
+            let pending = PendingWhatsNew {
+                version: ver,
+                notes: notes.map(|n| n.trim().to_string()).filter(|n| !n.is_empty()),
+            };
+            if let Ok(json) = serde_json::to_string_pretty(&pending) {
+                let _ = std::fs::create_dir_all(config::app_data_dir());
+                let _ = std::fs::write(pending_whats_new_path(), json);
+            }
+        }
 
         Command::new("powershell")
             .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps_apply])
@@ -1900,6 +1944,8 @@ pub fn run() {
             get_app_info,
             check_for_updates,
             install_update,
+            get_pending_whats_new,
+            dismiss_whats_new,
             open_external_url,
             set_ui_zoom,
             list_system_fonts,

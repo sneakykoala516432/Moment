@@ -176,3 +176,15 @@ export interface LibraryMeta {
   folders: LibraryFolder[];
   folder_items: Record<string, string>;
 }
+
+export interface AvailableUpdateInfo {
+  latestVersion: string;
+  currentVersion: string;
+  downloadUrl: string | null;
+  notes: string | null;
+}
+
+export interface PendingWhatsNew {
+  version: string;
+  notes: string | null;
+}

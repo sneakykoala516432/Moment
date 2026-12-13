@@ -23,6 +23,7 @@ import {
 import type {
   AudioAppInfo,
   AudioTrackInput,
+  AvailableUpdateInfo,
   EnvironmentReport,
   HardwareDevicesInfo,
   NotificationFilters,
@@ -109,11 +110,10 @@ interface SettingsViewProps {
   onToggleTelemetry: (enabled: boolean) => void;
   autoCheckUpdates: boolean;
   onToggleAutoCheckUpdates: (enabled: boolean) => void;
-  availableUpdate: {
-    latestVersion: string;
-    currentVersion: string;
-    downloadUrl: string | null;
-  } | null;
+  availableUpdate: AvailableUpdateInfo | null;
+  installingUpdate: boolean;
+  onUpdateFound: (info: AvailableUpdateInfo) => void;
+  onInstallUpdate: (info: AvailableUpdateInfo) => Promise<void>;
   notificationDurationMs: number;
   onChangeNotificationDuration: (durationMs: number) => void;
   notificationFilters: NotificationFilters;
@@ -257,6 +257,9 @@ export const SettingsView = memo(function SettingsView({
   autoCheckUpdates,
   onToggleAutoCheckUpdates,
   availableUpdate,
+  installingUpdate,
+  onUpdateFound,
+  onInstallUpdate,
   notificationDurationMs,
   onChangeNotificationDuration,
   notificationFilters,
@@ -305,17 +308,22 @@ export const SettingsView = memo(function SettingsView({
     github_repo: string;
   } | null>(null);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
-  const [installingUpdate, setInstallingUpdate] = useState(false);
   const [updateResult, setUpdateResult] = useState<{
     status: "up_to_date" | "update_available" | "unconfigured" | "error";
     message: string;
     downloadUrl?: string | null;
+    latestVersion?: string;
+    currentVersion?: string;
+    notes?: string | null;
   } | null>(() =>
     availableUpdate
       ? {
           status: "update_available",
           message: `Update available: ${availableUpdate.latestVersion} (current: v${availableUpdate.currentVersion})`,
           downloadUrl: availableUpdate.downloadUrl,
+          latestVersion: availableUpdate.latestVersion,
+          currentVersion: availableUpdate.currentVersion,
+          notes: availableUpdate.notes,
         }
       : null
   );
@@ -326,6 +334,9 @@ export const SettingsView = memo(function SettingsView({
         status: "update_available",
         message: `Update available: ${availableUpdate.latestVersion} (current: v${availableUpdate.currentVersion})`,
         downloadUrl: availableUpdate.downloadUrl,
+        latestVersion: availableUpdate.latestVersion,
+        currentVersion: availableUpdate.currentVersion,
+        notes: availableUpdate.notes,
       });
     }
   }, [availableUpdate, updateResult]);
@@ -479,13 +490,24 @@ export const SettingsView = memo(function SettingsView({
         latest_version: string | null;
         release_url: string | null;
         download_url: string | null;
+        notes: string | null;
       }>("check_for_updates");
       if (res.status === "update_available" && res.latest_version) {
+        const info: AvailableUpdateInfo = {
+          latestVersion: res.latest_version,
+          currentVersion: res.current_version,
+          downloadUrl: res.download_url,
+          notes: res.notes ?? null,
+        };
         setUpdateResult({
           status: "update_available",
           message: `Update available: ${res.latest_version} (current: v${res.current_version})`,
-          downloadUrl: res.download_url ?? res.release_url,
+          downloadUrl: res.download_url,
+          latestVersion: res.latest_version,
+          currentVersion: res.current_version,
+          notes: res.notes ?? null,
         });
+        onUpdateFound(info);
       } else if (res.status === "up_to_date") {
         setUpdateResult({
           status: "up_to_date",
@@ -509,16 +531,12 @@ export const SettingsView = memo(function SettingsView({
 
   const handleInstallUpdate = async () => {
     if (!updateResult?.downloadUrl) return;
-    setInstallingUpdate(true);
-    try {
-      await invoke("install_update", { downloadUrl: updateResult.downloadUrl });
-    } catch (err) {
-      setUpdateResult({
-        status: "error",
-        message: String(err),
-      });
-      setInstallingUpdate(false);
-    }
+    await onInstallUpdate({
+      latestVersion: updateResult.latestVersion ?? availableUpdate?.latestVersion ?? "",
+      currentVersion: updateResult.currentVersion ?? availableUpdate?.currentVersion ?? "",
+      downloadUrl: updateResult.downloadUrl,
+      notes: updateResult.notes ?? availableUpdate?.notes ?? null,
+    });
   };
 
   useEffect(() => {
@@ -782,197 +800,272 @@ export const SettingsView = memo(function SettingsView({
           )}
         </div>
 
-        <div className="capture-options settings-options-grid">
-          <CustomSelect
-            label="Encoder"
-            value={selectedEncoder}
-            options={encoderOptions}
-            onChange={onChangeEncoder}
-            disabled={isRecording}
-          />
-          <CustomSelect
-            label="Resolution"
-            value={resolution}
-            options={qualityOptions}
-            onChange={onChangeResolution}
-            disabled={isRecording}
-          />
-          <CustomSelect
-            label="Aspect / Framing"
-            value={captureFraming}
-            options={captureFramingOptions}
-            onChange={onChangeCaptureFraming}
-            disabled={isRecording}
-          />
-          <CustomSelect
-            label="FPS"
-            value={String(fps)}
-            options={fpsOptions}
-            onChange={(v) => onChangeFps(Number(v))}
-            disabled={isRecording}
-          />
-          <CustomSelect
-            label="Video Quality"
-            value={videoQuality}
-            options={videoQualityOptions}
-            onChange={onChangeVideoQuality}
-            disabled={isRecording}
-          />
+        <div className="keybinds-list">
+          <div className="keybind-row">
+            <div>
+              <div className="keybind-name">Encoder</div>
+              <div className="keybind-desc">
+                Hardware GPU encoders deliver smoother performance with lower CPU usage
+              </div>
+            </div>
+            <CustomSelect
+              label=""
+              value={selectedEncoder}
+              options={encoderOptions}
+              onChange={onChangeEncoder}
+              disabled={isRecording}
+            />
+          </div>
+
+          <div className="keybind-row">
+            <div>
+              <div className="keybind-name">Resolution</div>
+              <div className="keybind-desc">
+                Output video resolution; Source captures at your monitor&apos;s native resolution
+              </div>
+            </div>
+            <CustomSelect
+              label=""
+              value={resolution}
+              options={qualityOptions}
+              onChange={onChangeResolution}
+              disabled={isRecording}
+            />
+          </div>
+
+          <div className="keybind-row">
+            <div>
+              <div className="keybind-name">Aspect / Framing</div>
+              <div className="keybind-desc">
+                Crop, stretch, or letterbox captured video to a target aspect ratio
+              </div>
+            </div>
+            <CustomSelect
+              label=""
+              value={captureFraming}
+              options={captureFramingOptions}
+              onChange={onChangeCaptureFraming}
+              disabled={isRecording}
+            />
+          </div>
+
+          <div className="keybind-row">
+            <div>
+              <div className="keybind-name">Frame Rate (FPS)</div>
+              <div className="keybind-desc">
+                Higher frame rates look smoother but use more GPU and disk space
+              </div>
+            </div>
+            <CustomSelect
+              label=""
+              value={String(fps)}
+              options={fpsOptions}
+              onChange={(v) => onChangeFps(Number(v))}
+              disabled={isRecording}
+            />
+          </div>
+
+          <div className="keybind-row">
+            <div>
+              <div className="keybind-name">Video Quality</div>
+              <div className="keybind-desc">
+                Choose a bitrate preset or configure a custom target bitrate
+              </div>
+            </div>
+            <CustomSelect
+              label=""
+              value={videoQuality}
+              options={videoQualityOptions}
+              onChange={onChangeVideoQuality}
+              disabled={isRecording}
+            />
+          </div>
+
           {videoQuality === "custom" && (
-            <div className="duration-slider-control">
-              <span className="custom-select-label">Target Bitrate</span>
-              <div className="custom-select-control">
-                <div className="duration-slider-pill">
-                  <input
-                    type="range"
-                    min={5}
-                    max={150}
-                    step={5}
-                    value={customBitrateMbps}
-                    disabled={isRecording}
-                    className="duration-slider"
-                    onChange={(e) => onChangeCustomBitrateMbps(Number(e.target.value))}
-                  />
-                  <span className="duration-slider-value">{customBitrateMbps} Mbps</span>
+            <div className="keybind-row">
+              <div>
+                <div className="keybind-name">Target Bitrate</div>
+                <div className="keybind-desc">
+                  Fine-tune the target video bitrate in megabits per second
+                </div>
+              </div>
+              <div className="duration-slider-control">
+                <div className="custom-select-control">
+                  <div className="duration-slider-pill">
+                    <input
+                      type="range"
+                      min={5}
+                      max={150}
+                      step={5}
+                      value={customBitrateMbps}
+                      disabled={isRecording}
+                      className="duration-slider"
+                      onChange={(e) => onChangeCustomBitrateMbps(Number(e.target.value))}
+                    />
+                    <span className="duration-slider-value">{customBitrateMbps} Mbps</span>
+                  </div>
                 </div>
               </div>
             </div>
           )}
-          <CustomSelect
-            label="Audio Bitrate"
-            value={String(audioBitrateKbps)}
-            options={audioBitrateOptions}
-            onChange={(v) => onChangeAudioBitrateKbps(Number(v))}
-            disabled={isRecording}
-          />
 
-          <div className="duration-slider-control" ref={durationMenuRef}>
-            <span className="custom-select-label">Duration</span>
-            <div className="custom-select-control">
-              <div className="duration-slider-pill">
-                <input
-                  type="range"
-                  min={10}
-                  max={300}
-                  step={5}
-                  value={bufferSeconds}
-                  disabled={isRecording}
-                  className="duration-slider"
-                  onChange={(e) => onChangeBufferSeconds(Number(e.target.value))}
-                />
-                <span className="duration-slider-value">
-                  {formatBufferDuration(bufferSeconds)}
-                </span>
-                <button
-                  type="button"
-                  className={`duration-chevron-btn ${durationMenuOpen ? "is-open" : ""}`}
-                  disabled={isRecording}
-                  aria-label="Duration presets"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    if (!isRecording) setDurationMenuOpen((v) => !v);
-                  }}
-                >
-                  <ChevronDown size={13} className="custom-select-chevron" />
-                </button>
+          <div className="keybind-row">
+            <div>
+              <div className="keybind-name">Clip Duration</div>
+              <div className="keybind-desc">
+                How much recent screen activity is saved whenever you trigger a clip
               </div>
-
-              {durationMenuOpen && (
-                <div className="custom-select-menu duration-presets-menu" role="listbox">
-                  {durationPresets.map((secs) => {
-                    const isSelected = bufferSeconds === secs;
-                    return (
-                      <button
-                        key={secs}
-                        type="button"
-                        role="option"
-                        aria-selected={isSelected}
-                        className={`custom-select-option ${
-                          isSelected ? "is-selected" : ""
-                        }`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onChangeBufferSeconds(secs);
-                          setDurationMenuOpen(false);
-                        }}
-                      >
-                        <span className="option-check">
-                          {isSelected && <Check size={12} strokeWidth={2.5} />}
-                        </span>
-                        <span className="option-label">
-                          {formatBufferDuration(secs)}
-                        </span>
-                      </button>
-                    );
-                  })}
+            </div>
+            <div className="duration-slider-control" ref={durationMenuRef}>
+              <div className="custom-select-control">
+                <div className="duration-slider-pill">
+                  <input
+                    type="range"
+                    min={10}
+                    max={300}
+                    step={5}
+                    value={bufferSeconds}
+                    disabled={isRecording}
+                    className="duration-slider"
+                    onChange={(e) => onChangeBufferSeconds(Number(e.target.value))}
+                  />
+                  <span className="duration-slider-value">
+                    {formatBufferDuration(bufferSeconds)}
+                  </span>
+                  <button
+                    type="button"
+                    className={`duration-chevron-btn ${durationMenuOpen ? "is-open" : ""}`}
+                    disabled={isRecording}
+                    aria-label="Duration presets"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (!isRecording) setDurationMenuOpen((v) => !v);
+                    }}
+                  >
+                    <ChevronDown size={13} className="custom-select-chevron" />
+                  </button>
                 </div>
-              )}
+
+                {durationMenuOpen && (
+                  <div className="custom-select-menu duration-presets-menu" role="listbox">
+                    {durationPresets.map((secs) => {
+                      const isSelected = bufferSeconds === secs;
+                      return (
+                        <button
+                          key={secs}
+                          type="button"
+                          role="option"
+                          aria-selected={isSelected}
+                          className={`custom-select-option ${
+                            isSelected ? "is-selected" : ""
+                          }`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onChangeBufferSeconds(secs);
+                            setDurationMenuOpen(false);
+                          }}
+                        >
+                          <span className="option-check">
+                            {isSelected && <Check size={12} strokeWidth={2.5} />}
+                          </span>
+                          <span className="option-label">
+                            {formatBufferDuration(secs)}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
             </div>
           </div>
 
-          <div className="custom-select" ref={audioMenuRef}>
-            <span className="custom-select-label">Audio Tracks</span>
-            <div className="custom-select-control">
-              <button
-                type="button"
-                className={`custom-select-trigger ${audioMenuOpen ? "is-open" : ""}`}
-                disabled={isRecording}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  if (isRecording) return;
-                  if (!audioMenuOpen) refreshAudioApps();
-                  setAudioMenuOpen((v) => !v);
-                }}
-              >
-                <AudioLines size={12} />
-                <span className="custom-select-value">{audioSummaryLabel}</span>
-                {audioTracks.length > 1 && (
-                  <span className="select-tag">{audioTracks.length}</span>
-                )}
-                <ChevronDown size={13} className="custom-select-chevron" />
-              </button>
-
-              {audioMenuOpen && (
-                <div className="custom-select-menu audio-tracks-menu">
-                  {availableAudioSources.map((grp) => (
-                    <div key={grp.group} className="audio-group">
-                      <div className="audio-group-label">{grp.group}</div>
-                      {grp.items.map((item) => {
-                        const checked = audioTracks.some((t) => t.id === item.id);
-                        return (
-                          <button
-                            key={item.id}
-                            type="button"
-                            className={`custom-select-option ${
-                              checked ? "is-selected" : ""
-                            }`}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              toggleAudioTrack({
-                                id: item.id,
-                                label: item.label,
-                              });
-                            }}
-                          >
-                            <span
-                              className={`option-checkbox ${
-                                checked ? "is-checked" : ""
-                              }`}
-                            >
-                              {checked && <Check size={11} strokeWidth={3} />}
-                            </span>
-                            <span className="option-label">{item.label}</span>
-                            {item.tag && (
-                              <span className="select-tag">{item.tag}</span>
-                            )}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  ))}
-                </div>
-              )}
+          <div className="keybind-row">
+            <div>
+              <div className="keybind-name">Audio Tracks</div>
+              <div className="keybind-desc">
+                Select which audio sources are captured as separate editable tracks
+              </div>
             </div>
+            <div className="custom-select" ref={audioMenuRef}>
+              <div className="custom-select-control">
+                <button
+                  type="button"
+                  className={`custom-select-trigger ${audioMenuOpen ? "is-open" : ""}`}
+                  disabled={isRecording}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (isRecording) return;
+                    if (!audioMenuOpen) refreshAudioApps();
+                    setAudioMenuOpen((v) => !v);
+                  }}
+                >
+                  <AudioLines size={12} />
+                  <span className="custom-select-value">{audioSummaryLabel}</span>
+                  {audioTracks.length > 1 && (
+                    <span className="select-tag">{audioTracks.length}</span>
+                  )}
+                  <ChevronDown size={13} className="custom-select-chevron" />
+                </button>
+
+                {audioMenuOpen && (
+                  <div className="custom-select-menu audio-tracks-menu">
+                    {availableAudioSources.map((grp) => (
+                      <div key={grp.group} className="audio-group">
+                        <div className="audio-group-label">{grp.group}</div>
+                        {grp.items.map((item) => {
+                          const checked = audioTracks.some((t) => t.id === item.id);
+                          return (
+                            <button
+                              key={item.id}
+                              type="button"
+                              className={`custom-select-option ${
+                                checked ? "is-selected" : ""
+                              }`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                toggleAudioTrack({
+                                  id: item.id,
+                                  label: item.label,
+                                });
+                              }}
+                            >
+                              <span
+                                className={`option-checkbox ${
+                                  checked ? "is-checked" : ""
+                                }`}
+                              >
+                                {checked && <Check size={11} strokeWidth={3} />}
+                              </span>
+                              <span className="option-label">{item.label}</span>
+                              {item.tag && (
+                                <span className="select-tag">{item.tag}</span>
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div className="keybind-row">
+            <div>
+              <div className="keybind-name">Audio Bitrate</div>
+              <div className="keybind-desc">
+                Audio encoding quality for desktop, game, and microphone tracks
+              </div>
+            </div>
+            <CustomSelect
+              label=""
+              value={String(audioBitrateKbps)}
+              options={audioBitrateOptions}
+              onChange={(v) => onChangeAudioBitrateKbps(Number(v))}
+              disabled={isRecording}
+            />
           </div>
         </div>
         <div className="capture-quality-summary">
@@ -1011,35 +1104,70 @@ export const SettingsView = memo(function SettingsView({
           </button>
         </div>
 
-        <div className="capture-options settings-options-grid">
-          <CustomSelect
-            label="Audio Output"
-            value={outputDevice}
-            options={outputDeviceOptions}
-            onChange={onChangeOutputDevice}
-            disabled={isRecording}
-          />
-          <CustomSelect
-            label="Mic Input"
-            value={micDevice}
-            options={micDeviceOptions}
-            onChange={onChangeMicDevice}
-            disabled={isRecording}
-          />
-          <CustomSelect
-            label="Capture GPU"
-            value={gpuIndex}
-            options={gpuOptions}
-            onChange={onChangeGpuIndex}
-            disabled={isRecording}
-          />
-          <CustomSelect
-            label="Display"
-            value={monitorIndex}
-            options={monitorOptions}
-            onChange={onChangeMonitorIndex}
-            disabled={isRecording}
-          />
+        <div className="keybinds-list">
+          <div className="keybind-row">
+            <div>
+              <div className="keybind-name">Audio Output</div>
+              <div className="keybind-desc">
+                Speakers or headset used for Desktop Audio capture
+              </div>
+            </div>
+            <CustomSelect
+              label=""
+              value={outputDevice}
+              options={outputDeviceOptions}
+              onChange={onChangeOutputDevice}
+              disabled={isRecording}
+            />
+          </div>
+
+          <div className="keybind-row">
+            <div>
+              <div className="keybind-name">Microphone Input</div>
+              <div className="keybind-desc">
+                Microphone device used when the Microphone track is enabled
+              </div>
+            </div>
+            <CustomSelect
+              label=""
+              value={micDevice}
+              options={micDeviceOptions}
+              onChange={onChangeMicDevice}
+              disabled={isRecording}
+            />
+          </div>
+
+          <div className="keybind-row">
+            <div>
+              <div className="keybind-name">Capture GPU</div>
+              <div className="keybind-desc">
+                Graphics adapter used for screen capture and hardware encoding
+              </div>
+            </div>
+            <CustomSelect
+              label=""
+              value={gpuIndex}
+              options={gpuOptions}
+              onChange={onChangeGpuIndex}
+              disabled={isRecording}
+            />
+          </div>
+
+          <div className="keybind-row">
+            <div>
+              <div className="keybind-name">Display</div>
+              <div className="keybind-desc">
+                Monitor captured during clipping and full-screen recording
+              </div>
+            </div>
+            <CustomSelect
+              label=""
+              value={monitorIndex}
+              options={monitorOptions}
+              onChange={onChangeMonitorIndex}
+              disabled={isRecording}
+            />
+          </div>
         </div>
       </section>
 
@@ -1873,7 +2001,7 @@ export const SettingsView = memo(function SettingsView({
           <ul className="telemetry-fields-list">
             <li>
               <code>build_version</code> — App version and build profile (e.g.{" "}
-              {appInfo ? `v${appInfo.version} ${appInfo.build_profile}` : "v1.0.1"})
+              {appInfo ? `v${appInfo.version} ${appInfo.build_profile}` : "v1.0.2"})
             </li>
             <li>
               <code>error_origin</code> — The feature or module where an error occurred
