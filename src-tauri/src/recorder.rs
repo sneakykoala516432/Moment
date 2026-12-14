@@ -224,6 +224,8 @@ pub fn start_recording_inner(
         return Err("Recorder is already active. Stop it before starting a new recording.".into());
     }
 
+    crate::config::check_clips_storage_limit()?;
+
     let paused_buffer_cfg = if inner.mode == RecorderMode::Buffering {
         if let Some(mut handle) = inner.native.take() {
             handle.stop();
@@ -525,12 +527,24 @@ fn unique_replay_path() -> PathBuf {
 
 #[tauri::command]
 pub async fn save_replay_clip(app: tauri::AppHandle) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let state = app.state::<RecorderState>();
+    let app_clone = app.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        let state = app_clone.state::<RecorderState>();
         save_replay_clip_inner(&state, None)
     })
     .await
-    .map_err(|e| format!("Replay save task failed: {e}"))?
+    .map_err(|e| format!("Replay save task failed: {e}"))?;
+    if let Err(ref err) = res {
+        if let Some(detail) = err.strip_prefix(crate::config::STORAGE_LIMIT_ERR_PREFIX) {
+            crate::overlay::show_screen_notification(
+                &app,
+                "Storage limit reached",
+                Some(detail),
+                "error",
+            );
+        }
+    }
+    res
 }
 
 pub fn save_replay_clip_inner(
@@ -541,6 +555,8 @@ pub fn save_replay_clip_inner(
         .clip_save_lock
         .lock()
         .map_err(|_| "Clip save lock poisoned".to_string())?;
+
+    crate::config::check_clips_storage_limit()?;
 
     let ffmpeg = resolve_ffmpeg()?;
     let (buf_dir, track_labels, last_clipped_seq, buffer_seconds, _fps, handles) = {

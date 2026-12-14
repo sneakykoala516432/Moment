@@ -189,28 +189,30 @@ pub fn assign_items_to_folder(
 /// Remove a deleted clip/screenshot path from favorites and folder assignments
 /// so deleted filenames do not linger in metadata on disk.
 pub fn prune_deleted_path(path: &str) {
-    let trimmed = path.trim();
-    if trimmed.is_empty() {
+    prune_deleted_paths(&[path.to_string()]);
+}
+
+/// Batch-remove multiple deleted clip/screenshot paths from favorites and folder
+/// assignments in a single atomic load/save of `library_meta.json`.
+pub fn prune_deleted_paths(paths: &[String]) {
+    let targets: Vec<&str> = paths
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if targets.is_empty() {
         return;
     }
     let mut meta = load_meta();
     let before_fav = meta.favorites.len();
-    meta.favorites.retain(|x| !x.eq_ignore_ascii_case(trimmed));
-    let removed_folder = meta.folder_items.remove(trimmed).is_some()
-        || {
-            let key = meta
-                .folder_items
-                .keys()
-                .find(|k| k.eq_ignore_ascii_case(trimmed))
-                .cloned();
-            if let Some(k) = key {
-                meta.folder_items.remove(&k);
-                true
-            } else {
-                false
-            }
-        };
-    if meta.favorites.len() != before_fav || removed_folder {
+    let before_folders = meta.folder_items.len();
+
+    meta.favorites
+        .retain(|x| !targets.iter().any(|t| x.eq_ignore_ascii_case(t)));
+    meta.folder_items
+        .retain(|k, _| !targets.iter().any(|t| k.eq_ignore_ascii_case(t)));
+
+    if meta.favorites.len() != before_fav || meta.folder_items.len() != before_folders {
         let _ = save_meta(&meta);
     }
 }

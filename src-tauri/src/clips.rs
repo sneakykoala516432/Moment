@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 use tauri_plugin_opener::OpenerExt;
 
 #[cfg(target_os = "windows")]
@@ -69,8 +69,13 @@ fn resolve_clips_dir() -> PathBuf {
     dir
 }
 
-/// Validate that `path` resolves to an actual video file strictly inside `clips_dir`.
+/// Validate that `path` resolves to an actual regular video file (never a symlink/reparse point)
+/// strictly inside `clips_dir`.
 fn validate_clip_path(path: &str) -> Result<PathBuf, String> {
+    let link_meta = fs::symlink_metadata(path).map_err(|e| format!("Clip not found: {e}"))?;
+    if link_meta.file_type().is_symlink() {
+        return Err("Refusing to access symbolic link.".into());
+    }
     let clips_root = resolve_clips_dir();
     let canon_root = fs::canonicalize(&clips_root).unwrap_or(clips_root);
     let canon_target = fs::canonicalize(path).map_err(|e| format!("Clip not found: {e}"))?;
@@ -383,15 +388,19 @@ pub async fn prepare_clip_preview(path: String) -> ClipPreview {
     })
 }
 
-/// Safely delete a media file even if a reader (e.g. WebView2 media cache,
-/// Explorer preview, or Defender scan) momentarily holds a handle to it.
-///
-/// 1. Clears any read-only attribute.
-/// 2. Retries direct deletion over ~1 second for transient locks.
-/// 3. Falls back to renaming the file to a hidden `.moment_del_*.tmp` staging
-///    name in the same folder and deleting it in a background retry thread
-///    (with a startup sweep in `cleanup_orphan_caches`).
-pub fn force_delete_media_file(target: &Path) -> Result<(), String> {
+#[derive(Debug, Clone, Serialize)]
+pub struct BatchDeleteFailure {
+    pub path: String,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BatchDeleteResult {
+    pub deleted: Vec<String>,
+    pub failed: Vec<BatchDeleteFailure>,
+}
+
+fn clear_readonly_flag(target: &Path) {
     if let Ok(meta) = fs::metadata(target) {
         let mut perms = meta.permissions();
         if perms.readonly() {
@@ -399,15 +408,27 @@ pub fn force_delete_media_file(target: &Path) -> Result<(), String> {
             let _ = fs::set_permissions(target, perms);
         }
     }
+}
+
+/// Safely delete a media file even if a reader (e.g. WebView2 media cache,
+/// Explorer preview, or Defender scan) momentarily holds a handle to it.
+///
+/// 1. Clears any read-only attribute.
+/// 2. Retries direct deletion with short backoff for transient locks.
+/// 3. Falls back to renaming the file to a hidden `.moment_del_*.tmp` staging
+///    name in the same folder and deleting it in a background retry thread
+///    (with a startup sweep in `cleanup_orphan_caches`).
+pub fn force_delete_media_file(target: &Path) -> Result<(), String> {
+    clear_readonly_flag(target);
 
     let mut last_err = None;
-    for attempt in 0..10u64 {
+    for attempt in 0..8u64 {
         match fs::remove_file(target) {
             Ok(()) => return Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => {
                 last_err = Some(e);
-                std::thread::sleep(std::time::Duration::from_millis(50 + attempt * 20));
+                std::thread::sleep(std::time::Duration::from_millis(25 + attempt * 20));
             }
         }
     }
@@ -458,44 +479,56 @@ pub fn force_delete_media_file(target: &Path) -> Result<(), String> {
 }
 
 #[cfg(target_os = "windows")]
-fn move_file_to_recycle_bin(target: &Path) -> Result<(), String> {
+fn sh_recycle_batch(targets: &[&Path]) -> i32 {
     use windows::Win32::UI::Shell::{
         FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE,
         SHFileOperationW, SHFILEOPSTRUCTW,
     };
     use windows::core::PCWSTR;
 
-    let clean = target
-        .to_string_lossy()
-        .trim_start_matches(r"\\?\")
-        .to_string();
-    let wide: Vec<u16> = clean
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .chain(std::iter::once(0))
-        .collect();
+    let mut wide: Vec<u16> = Vec::new();
+    for target in targets {
+        clear_readonly_flag(target);
+        let clean = target
+            .to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .to_string();
+        wide.extend(clean.encode_utf16());
+        wide.push(0);
+    }
+    wide.push(0);
 
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd: Default::default(),
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(wide.as_ptr()),
+        pTo: PCWSTR::null(),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT).0 as u16,
+        fAnyOperationsAborted: Default::default(),
+        hNameMappings: std::ptr::null_mut(),
+        lpszProgressTitle: PCWSTR::null(),
+    };
+    let code = unsafe { SHFileOperationW(&mut op) };
+    if code == 0 && op.fAnyOperationsAborted.as_bool() {
+        1223 // ERROR_CANCELLED
+    } else {
+        code
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn move_file_to_recycle_bin(target: &Path) -> Result<(), String> {
     let mut last_code: i32 = 0;
-    for attempt in 0..10u64 {
+    for attempt in 0..8u64 {
         if !target.exists() {
             return Ok(());
         }
-        let mut op = SHFILEOPSTRUCTW {
-            hwnd: Default::default(),
-            wFunc: FO_DELETE,
-            pFrom: PCWSTR(wide.as_ptr()),
-            pTo: PCWSTR::null(),
-            fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT).0 as u16,
-            fAnyOperationsAborted: Default::default(),
-            hNameMappings: std::ptr::null_mut(),
-            lpszProgressTitle: PCWSTR::null(),
-        };
-        let code = unsafe { SHFileOperationW(&mut op) };
-        if code == 0 && !op.fAnyOperationsAborted.as_bool() {
+        let code = sh_recycle_batch(&[target]);
+        if code == 0 && !target.exists() {
             return Ok(());
         }
         last_code = code;
-        std::thread::sleep(std::time::Duration::from_millis(50 + attempt * 20));
+        std::thread::sleep(std::time::Duration::from_millis(25 + attempt * 20));
     }
     Err(format!(
         "Could not move file to Recycle Bin (Windows error 0x{last_code:X}). It may be locked by another program."
@@ -512,31 +545,197 @@ pub fn delete_media_file(target: &Path, use_recycle_bin: bool) -> Result<(), Str
     force_delete_media_file(target)
 }
 
-#[tauri::command]
-pub async fn delete_clip(path: String, use_recycle_bin: Option<bool>) -> Result<(), String> {
-    let recycle = use_recycle_bin.unwrap_or(true);
-    tauri::async_runtime::spawn_blocking(move || {
-        let canon_target = validate_clip_path(&path)?;
-        if let Some(stem) = canon_target.file_name() {
-            let s = stem.to_string_lossy().to_string();
-            let _ = fs::remove_file(thumbnails_dir().join(format!("{s}.jpg")));
-            let _ = fs::remove_file(thumbnails_dir().join(format!("{s}_960.jpg")));
-            if let Ok(entries) = fs::read_dir(audio_cache_dir()) {
-                let prefix = format!("{s}_track_");
-                for entry in entries.flatten() {
-                    if entry.file_name().to_string_lossy().starts_with(&prefix) {
-                        let _ = fs::remove_file(entry.path());
+/// Fast, verified batch deletion of validated `(original_path, canonical_path)` pairs.
+/// On Windows Recycle Bin mode, submits all files in a single `SHFileOperationW` shell call
+/// (~50ms even for 100+ files) and falls back per-file only for any item that remained locked.
+pub fn delete_media_files_batch(
+    items: &[(String, PathBuf)],
+    use_recycle_bin: bool,
+) -> BatchDeleteResult {
+    let mut deleted = Vec::with_capacity(items.len());
+    let mut failed = Vec::new();
+    if items.is_empty() {
+        return BatchDeleteResult { deleted, failed };
+    }
+
+    if use_recycle_bin {
+        #[cfg(target_os = "windows")]
+        {
+            let refs: Vec<&Path> = items.iter().map(|(_, p)| p.as_path()).collect();
+            let _ = sh_recycle_batch(&refs);
+
+            // Verify every file individually: fast-accept vanished items, retry only leftovers
+            let mut remaining = Vec::new();
+            for (orig, canon) in items {
+                if !canon.exists() {
+                    deleted.push(orig.clone());
+                } else {
+                    remaining.push((orig, canon));
+                }
+            }
+            for (orig, canon) in remaining {
+                match move_file_to_recycle_bin(canon) {
+                    Ok(()) => deleted.push(orig.clone()),
+                    Err(e) => failed.push(BatchDeleteFailure {
+                        path: orig.clone(),
+                        error: e,
+                    }),
+                }
+            }
+            return BatchDeleteResult { deleted, failed };
+        }
+    }
+
+    // Permanent delete: process in bounded parallel chunks for large batches
+    if items.len() >= 6 {
+        let workers = items.len().min(6);
+        let chunk_size = items.len().div_ceil(workers);
+        let results: Vec<Vec<Result<String, BatchDeleteFailure>>> = std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for chunk in items.chunks(chunk_size) {
+                handles.push(s.spawn(move || {
+                    let mut out = Vec::with_capacity(chunk.len());
+                    for (orig, canon) in chunk {
+                        match force_delete_media_file(canon) {
+                            Ok(()) => out.push(Ok(orig.clone())),
+                            Err(e) => out.push(Err(BatchDeleteFailure {
+                                path: orig.clone(),
+                                error: e,
+                            })),
+                        }
                     }
+                    out
+                }));
+            }
+            handles
+                .into_iter()
+                .filter_map(|h| h.join().ok())
+                .collect()
+        });
+        for chunk in results {
+            for r in chunk {
+                match r {
+                    Ok(p) => deleted.push(p),
+                    Err(f) => failed.push(f),
                 }
             }
         }
-        delete_media_file(&canon_target, recycle)
-            .map_err(|e| format!("Failed to delete clip: {e}"))?;
-        crate::library::prune_deleted_path(&path);
-        Ok(())
+    } else {
+        for (orig, canon) in items {
+            match force_delete_media_file(canon) {
+                Ok(()) => deleted.push(orig.clone()),
+                Err(e) => failed.push(BatchDeleteFailure {
+                    path: orig.clone(),
+                    error: e,
+                }),
+            }
+        }
+    }
+
+    BatchDeleteResult { deleted, failed }
+}
+
+fn cleanup_clip_caches_batch(stems: &[String]) {
+    if stems.is_empty() {
+        return;
+    }
+    let thumb_dir = thumbnails_dir();
+    for s in stems {
+        let _ = fs::remove_file(thumb_dir.join(format!("{s}.jpg")));
+        let _ = fs::remove_file(thumb_dir.join(format!("{s}_960.jpg")));
+    }
+    if let Ok(entries) = fs::read_dir(audio_cache_dir()) {
+        let prefixes: Vec<String> = stems.iter().map(|s| format!("{s}_track_")).collect();
+        for entry in entries.flatten() {
+            let fname = entry.file_name().to_string_lossy().to_string();
+            if prefixes.iter().any(|p| fname.starts_with(p)) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn delete_clips(
+    app: AppHandle,
+    paths: Vec<String>,
+    use_recycle_bin: Option<bool>,
+) -> Result<BatchDeleteResult, String> {
+    let recycle = use_recycle_bin.unwrap_or(true);
+    // Snapshot any active recording output so we never delete a file mid-write
+    let active_recording: Option<PathBuf> = app
+        .try_state::<crate::recorder::RecorderState>()
+        .and_then(|st| {
+            st.inner.lock().ok().and_then(|g| {
+                if g.mode == crate::recorder::RecorderMode::Recording {
+                    g.current_output
+                        .as_ref()
+                        .and_then(|p| fs::canonicalize(p).ok().or_else(|| Some(p.clone())))
+                } else {
+                    None
+                }
+            })
+        });
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut seen = std::collections::HashSet::<PathBuf>::new();
+        let mut valid: Vec<(String, PathBuf)> = Vec::with_capacity(paths.len());
+        let mut pre_failed: Vec<BatchDeleteFailure> = Vec::new();
+
+        for path in paths {
+            match validate_clip_path(&path) {
+                Ok(canon) => {
+                    if active_recording.as_ref().is_some_and(|a| a == &canon) {
+                        pre_failed.push(BatchDeleteFailure {
+                            path,
+                            error: "Cannot delete a file while it is actively being recorded.".into(),
+                        });
+                        continue;
+                    }
+                    if seen.insert(canon.clone()) {
+                        valid.push((path, canon));
+                    }
+                }
+                Err(e) => pre_failed.push(BatchDeleteFailure { path, error: e }),
+            }
+        }
+
+        let mut res = delete_media_files_batch(&valid, recycle);
+        res.failed.extend(pre_failed);
+
+        // Clean up thumbnails, audio caches, and library metadata for deleted clips in one pass
+        let deleted_set: std::collections::HashSet<&str> =
+            res.deleted.iter().map(|s| s.as_str()).collect();
+        let stems: Vec<String> = valid
+            .iter()
+            .filter(|(orig, _)| deleted_set.contains(orig.as_str()))
+            .filter_map(|(_, canon)| {
+                canon
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|s| s.to_string())
+            })
+            .collect();
+        cleanup_clip_caches_batch(&stems);
+        crate::library::prune_deleted_paths(&res.deleted);
+
+        Ok(res)
     })
     .await
-    .map_err(|e| format!("Delete clip task failed: {e}"))?
+    .map_err(|e| format!("Batch delete clips task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn delete_clip(
+    app: AppHandle,
+    path: String,
+    use_recycle_bin: Option<bool>,
+) -> Result<(), String> {
+    let res = delete_clips(app, vec![path], use_recycle_bin).await?;
+    if let Some(fail) = res.failed.into_iter().next() {
+        return Err(format!("Failed to delete clip: {}", fail.error));
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -902,24 +1101,153 @@ fn build_video_filter_complex(
     let prefix = blur_filter.map(|bf| format!("{bf},")).unwrap_or_default();
     match aspect_mode.unwrap_or("original") {
         "9:16_crop" => Some(format!(
-            "[0:v]{prefix}crop=trunc(min(iw\\,ih*9/16)/2)*2:trunc(min(ih\\,iw*16/9)/2)*2,scale=1080:1920,setsar=1[vout]"
+            "[0:v]{prefix}crop=trunc(min(iw\\,ih*9/16)/2)*2:trunc(min(ih\\,iw*16/9)/2)*2,scale=1080:1920:flags=fast_bilinear,setsar=1[vout]"
         )),
         "9:16_blur" => Some(format!(
-            "[0:v]{prefix}split=2[vbg][vfg];[vbg]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=24:4,setsar=1[vbgb];[vfg]scale=1080:1920:force_original_aspect_ratio=decrease,setsar=1[vfgf];[vbgb][vfgf]overlay=(W-w)/2:(H-h)/2[vout]"
+            "[0:v]{prefix}split=2[vbg][vfg];[vbg]scale=270:480:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=270:480,boxblur=6:2,scale=1080:1920:flags=fast_bilinear,setsar=1[vbgb];[vfg]scale=1080:1920:force_original_aspect_ratio=decrease:flags=fast_bilinear,setsar=1[vfgf];[vbgb][vfgf]overlay=(W-w)/2:(H-h)/2[vout]"
         )),
-        "9:16_stretch" => Some(format!("[0:v]{prefix}scale=1080:1920,setsar=1[vout]")),
+        "9:16_stretch" => Some(format!(
+            "[0:v]{prefix}scale=1080:1920:flags=fast_bilinear,setsar=1[vout]"
+        )),
         "1:1_crop" => Some(format!(
-            "[0:v]{prefix}crop=trunc(min(iw\\,ih)/2)*2:trunc(min(iw\\,ih)/2)*2,scale=1080:1080,setsar=1[vout]"
+            "[0:v]{prefix}crop=trunc(min(iw\\,ih)/2)*2:trunc(min(iw\\,ih)/2)*2,scale=1080:1080:flags=fast_bilinear,setsar=1[vout]"
         )),
         "1:1_blur" => Some(format!(
-            "[0:v]{prefix}split=2[vbg][vfg];[vbg]scale=1080:1080:force_original_aspect_ratio=increase,crop=1080:1080,boxblur=24:4,setsar=1[vbgb];[vfg]scale=1080:1080:force_original_aspect_ratio=decrease,setsar=1[vfgf];[vbgb][vfgf]overlay=(W-w)/2:(H-h)/2[vout]"
+            "[0:v]{prefix}split=2[vbg][vfg];[vbg]scale=270:270:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=270:270,boxblur=6:2,scale=1080:1080:flags=fast_bilinear,setsar=1[vbgb];[vfg]scale=1080:1080:force_original_aspect_ratio=decrease:flags=fast_bilinear,setsar=1[vfgf];[vbgb][vfgf]overlay=(W-w)/2:(H-h)/2[vout]"
         )),
-        "4:3_stretch" => Some(format!("[0:v]{prefix}scale=1440:1080,setsar=1[vout]")),
-        "16:9_stretch" => Some(format!("[0:v]{prefix}scale=1920:1080,setsar=1[vout]")),
+        "4:3_stretch" => Some(format!(
+            "[0:v]{prefix}scale=1440:1080:flags=fast_bilinear,setsar=1[vout]"
+        )),
+        "16:9_stretch" => Some(format!(
+            "[0:v]{prefix}scale=1920:1080:flags=fast_bilinear,setsar=1[vout]"
+        )),
         "21:9_crop" => Some(format!(
             "[0:v]{prefix}crop=trunc(min(iw\\,ih*21/9)/2)*2:trunc(min(ih\\,iw*9/21)/2)*2,setsar=1[vout]"
         )),
         _ => blur_filter.map(|bf| format!("[0:v]{bf}[vout]")),
+    }
+}
+
+/// Detect and cache the fastest working GPU H.264 encoder available in FFmpeg so aspect crops
+/// and motion-blur exports run on hardware (~5-15x faster than CPU libx264).
+fn detect_fast_hw_h264_encoder(ffmpeg: &Path) -> Option<&'static str> {
+    use std::sync::OnceLock;
+    static CACHED: OnceLock<Option<&'static str>> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        const CANDIDATES: &[&str] = &["h264_nvenc", "h264_amf", "h264_qsv", "h264_mf"];
+        let mut list_cmd = Command::new(ffmpeg);
+        list_cmd.args(["-hide_banner", "-encoders"]);
+        #[cfg(target_os = "windows")]
+        list_cmd.creation_flags(CREATE_NO_WINDOW);
+        let listed = list_cmd
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+
+        for &enc in CANDIDATES {
+            if !listed.contains(enc) {
+                continue;
+            }
+            let mut probe = Command::new(ffmpeg);
+            probe.args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=256x256:r=30:d=0.05",
+                "-frames:v",
+                "1",
+                "-c:v",
+                enc,
+                "-f",
+                "null",
+                "-",
+            ]);
+            #[cfg(target_os = "windows")]
+            probe.creation_flags(CREATE_NO_WINDOW);
+            if probe.output().map(|o| o.status.success()).unwrap_or(false) {
+                return Some(enc);
+            }
+        }
+        None
+    })
+}
+
+fn push_video_encode_args(args: &mut Vec<String>, hw_encoder: Option<&str>) {
+    match hw_encoder {
+        Some("h264_nvenc") => {
+            args.extend([
+                "-c:v".to_string(),
+                "h264_nvenc".to_string(),
+                "-preset".to_string(),
+                "p2".to_string(),
+                "-rc".to_string(),
+                "vbr".to_string(),
+                "-cq".to_string(),
+                "19".to_string(),
+                "-b:v".to_string(),
+                "0".to_string(),
+                "-pix_fmt".to_string(),
+                "yuv420p".to_string(),
+            ]);
+        }
+        Some("h264_amf") => {
+            args.extend([
+                "-c:v".to_string(),
+                "h264_amf".to_string(),
+                "-quality".to_string(),
+                "speed".to_string(),
+                "-rc".to_string(),
+                "cqp".to_string(),
+                "-qp_i".to_string(),
+                "19".to_string(),
+                "-qp_p".to_string(),
+                "19".to_string(),
+                "-pix_fmt".to_string(),
+                "yuv420p".to_string(),
+            ]);
+        }
+        Some("h264_qsv") => {
+            args.extend([
+                "-c:v".to_string(),
+                "h264_qsv".to_string(),
+                "-preset".to_string(),
+                "veryfast".to_string(),
+                "-global_quality".to_string(),
+                "19".to_string(),
+                "-pix_fmt".to_string(),
+                "yuv420p".to_string(),
+            ]);
+        }
+        Some("h264_mf") => {
+            args.extend([
+                "-c:v".to_string(),
+                "h264_mf".to_string(),
+                "-rate_control".to_string(),
+                "quality".to_string(),
+                "-quality".to_string(),
+                "85".to_string(),
+                "-pix_fmt".to_string(),
+                "yuv420p".to_string(),
+            ]);
+        }
+        _ => {
+            args.extend([
+                "-c:v".to_string(),
+                "libx264".to_string(),
+                "-preset".to_string(),
+                "ultrafast".to_string(),
+                "-crf".to_string(),
+                "19".to_string(),
+                "-threads".to_string(),
+                "0".to_string(),
+                "-pix_fmt".to_string(),
+                "yuv420p".to_string(),
+            ]);
+        }
     }
 }
 
@@ -959,6 +1287,10 @@ fn trim_clip_sync(
 ) -> Result<String, String> {
     if !start_seconds.is_finite() || !end_seconds.is_finite() || end_seconds <= start_seconds + 0.1 {
         return Err("Invalid trim range.".into());
+    }
+
+    if !replace {
+        crate::config::check_clips_storage_limit()?;
     }
 
     let clips_root = resolve_clips_dir();
@@ -1016,139 +1348,158 @@ fn trim_clip_sync(
     let rebuild_all_audio =
         has_audio_edits && audio_titles.len() > 1 && audio_titles[0] == "All Audio";
 
-    let mut args = vec!["-y".to_string()];
-    if is_trimmed {
-        args.extend([
-            "-ss".to_string(),
-            format!("{start_seconds:.3}"),
-            "-i".to_string(),
-            canon_target.to_string_lossy().to_string(),
-            "-t".to_string(),
-            format!("{duration:.3}"),
-        ]);
+    let needs_video_reencode = video_fc.is_some();
+    let hw_encoder = if needs_video_reencode {
+        detect_fast_hw_h264_encoder(&ffmpeg)
     } else {
-        args.extend([
-            "-i".to_string(),
-            canon_target.to_string_lossy().to_string(),
-        ]);
-    }
+        None
+    };
 
-    if video_fc.is_some() || rebuild_all_audio {
-        let mut filter_parts: Vec<String> = Vec::new();
-        let video_map = if let Some(ref vfc) = video_fc {
-            filter_parts.push(vfc.clone());
-            "[vout]".to_string()
+    let build_args = |use_hw: bool| -> Vec<String> {
+        let mut args = vec!["-y".to_string()];
+        if use_hw && needs_video_reencode {
+            args.extend(["-hwaccel".to_string(), "auto".to_string()]);
+        }
+        if is_trimmed {
+            args.extend([
+                "-ss".to_string(),
+                format!("{start_seconds:.3}"),
+                "-i".to_string(),
+                canon_target.to_string_lossy().to_string(),
+                "-t".to_string(),
+                format!("{duration:.3}"),
+            ]);
         } else {
-            "0:v?".to_string()
-        };
+            args.extend([
+                "-i".to_string(),
+                canon_target.to_string_lossy().to_string(),
+            ]);
+        }
 
-        if rebuild_all_audio {
-            let track_count = audio_titles.len() - 1;
-            for idx in 1..audio_titles.len() {
-                let vol = mix_list
-                    .iter()
-                    .find(|m| m.index == idx)
-                    .map(|m| m.volume.clamp(0.0, 2.0))
-                    .unwrap_or(1.0);
-                filter_parts.push(format!(
-                    "[0:a:{idx}]volume={vol:.3},asplit=2[a{idx}_mix][a{idx}_out]"
-                ));
-            }
-            if track_count > 1 {
-                let mix_inputs: String = (1..audio_titles.len())
-                    .map(|idx| format!("[a{idx}_mix]"))
-                    .collect();
-                filter_parts.push(format!(
-                    "{mix_inputs}amix=inputs={track_count}:duration=longest:normalize=0[amix]"
-                ));
+        if video_fc.is_some() || rebuild_all_audio {
+            let mut filter_parts: Vec<String> = Vec::new();
+            let video_map = if let Some(ref vfc) = video_fc {
+                filter_parts.push(vfc.clone());
+                "[vout]".to_string()
             } else {
-                filter_parts.push("[a1_mix]anull[amix]".to_string());
-            }
-        }
+                "0:v?".to_string()
+            };
 
-        args.extend(["-filter_complex".to_string(), filter_parts.join(";")]);
-        args.extend(["-map".to_string(), video_map]);
-        if rebuild_all_audio {
-            args.extend(["-map".to_string(), "[amix]".to_string()]);
-            for idx in 1..audio_titles.len() {
-                args.extend(["-map".to_string(), format!("[a{idx}_out]")]);
+            if rebuild_all_audio {
+                let track_count = audio_titles.len() - 1;
+                for idx in 1..audio_titles.len() {
+                    let vol = mix_list
+                        .iter()
+                        .find(|m| m.index == idx)
+                        .map(|m| m.volume.clamp(0.0, 2.0))
+                        .unwrap_or(1.0);
+                    filter_parts.push(format!(
+                        "[0:a:{idx}]volume={vol:.3},asplit=2[a{idx}_mix][a{idx}_out]"
+                    ));
+                }
+                if track_count > 1 {
+                    let mix_inputs: String = (1..audio_titles.len())
+                        .map(|idx| format!("[a{idx}_mix]"))
+                        .collect();
+                    filter_parts.push(format!(
+                        "{mix_inputs}amix=inputs={track_count}:duration=longest:normalize=0[amix]"
+                    ));
+                } else {
+                    filter_parts.push("[a1_mix]anull[amix]".to_string());
+                }
+            }
+
+            args.extend(["-filter_complex".to_string(), filter_parts.join(";")]);
+            args.extend(["-map".to_string(), video_map]);
+            if rebuild_all_audio {
+                args.extend(["-map".to_string(), "[amix]".to_string()]);
+                for idx in 1..audio_titles.len() {
+                    args.extend(["-map".to_string(), format!("[a{idx}_out]")]);
+                }
+            } else {
+                args.extend(["-map".to_string(), "0:a?".to_string()]);
             }
         } else {
-            args.extend(["-map".to_string(), "0:a?".to_string()]);
+            args.extend(["-map".to_string(), "0".to_string()]);
         }
-    } else {
-        args.extend(["-map".to_string(), "0".to_string()]);
-    }
 
-    if video_fc.is_none() && !is_trimmed {
-        args.extend(["-c:v".to_string(), "copy".to_string()]);
-    } else {
-        args.extend([
-            "-c:v".to_string(),
-            "libx264".to_string(),
-            "-preset".to_string(),
-            "ultrafast".to_string(),
-            "-crf".to_string(),
-            "18".to_string(),
-            "-pix_fmt".to_string(),
-            "yuv420p".to_string(),
-        ]);
-    }
+        if !needs_video_reencode {
+            // Instant lossless stream copy for plain trims / audio-only edits (~0.1-0.3s!)
+            args.extend(["-c:v".to_string(), "copy".to_string()]);
+        } else {
+            push_video_encode_args(&mut args, if use_hw { hw_encoder } else { None });
+        }
 
-    if has_audio_edits {
-        if !rebuild_all_audio {
-            for edit in &mix_list {
-                let vol = edit.volume.clamp(0.0, 2.0);
-                args.extend([
-                    format!("-filter:a:{}", edit.index),
-                    format!("volume={vol:.3}"),
-                ]);
+        if has_audio_edits {
+            if !rebuild_all_audio {
+                for edit in &mix_list {
+                    let vol = edit.volume.clamp(0.0, 2.0);
+                    args.extend([
+                        format!("-filter:a:{}", edit.index),
+                        format!("volume={vol:.3}"),
+                    ]);
+                }
             }
-        }
-        args.extend([
-            "-c:a".to_string(),
-            "aac".to_string(),
-            "-ar".to_string(),
-            "48000".to_string(),
-            "-ac".to_string(),
-            "2".to_string(),
-            "-b:a".to_string(),
-            "192k".to_string(),
-        ]);
-        if rebuild_all_audio {
-            for (idx, label) in audio_titles.iter().enumerate() {
-                args.extend([
-                    format!("-disposition:a:{idx}"),
-                    if idx == 0 {
-                        "default".to_string()
-                    } else {
-                        "0".to_string()
-                    },
-                    format!("-metadata:s:a:{idx}"),
-                    format!("title={label}"),
-                    format!("-metadata:s:a:{idx}"),
-                    format!("handler_name={label}"),
-                ]);
+            args.extend([
+                "-c:a".to_string(),
+                "aac".to_string(),
+                "-ar".to_string(),
+                "48000".to_string(),
+                "-ac".to_string(),
+                "2".to_string(),
+                "-b:a".to_string(),
+                "192k".to_string(),
+            ]);
+            if rebuild_all_audio {
+                for (idx, label) in audio_titles.iter().enumerate() {
+                    args.extend([
+                        format!("-disposition:a:{idx}"),
+                        if idx == 0 {
+                            "default".to_string()
+                        } else {
+                            "0".to_string()
+                        },
+                        format!("-metadata:s:a:{idx}"),
+                        format!("title={label}"),
+                        format!("-metadata:s:a:{idx}"),
+                        format!("handler_name={label}"),
+                    ]);
+                }
             }
+        } else {
+            args.extend(["-c:a".to_string(), "copy".to_string()]);
         }
-    } else {
-        args.extend(["-c:a".to_string(), "copy".to_string()]);
+
+        if is_trimmed && !needs_video_reencode {
+            args.extend([
+                "-avoid_negative_ts".to_string(),
+                "make_zero".to_string(),
+            ]);
+        }
+
+        args.extend([
+            "-movflags".to_string(),
+            "+faststart+use_metadata_tags".to_string(),
+            write_path.to_string_lossy().to_string(),
+        ]);
+        args
+    };
+
+    let run_ffmpeg = |args: &[String]| -> Result<std::process::Output, String> {
+        let mut cmd = Command::new(&ffmpeg);
+        cmd.args(args);
+        #[cfg(target_os = "windows")]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.output()
+            .map_err(|e| format!("Failed to run FFmpeg trim: {e}"))
+    };
+
+    let mut out = run_ffmpeg(&build_args(hw_encoder.is_some()))?;
+    // If GPU hwaccel/encoder rejects an unusual clip, transparently fall back to fast CPU libx264.
+    if !out.status.success() && needs_video_reencode && hw_encoder.is_some() {
+        let _ = fs::remove_file(&write_path);
+        out = run_ffmpeg(&build_args(false))?;
     }
-
-    args.extend([
-        "-movflags".to_string(),
-        "+faststart+use_metadata_tags".to_string(),
-        write_path.to_string_lossy().to_string(),
-    ]);
-
-    let mut cmd = Command::new(&ffmpeg);
-    cmd.args(&args);
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-
-    let out = cmd
-        .output()
-        .map_err(|e| format!("Failed to run FFmpeg trim: {e}"))?;
     if !out.status.success() {
         let _ = fs::remove_file(&write_path);
         let err = String::from_utf8_lossy(&out.stderr);

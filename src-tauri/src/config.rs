@@ -98,6 +98,14 @@ pub struct AppConfig {
     pub telemetry_enabled: bool,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
+    #[serde(default)]
+    pub storage_sense_clips_enabled: bool,
+    #[serde(default = "default_storage_sense_clips_max_gb")]
+    pub storage_sense_clips_max_gb: u32,
+    #[serde(default)]
+    pub storage_sense_screenshots_enabled: bool,
+    #[serde(default = "default_storage_sense_screenshots_max_mb")]
+    pub storage_sense_screenshots_max_mb: u32,
 }
 
 fn default_clip_shortcut() -> String {
@@ -160,6 +168,14 @@ fn default_screenshot_highlight_style() -> String {
     "accent_rounded".to_string()
 }
 
+fn default_storage_sense_clips_max_gb() -> u32 {
+    10
+}
+
+fn default_storage_sense_screenshots_max_mb() -> u32 {
+    1000
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
@@ -191,8 +207,119 @@ impl Default for AppConfig {
             screenshot_name_format: default_screenshot_name_format(),
             telemetry_enabled: true,
             auto_check_updates: true,
+            storage_sense_clips_enabled: false,
+            storage_sense_clips_max_gb: default_storage_sense_clips_max_gb(),
+            storage_sense_screenshots_enabled: false,
+            storage_sense_screenshots_max_mb: default_storage_sense_screenshots_max_mb(),
         }
     }
+}
+
+pub const STORAGE_LIMIT_ERR_PREFIX: &str = "Storage limit reached: ";
+
+pub fn format_bytes_human(bytes: u64) -> String {
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    if bytes as f64 >= GB {
+        format!("{:.2} GB", bytes as f64 / GB)
+    } else if bytes as f64 >= MB {
+        format!("{:.1} MB", bytes as f64 / MB)
+    } else {
+        format!("{} KB", (bytes / 1024).max(if bytes > 0 { 1 } else { 0 }))
+    }
+}
+
+pub fn format_mb_human(mb: u32) -> String {
+    if mb >= 1000 {
+        let gb = mb as f64 / 1000.0;
+        if (gb - gb.round()).abs() < 0.01 {
+            format!("{} GB", gb.round() as u32)
+        } else {
+            format!("{gb:.1} GB")
+        }
+    } else {
+        format!("{mb} MB")
+    }
+}
+
+fn sum_media_files_in_dir(dir: &std::path::Path, exts: &[&str]) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if exts.iter().any(|e| *e == ext) {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    total
+}
+
+pub fn compute_clips_storage_bytes() -> u64 {
+    const VIDEO_EXTS: &[&str] = &["mp4", "mkv", "mov", "webm"];
+    let cfg = load_config();
+    let dir = cfg
+        .clips_dir
+        .as_ref()
+        .map(PathBuf::from)
+        .unwrap_or_else(default_clips_dir);
+    let root_bytes = sum_media_files_in_dir(&dir, VIDEO_EXTS);
+    let edits_bytes = sum_media_files_in_dir(&dir.join("Edits"), VIDEO_EXTS);
+    root_bytes.saturating_add(edits_bytes)
+}
+
+pub fn compute_screenshots_storage_bytes() -> u64 {
+    const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp"];
+    let dir = crate::screenshots::screenshots_dir();
+    sum_media_files_in_dir(&dir, IMAGE_EXTS)
+}
+
+pub fn check_clips_storage_limit() -> Result<(), String> {
+    let cfg = load_config();
+    if !cfg.storage_sense_clips_enabled {
+        return Ok(());
+    }
+    let max_gb = cfg.storage_sense_clips_max_gb.clamp(1, 250);
+    let max_bytes = (max_gb as u64) * 1024 * 1024 * 1024;
+    let used_bytes = compute_clips_storage_bytes();
+    if used_bytes >= max_bytes {
+        return Err(format!(
+            "{STORAGE_LIMIT_ERR_PREFIX}Clips storage is full ({} / {} GB). Delete old clips or raise the limit in Settings → Storage.",
+            format_bytes_human(used_bytes),
+            max_gb
+        ));
+    }
+    Ok(())
+}
+
+pub fn check_screenshots_storage_limit() -> Result<(), String> {
+    let cfg = load_config();
+    if !cfg.storage_sense_screenshots_enabled {
+        return Ok(());
+    }
+    let max_mb = cfg.storage_sense_screenshots_max_mb.clamp(100, 10000);
+    let max_bytes = (max_mb as u64) * 1024 * 1024;
+    let used_bytes = compute_screenshots_storage_bytes();
+    if used_bytes >= max_bytes {
+        return Err(format!(
+            "{STORAGE_LIMIT_ERR_PREFIX}Screenshots storage is full ({} / {}). Delete old screenshots or raise the limit in Settings → Storage.",
+            format_bytes_human(used_bytes),
+            format_mb_human(max_mb)
+        ));
+    }
+    Ok(())
 }
 
 pub fn unique_formatted_path(

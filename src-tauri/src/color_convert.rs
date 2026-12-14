@@ -581,7 +581,7 @@ impl GpuNv12Converter {
             Some(i) => i,
             None => {
                 let target = self.make_target(gpu)?;
-                if self.pool.len() < 16 {
+                if self.pool.len() < 24 {
                     self.pool.push(target);
                     self.pool.len() - 1
                 } else {

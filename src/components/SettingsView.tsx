@@ -65,6 +65,18 @@ interface SettingsViewProps {
     recordingFormat: string,
     screenshotFormat: string
   ) => void;
+  storageSenseClipsEnabled: boolean;
+  storageSenseClipsMaxGb: number;
+  storageSenseClipsUsedBytes: number;
+  storageSenseScreenshotsEnabled: boolean;
+  storageSenseScreenshotsMaxMb: number;
+  storageSenseScreenshotsUsedBytes: number;
+  onChangeStorageSense: (
+    clipsEnabled: boolean,
+    clipsMaxGb: number,
+    screenshotsEnabled: boolean,
+    screenshotsMaxMb: number
+  ) => void;
   onContinue: () => void;
   isRecording: boolean;
   selectedEncoder: string;
@@ -136,6 +148,12 @@ interface SettingsViewProps {
   onPickCustomSound: () => void;
   theme: string;
   onChangeTheme: (theme: string) => void;
+  wallpaperSwatch: { bg: string; accent: string } | null;
+  onRescanWallpaper: () => Promise<void>;
+  reducedMotion: boolean;
+  onToggleReducedMotion: (enabled: boolean) => void;
+  uiZoom: number;
+  onChangeUiZoom: (zoom: number) => void;
   onShowSetup: () => void;
   onRestartRecorder: () => Promise<void>;
   onResetSettings: () => Promise<void>;
@@ -216,6 +234,13 @@ export const SettingsView = memo(function SettingsView({
   recordingNameFormat,
   screenshotNameFormat,
   onChangeNameFormats,
+  storageSenseClipsEnabled,
+  storageSenseClipsMaxGb,
+  storageSenseClipsUsedBytes,
+  storageSenseScreenshotsEnabled,
+  storageSenseScreenshotsMaxMb,
+  storageSenseScreenshotsUsedBytes,
+  onChangeStorageSense,
   onContinue,
   isRecording,
   selectedEncoder,
@@ -278,6 +303,12 @@ export const SettingsView = memo(function SettingsView({
   onPickCustomSound,
   theme,
   onChangeTheme,
+  wallpaperSwatch,
+  onRescanWallpaper,
+  reducedMotion,
+  onToggleReducedMotion,
+  uiZoom,
+  onChangeUiZoom,
   onShowSetup,
   onRestartRecorder,
   onResetSettings,
@@ -302,6 +333,7 @@ export const SettingsView = memo(function SettingsView({
   const [confirmUninstall, setConfirmUninstall] = useState(false);
   const [uninstalling, setUninstalling] = useState(false);
   const [uninstallError, setUninstallError] = useState<string | null>(null);
+  const [rescanningWallpaper, setRescanningWallpaper] = useState(false);
   const [restartingRecorder, setRestartingRecorder] = useState(false);
   const [appInfo, setAppInfo] = useState<{
     name: string;
@@ -1345,6 +1377,195 @@ export const SettingsView = memo(function SettingsView({
               }}
             />
           </div>
+
+          {(() => {
+            const formatUsed = (bytes: number) => {
+              const gb = 1024 * 1024 * 1024;
+              const mb = 1024 * 1024;
+              if (bytes >= gb) return `${(bytes / gb).toFixed(2)} GB`;
+              if (bytes >= mb) return `${(bytes / mb).toFixed(1)} MB`;
+              return `${Math.max(bytes > 0 ? 1 : 0, Math.floor(bytes / 1024))} KB`;
+            };
+            const formatMbLimit = (mb: number) =>
+              mb >= 1000
+                ? `${mb % 1000 === 0 ? (mb / 1000).toFixed(0) : (mb / 1000).toFixed(1)} GB`
+                : `${mb} MB`;
+
+            const clipsMaxBytes = Math.max(1, storageSenseClipsMaxGb) * 1024 * 1024 * 1024;
+            const clipsPct = Math.min(100, (storageSenseClipsUsedBytes / clipsMaxBytes) * 100);
+            const clipsFull = storageSenseClipsEnabled && storageSenseClipsUsedBytes >= clipsMaxBytes;
+            const clipsWarn = storageSenseClipsEnabled && !clipsFull && clipsPct >= 85;
+
+            const shotsMaxBytes = Math.max(100, storageSenseScreenshotsMaxMb) * 1024 * 1024;
+            const shotsPct = Math.min(100, (storageSenseScreenshotsUsedBytes / shotsMaxBytes) * 100);
+            const shotsFull =
+              storageSenseScreenshotsEnabled && storageSenseScreenshotsUsedBytes >= shotsMaxBytes;
+            const shotsWarn = storageSenseScreenshotsEnabled && !shotsFull && shotsPct >= 85;
+
+            return (
+              <>
+                <div className="storage-sense-block">
+                  <div className="storage-sense-header">
+                    <div>
+                      <div className="keybind-name">Clips Storage Sense</div>
+                      <div className="keybind-desc">
+                        Warn and prevent saving new clips or recordings once clips storage hits the cap
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={storageSenseClipsEnabled}
+                      className={`toggle-switch ${storageSenseClipsEnabled ? "is-on" : ""}`}
+                      onClick={() =>
+                        onChangeStorageSense(
+                          !storageSenseClipsEnabled,
+                          storageSenseClipsMaxGb,
+                          storageSenseScreenshotsEnabled,
+                          storageSenseScreenshotsMaxMb
+                        )
+                      }
+                    >
+                      <span className="toggle-thumb" />
+                    </button>
+                  </div>
+                  <div
+                    className={`storage-sense-slider-row ${
+                      !storageSenseClipsEnabled ? "is-disabled" : ""
+                    }`}
+                  >
+                    <div className="storage-sense-meter">
+                      <div
+                        className={`storage-sense-meter-labels ${
+                          clipsFull ? "is-full" : clipsWarn ? "is-warn" : ""
+                        }`}
+                      >
+                        <span>
+                          Used: <strong>{formatUsed(storageSenseClipsUsedBytes)}</strong> /{" "}
+                          {storageSenseClipsMaxGb} GB
+                        </span>
+                        {clipsFull && <strong>Limit reached</strong>}
+                      </div>
+                      <div className="storage-sense-bar">
+                        <div
+                          className={`storage-sense-bar-fill ${
+                            clipsFull ? "is-full" : clipsWarn ? "is-warn" : ""
+                          }`}
+                          style={{ width: `${clipsPct.toFixed(1)}%` }}
+                        />
+                      </div>
+                    </div>
+                    <div className="duration-slider-control">
+                      <div className="custom-select-control">
+                        <div className="duration-slider-pill">
+                          <input
+                            type="range"
+                            min={1}
+                            max={250}
+                            step={1}
+                            value={storageSenseClipsMaxGb}
+                            disabled={!storageSenseClipsEnabled}
+                            className="duration-slider"
+                            onChange={(e) =>
+                              onChangeStorageSense(
+                                storageSenseClipsEnabled,
+                                Number(e.target.value),
+                                storageSenseScreenshotsEnabled,
+                                storageSenseScreenshotsMaxMb
+                              )
+                            }
+                          />
+                          <span className="duration-slider-value">
+                            {storageSenseClipsMaxGb} GB
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="storage-sense-block">
+                  <div className="storage-sense-header">
+                    <div>
+                      <div className="keybind-name">Screenshots Storage Sense</div>
+                      <div className="keybind-desc">
+                        Warn and prevent saving new screenshots once screenshots storage hits the cap
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={storageSenseScreenshotsEnabled}
+                      className={`toggle-switch ${storageSenseScreenshotsEnabled ? "is-on" : ""}`}
+                      onClick={() =>
+                        onChangeStorageSense(
+                          storageSenseClipsEnabled,
+                          storageSenseClipsMaxGb,
+                          !storageSenseScreenshotsEnabled,
+                          storageSenseScreenshotsMaxMb
+                        )
+                      }
+                    >
+                      <span className="toggle-thumb" />
+                    </button>
+                  </div>
+                  <div
+                    className={`storage-sense-slider-row ${
+                      !storageSenseScreenshotsEnabled ? "is-disabled" : ""
+                    }`}
+                  >
+                    <div className="storage-sense-meter">
+                      <div
+                        className={`storage-sense-meter-labels ${
+                          shotsFull ? "is-full" : shotsWarn ? "is-warn" : ""
+                        }`}
+                      >
+                        <span>
+                          Used: <strong>{formatUsed(storageSenseScreenshotsUsedBytes)}</strong> /{" "}
+                          {formatMbLimit(storageSenseScreenshotsMaxMb)}
+                        </span>
+                        {shotsFull && <strong>Limit reached</strong>}
+                      </div>
+                      <div className="storage-sense-bar">
+                        <div
+                          className={`storage-sense-bar-fill ${
+                            shotsFull ? "is-full" : shotsWarn ? "is-warn" : ""
+                          }`}
+                          style={{ width: `${shotsPct.toFixed(1)}%` }}
+                        />
+                      </div>
+                    </div>
+                    <div className="duration-slider-control">
+                      <div className="custom-select-control">
+                        <div className="duration-slider-pill">
+                          <input
+                            type="range"
+                            min={100}
+                            max={10000}
+                            step={100}
+                            value={storageSenseScreenshotsMaxMb}
+                            disabled={!storageSenseScreenshotsEnabled}
+                            className="duration-slider"
+                            onChange={(e) =>
+                              onChangeStorageSense(
+                                storageSenseClipsEnabled,
+                                storageSenseClipsMaxGb,
+                                storageSenseScreenshotsEnabled,
+                                Number(e.target.value)
+                              )
+                            }
+                          />
+                          <span className="duration-slider-value">
+                            {formatMbLimit(storageSenseScreenshotsMaxMb)}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </>
+            );
+          })()}
         </div>
       </section>
 
@@ -1572,6 +1793,24 @@ export const SettingsView = memo(function SettingsView({
           <span>Appearance &amp; Theme</span>
         </div>
         <div className="theme-grid">
+          <button
+            type="button"
+            className={`theme-card ${theme === "wallpaper" ? "is-active" : ""}`}
+            onClick={() => onChangeTheme("wallpaper")}
+            title="Match colors from your Windows desktop background"
+          >
+            <span
+              className="theme-swatch"
+              style={{ background: wallpaperSwatch?.bg ?? "#1c2331" }}
+            >
+              <span
+                className="theme-swatch-dot"
+                style={{ background: wallpaperSwatch?.accent ?? "#7aa2f7" }}
+              />
+            </span>
+            <span>Match Desktop</span>
+            {theme === "wallpaper" && <Check size={14} className="theme-card-check" />}
+          </button>
           {THEME_OPTIONS.map((t) => {
             const active = theme === t.id;
             return (
@@ -1592,6 +1831,90 @@ export const SettingsView = memo(function SettingsView({
               </button>
             );
           })}
+        </div>
+
+        <div className="keybinds-list theme-custom-list">
+          {theme === "wallpaper" && (
+            <div className="keybind-row">
+              <div>
+                <div className="keybind-name">Match Desktop Background</div>
+                <div className="keybind-desc">
+                  Colors automatically adapt to your current Windows wallpaper (light or dark)
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={rescanningWallpaper}
+                onClick={async () => {
+                  setRescanningWallpaper(true);
+                  try {
+                    await onRescanWallpaper();
+                  } finally {
+                    setRescanningWallpaper(false);
+                  }
+                }}
+              >
+                <RefreshCw size={12} className={rescanningWallpaper ? "spin" : ""} /> Rescan Wallpaper
+              </button>
+            </div>
+          )}
+
+          <div className="keybind-row">
+            <div>
+              <div className="keybind-name">UI Scale</div>
+              <div className="keybind-desc">
+                Resize interface text and controls (also adjustable with Ctrl+ / Ctrl-)
+              </div>
+            </div>
+            <div className="sound-controls">
+              {Math.round(uiZoom * 100) !== 100 && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => onChangeUiZoom(1)}
+                >
+                  Reset
+                </button>
+              )}
+              <div className="duration-slider-control">
+                <div className="custom-select-control">
+                  <div className="duration-slider-pill">
+                    <input
+                      type="range"
+                      min={75}
+                      max={135}
+                      step={5}
+                      value={Math.round(uiZoom * 100)}
+                      className="duration-slider"
+                      onChange={(e) => onChangeUiZoom(Number(e.target.value) / 100)}
+                    />
+                    <span className="duration-slider-value">
+                      {Math.round(uiZoom * 100)}%
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="keybind-row">
+            <div>
+              <div className="keybind-name">Reduce Animations</div>
+              <div className="keybind-desc">
+                Disable UI transitions and motion effects for instant snapping
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={reducedMotion}
+              className={`toggle-switch ${reducedMotion ? "is-on" : ""}`}
+              onClick={() => onToggleReducedMotion(!reducedMotion)}
+            >
+              <span className="toggle-thumb" />
+            </button>
+          </div>
         </div>
       </section>
 

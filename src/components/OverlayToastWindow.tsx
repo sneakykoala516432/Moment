@@ -15,13 +15,45 @@ export function OverlayToastWindow() {
   const [toast, setToast] = useState<OverlayPayload | null>(null);
   const [exiting, setExiting] = useState(false);
   const latestSeqRef = useRef<number | null>(null);
+  const cardRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     const applyTheme = (t: string) => {
-      if (t === "default") {
-        delete document.documentElement.dataset.theme;
+      const root = document.documentElement;
+      const wpVars = [
+        "--bg", "--surface", "--surface-2", "--border", "--border-strong",
+        "--text", "--text-secondary", "--muted", "--accent", "--accent-hover", "--accent-fg",
+      ];
+      if (t === "wallpaper") {
+        delete root.dataset.theme;
+        try {
+          const raw = localStorage.getItem("moment_wallpaper_palette");
+          if (raw) {
+            const p = JSON.parse(raw);
+            root.style.colorScheme = p.color_scheme === "light" ? "light" : "dark";
+            root.style.setProperty("--bg", p.bg);
+            root.style.setProperty("--surface", p.surface);
+            root.style.setProperty("--surface-2", p.surface_2);
+            root.style.setProperty("--border", p.border);
+            root.style.setProperty("--border-strong", p.border_strong);
+            root.style.setProperty("--text", p.text);
+            root.style.setProperty("--text-secondary", p.text_secondary);
+            root.style.setProperty("--muted", p.muted);
+            root.style.setProperty("--accent", p.accent);
+            root.style.setProperty("--accent-hover", p.accent_hover);
+            root.style.setProperty("--accent-fg", p.accent_fg);
+            return;
+          }
+        } catch {
+          // ignore
+        }
+      }
+      root.style.removeProperty("color-scheme");
+      wpVars.forEach((v) => root.style.removeProperty(v));
+      if (t === "default" || t === "wallpaper") {
+        delete root.dataset.theme;
       } else {
-        document.documentElement.dataset.theme = t;
+        root.dataset.theme = t;
       }
     };
     const syncTheme = () => {
@@ -82,15 +114,35 @@ export function OverlayToastWindow() {
     };
   }, []);
 
+  useEffect(() => {
+    const el = cardRef.current;
+    if (!toast || !el) return;
+
+    const syncHeight = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.height > 0) {
+        invoke("resize_overlay_window", {
+          height: Math.ceil(rect.height + 12),
+        }).catch(() => {});
+      }
+    };
+
+    syncHeight();
+    const ro = new ResizeObserver(syncHeight);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [toast]);
+
   if (!toast) return null;
 
   return (
     <div className="overlay-toast-root">
       <div
+        ref={cardRef}
         key={toast.seq}
         className={`toast-card overlay-toast-card ${
-          exiting ? "overlay-exit" : "overlay-enter"
-        }`}
+          toast.variant === "error" ? "toast-error" : ""
+        } ${exiting ? "overlay-exit" : "overlay-enter"}`}
       >
         <div className="toast-row">
           <div className="toast-icon">

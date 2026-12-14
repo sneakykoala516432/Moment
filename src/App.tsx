@@ -58,13 +58,6 @@ const DEFAULT_STATUS: RecorderStatus = {
   last_error: null,
 };
 
-function formatBufferDuration(secs: number): string {
-  if (secs < 60) return `${secs}s`;
-  const m = Math.floor(secs / 60);
-  const s = secs % 60;
-  return s === 0 ? `${m}m` : `${m}m ${s}s`;
-}
-
 function renderInlineMarkdown(text: string): React.ReactNode[] {
   const parts: React.ReactNode[] = [];
   const tokenRe = /(\*\*[^*]+\*\*|`[^`]+`)/g;
@@ -230,15 +223,143 @@ export function App() {
   const [theme, setTheme] = useState<string>(() => {
     return localStorage.getItem("moment_theme") || "default";
   });
+  const [wallpaperPalette, setWallpaperPalette] = useState<{
+    color_scheme: string;
+    bg: string;
+    surface: string;
+    surface_2: string;
+    border: string;
+    border_strong: string;
+    text: string;
+    text_secondary: string;
+    muted: string;
+    accent: string;
+    accent_hover: string;
+    accent_fg: string;
+  } | null>(() => {
+    try {
+      const raw = localStorage.getItem("moment_wallpaper_palette");
+      return raw ? JSON.parse(raw) : null;
+    } catch {
+      return null;
+    }
+  });
+  const [reducedMotion, setReducedMotion] = useState<boolean>(
+    () => localStorage.getItem("moment_reduced_motion") === "1"
+  );
+  const [storageSenseClipsEnabled, setStorageSenseClipsEnabled] = useState(false);
+  const [storageSenseClipsMaxGb, setStorageSenseClipsMaxGb] = useState(10);
+  const [storageSenseClipsUsedBytes, setStorageSenseClipsUsedBytes] = useState(0);
+  const [storageSenseScreenshotsEnabled, setStorageSenseScreenshotsEnabled] = useState(false);
+  const [storageSenseScreenshotsMaxMb, setStorageSenseScreenshotsMaxMb] = useState(1000);
+  const [storageSenseScreenshotsUsedBytes, setStorageSenseScreenshotsUsedBytes] = useState(0);
+  const storageSenseSaveTimerRef = useRef<number | null>(null);
+
+  const refreshStorageSense = useCallback(async () => {
+    try {
+      const s = await invoke<{
+        clips_enabled: boolean;
+        clips_max_gb: number;
+        clips_used_bytes: number;
+        screenshots_enabled: boolean;
+        screenshots_max_mb: number;
+        screenshots_used_bytes: number;
+      }>("get_storage_sense_settings");
+      setStorageSenseClipsEnabled(s.clips_enabled);
+      setStorageSenseClipsMaxGb(s.clips_max_gb);
+      setStorageSenseClipsUsedBytes(s.clips_used_bytes);
+      setStorageSenseScreenshotsEnabled(s.screenshots_enabled);
+      setStorageSenseScreenshotsMaxMb(s.screenshots_max_mb);
+      setStorageSenseScreenshotsUsedBytes(s.screenshots_used_bytes);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const refreshWallpaperTheme = useCallback(async () => {
+    try {
+      const palette = await invoke<{
+        color_scheme: string;
+        bg: string;
+        surface: string;
+        surface_2: string;
+        border: string;
+        border_strong: string;
+        text: string;
+        text_secondary: string;
+        muted: string;
+        accent: string;
+        accent_hover: string;
+        accent_fg: string;
+      }>("extract_wallpaper_theme");
+      setWallpaperPalette(palette);
+      localStorage.setItem("moment_wallpaper_palette", JSON.stringify(palette));
+      if (localStorage.getItem("moment_theme") === "wallpaper") {
+        emit("theme-changed", "wallpaper").catch(() => {});
+      }
+    } catch {
+      // ignore if wallpaper couldn't be read
+    }
+  }, []);
+
   useEffect(() => {
-    if (theme === "default") {
-      delete document.documentElement.dataset.theme;
+    refreshWallpaperTheme();
+  }, [refreshWallpaperTheme]);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    const wpVars = [
+      "--bg",
+      "--surface",
+      "--surface-2",
+      "--border",
+      "--border-strong",
+      "--text",
+      "--text-secondary",
+      "--muted",
+      "--accent",
+      "--accent-hover",
+      "--accent-fg",
+    ] as const;
+
+    if (theme === "wallpaper") {
+      delete root.dataset.theme;
+      if (wallpaperPalette) {
+        root.style.colorScheme = wallpaperPalette.color_scheme === "light" ? "light" : "dark";
+        root.style.setProperty("--bg", wallpaperPalette.bg);
+        root.style.setProperty("--surface", wallpaperPalette.surface);
+        root.style.setProperty("--surface-2", wallpaperPalette.surface_2);
+        root.style.setProperty("--border", wallpaperPalette.border);
+        root.style.setProperty("--border-strong", wallpaperPalette.border_strong);
+        root.style.setProperty("--text", wallpaperPalette.text);
+        root.style.setProperty("--text-secondary", wallpaperPalette.text_secondary);
+        root.style.setProperty("--muted", wallpaperPalette.muted);
+        root.style.setProperty("--accent", wallpaperPalette.accent);
+        root.style.setProperty("--accent-hover", wallpaperPalette.accent_hover);
+        root.style.setProperty("--accent-fg", wallpaperPalette.accent_fg);
+      }
     } else {
-      document.documentElement.dataset.theme = theme;
+      root.style.removeProperty("color-scheme");
+      wpVars.forEach((v) => root.style.removeProperty(v));
+      if (theme === "default") {
+        delete root.dataset.theme;
+      } else {
+        root.dataset.theme = theme;
+      }
     }
     localStorage.setItem("moment_theme", theme);
     emit("theme-changed", theme).catch(() => {});
-  }, [theme]);
+  }, [theme, wallpaperPalette]);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (reducedMotion) {
+      root.dataset.reducedMotion = "1";
+    } else {
+      delete root.dataset.reducedMotion;
+    }
+    localStorage.setItem("moment_reduced_motion", reducedMotion ? "1" : "0");
+  }, [reducedMotion]);
 
   const [customSoundPath, setCustomSoundPath] = useState<string | null>(null);
   const [settingsLoaded, setSettingsLoaded] = useState<boolean>(false);
@@ -704,6 +825,7 @@ export function App() {
         setScreenshotNameFormat(nf.screenshot_name_format);
       })
       .catch(() => {});
+    refreshStorageSense();
     invoke<LibraryMeta>("get_library_meta")
       .then((m) => setLibraryMeta(m))
       .catch(() => {});
@@ -910,6 +1032,18 @@ export function App() {
 
     const unlistenShotSaved = listen<string>("screenshot-saved", () => {
       refreshScreenshots();
+      refreshStorageSense();
+    });
+
+    const unlistenShotBlocked = listen<string>("screenshot-storage-blocked", (event) => {
+      pushToast(
+        "Storage limit reached",
+        event.payload || "Screenshots storage limit reached.",
+        "error",
+        5000,
+        "alert"
+      );
+      refreshStorageSense();
     });
 
     const unlistenColorPicked = listen<{
@@ -954,11 +1088,18 @@ export function App() {
       unlistenShortcut.then((unlisten) => unlisten());
       unlistenTrayNav.then((unlisten) => unlisten());
       unlistenShotSaved.then((unlisten) => unlisten());
+      unlistenShotBlocked.then((unlisten) => unlisten());
       unlistenColorPicked.then((unlisten) => unlisten());
       unlistenConfirmExit.then((unlisten) => unlisten());
       unlistenWinVis.then((unlisten) => unlisten());
     };
-  }, [upsertToast, refreshStatus, refreshClips, refreshScreenshots, pushToast, clipShortcut, recordShortcut]);
+  }, [upsertToast, refreshStatus, refreshClips, refreshScreenshots, refreshStorageSense, pushToast, clipShortcut, recordShortcut]);
+
+  useEffect(() => {
+    if (activeTab === "settings") {
+      refreshStorageSense();
+    }
+  }, [activeTab, clips.length, screenshots.length, refreshStorageSense]);
 
   const handleDownloadFfmpeg = async () => {
     setDownloading(true);
@@ -1052,7 +1193,14 @@ export function App() {
         variant: "default",
       }).catch(() => {});
     } catch (err) {
-      setActionError(String(err));
+      const msg = String(err);
+      if (msg.startsWith("Storage limit reached: ")) {
+        const detail = msg.slice("Storage limit reached: ".length);
+        setActionError(detail);
+        pushToast("Storage limit reached", detail, "error", 5000, "alert");
+      } else {
+        setActionError(msg);
+      }
     }
   };
 
@@ -1128,16 +1276,24 @@ export function App() {
         variant: "success",
       }).catch(() => {});
     } catch (err) {
-      setActionError(String(err));
+      const msg = String(err);
+      if (msg.startsWith("Storage limit reached: ")) {
+        const detail = msg.slice("Storage limit reached: ".length);
+        setActionError(detail);
+        pushToast("Storage limit reached", detail, "error", 5000, "alert");
+      } else {
+        setActionError(msg);
+      }
     }
   };
 
   const handleDeleteClips = async (paths: string[], useRecycleBin = true) => {
     setActionError(null);
-    // Release any active <video>/<audio> elements in WebView2 so they drop file handles before deletion
-    const mediaEls = document.querySelectorAll<HTMLMediaElement>("video, audio");
-    if (mediaEls.length > 0) {
-      mediaEls.forEach((el) => {
+    // Release any active <video>/<audio> elements in WebView2 that hold a file handle
+    let releasedAny = false;
+    document.querySelectorAll<HTMLMediaElement>("video, audio").forEach((el) => {
+      if (el.getAttribute("src") || el.currentSrc) {
+        releasedAny = true;
         try {
           el.pause();
           el.removeAttribute("src");
@@ -1145,27 +1301,47 @@ export function App() {
         } catch {
           // ignore
         }
-      });
-      await new Promise((r) => window.setTimeout(r, 60));
+      }
+    });
+    if (releasedAny) {
+      await new Promise((r) => window.setTimeout(r, 25));
     }
     try {
-      for (const path of paths) {
-        await invoke("delete_clip", { path, useRecycleBin });
+      const res = await invoke<{
+        deleted: string[];
+        failed: { path: string; error: string }[];
+      }>("delete_clips", { paths, useRecycleBin });
+
+      if (res.deleted.length > 0) {
+        const deletedSet = new Set(res.deleted);
+        setClips((prev) => prev.filter((c) => !deletedSet.has(c.path)));
+        pushToast(
+          res.deleted.length === 1
+            ? useRecycleBin
+              ? "Clip moved to Recycle Bin"
+              : "Clip deleted"
+            : useRecycleBin
+            ? `${res.deleted.length} clips moved to Recycle Bin`
+            : `${res.deleted.length} clips deleted`,
+          undefined,
+          "default",
+          undefined,
+          "trash"
+        );
       }
-      await refreshClips();
-      pushToast(
-        paths.length === 1
-          ? useRecycleBin
-            ? "Clip moved to Recycle Bin"
-            : "Clip deleted"
-          : useRecycleBin
-          ? `${paths.length} clips moved to Recycle Bin`
-          : `${paths.length} clips deleted`,
-        undefined,
-        "default",
-        undefined,
-        "trash"
-      );
+      if (res.failed.length > 0) {
+        const firstErr = res.failed[0].error;
+        const msg =
+          res.failed.length === 1
+            ? firstErr
+            : `${res.failed.length} clips could not be deleted (${firstErr})`;
+        setActionError(msg);
+        pushToast("Some clips couldn't be deleted", msg, "error");
+      }
+      refreshClips();
+      invoke<LibraryMeta>("get_library_meta")
+        .then(setLibraryMeta)
+        .catch(() => {});
     } catch (err) {
       setActionError(String(err));
     }
@@ -1305,6 +1481,42 @@ export function App() {
     }
   };
 
+  const handleChangeStorageSense = (
+    clipsEnabled: boolean,
+    clipsMaxGb: number,
+    screenshotsEnabled: boolean,
+    screenshotsMaxMb: number
+  ) => {
+    setStorageSenseClipsEnabled(clipsEnabled);
+    setStorageSenseClipsMaxGb(clipsMaxGb);
+    setStorageSenseScreenshotsEnabled(screenshotsEnabled);
+    setStorageSenseScreenshotsMaxMb(screenshotsMaxMb);
+    if (storageSenseSaveTimerRef.current !== null) {
+      window.clearTimeout(storageSenseSaveTimerRef.current);
+    }
+    storageSenseSaveTimerRef.current = window.setTimeout(() => {
+      storageSenseSaveTimerRef.current = null;
+      invoke<{
+        clips_enabled: boolean;
+        clips_max_gb: number;
+        clips_used_bytes: number;
+        screenshots_enabled: boolean;
+        screenshots_max_mb: number;
+        screenshots_used_bytes: number;
+      }>("set_storage_sense_settings", {
+        clipsEnabled,
+        clipsMaxGb,
+        screenshotsEnabled,
+        screenshotsMaxMb,
+      })
+        .then((s) => {
+          setStorageSenseClipsUsedBytes(s.clips_used_bytes);
+          setStorageSenseScreenshotsUsedBytes(s.screenshots_used_bytes);
+        })
+        .catch(() => {});
+    }, 120);
+  };
+
   const handleOpenFolder = async () => {
     try {
       await invoke("open_clips_folder");
@@ -1334,23 +1546,41 @@ export function App() {
   const handleDeleteScreenshots = async (paths: string[], useRecycleBin = true) => {
     setActionError(null);
     try {
-      for (const path of paths) {
-        await invoke("delete_screenshot", { path, useRecycleBin });
+      const res = await invoke<{
+        deleted: string[];
+        failed: { path: string; error: string }[];
+      }>("delete_screenshots", { paths, useRecycleBin });
+
+      if (res.deleted.length > 0) {
+        const deletedSet = new Set(res.deleted);
+        setScreenshots((prev) => prev.filter((s) => !deletedSet.has(s.path)));
+        pushToast(
+          res.deleted.length === 1
+            ? useRecycleBin
+              ? "Screenshot moved to Recycle Bin"
+              : "Screenshot deleted"
+            : useRecycleBin
+            ? `${res.deleted.length} screenshots moved to Recycle Bin`
+            : `${res.deleted.length} screenshots deleted`,
+          undefined,
+          "default",
+          undefined,
+          "trash"
+        );
       }
-      await refreshScreenshots();
-      pushToast(
-        paths.length === 1
-          ? useRecycleBin
-            ? "Screenshot moved to Recycle Bin"
-            : "Screenshot deleted"
-          : useRecycleBin
-          ? `${paths.length} screenshots moved to Recycle Bin`
-          : `${paths.length} screenshots deleted`,
-        undefined,
-        "default",
-        undefined,
-        "trash"
-      );
+      if (res.failed.length > 0) {
+        const firstErr = res.failed[0].error;
+        const msg =
+          res.failed.length === 1
+            ? firstErr
+            : `${res.failed.length} screenshots could not be deleted (${firstErr})`;
+        setActionError(msg);
+        pushToast("Some screenshots couldn't be deleted", msg, "error");
+      }
+      refreshScreenshots();
+      invoke<LibraryMeta>("get_library_meta")
+        .then(setLibraryMeta)
+        .catch(() => {});
     } catch (err) {
       setActionError(String(err));
     }
@@ -1840,6 +2070,10 @@ export function App() {
         screenshot_name_format: string;
         telemetry_enabled: boolean;
         auto_check_updates: boolean;
+        storage_sense_clips_enabled: boolean;
+        storage_sense_clips_max_gb: number;
+        storage_sense_screenshots_enabled: boolean;
+        storage_sense_screenshots_max_mb: number;
         capture: {
           encoder: string | null;
           fps: number;
@@ -1877,6 +2111,11 @@ export function App() {
       setScreenshotNameFormat(res.screenshot_name_format);
       setTelemetryEnabled(res.telemetry_enabled ?? true);
       setAutoCheckUpdates(res.auto_check_updates ?? true);
+      setStorageSenseClipsEnabled(Boolean(res.storage_sense_clips_enabled));
+      setStorageSenseClipsMaxGb(res.storage_sense_clips_max_gb ?? 10);
+      setStorageSenseScreenshotsEnabled(Boolean(res.storage_sense_screenshots_enabled));
+      setStorageSenseScreenshotsMaxMb(res.storage_sense_screenshots_max_mb ?? 1000);
+      refreshStorageSense();
       setSelectedEncoder(res.capture.encoder ?? "h264_mf");
       setFps(res.capture.fps);
       setResolution(res.capture.resolution ? String(res.capture.resolution) : "");
@@ -1894,6 +2133,8 @@ export function App() {
       localStorage.removeItem("moment_sidebar_collapsed");
       setTheme("default");
       localStorage.removeItem("moment_theme");
+      setReducedMotion(false);
+      localStorage.removeItem("moment_reduced_motion");
       applyZoom(1);
       pushToast("Settings reset", "All settings restored to factory defaults.", "success", undefined, "reset");
     } catch (err) {
@@ -1954,17 +2195,6 @@ export function App() {
         <span className="titlebar-title" data-tauri-drag-region>
           Moment
         </span>
-        <div className="titlebar-info" data-tauri-drag-region>
-          <span className="titlebar-chip">
-            Clip <kbd className="titlebar-kbd">{clipShortcut}</kbd>
-          </span>
-          <span className="titlebar-chip">
-            Record <kbd className="titlebar-kbd">{recordShortcut}</kbd>
-          </span>
-          <span className="titlebar-chip">
-            Duration <strong>{formatBufferDuration(bufferSeconds)}</strong>
-          </span>
-        </div>
       </div>
       <div className="titlebar-actions">
         <button
@@ -1973,7 +2203,7 @@ export function App() {
           onClick={() => appWindow.minimize()}
           aria-label="Minimize"
         >
-          <Minus size={13} />
+          <Minus size={14} />
         </button>
         <button
           type="button"
@@ -1981,7 +2211,7 @@ export function App() {
           onClick={() => appWindow.toggleMaximize()}
           aria-label="Maximize"
         >
-          <Square size={11} />
+          <Square size={12} />
         </button>
         <button
           type="button"
@@ -1989,7 +2219,7 @@ export function App() {
           onClick={() => appWindow.close()}
           aria-label="Close"
         >
-          <X size={14} />
+          <X size={15} />
         </button>
       </div>
     </header>
@@ -2133,7 +2363,12 @@ export function App() {
         </div>
       </aside>
 
-      <main className="main-content">
+      <div
+        className={`main-stage${
+          activeTab === "clips" || activeTab === "screenshots" ? " has-bottom-fade" : ""
+        }`}
+      >
+        <main className="main-content">
         {windowVisible && activeTab === "clips" && (
           <div className="tab-pane">
             <ClipsView
@@ -2234,6 +2469,13 @@ export function App() {
             recordingNameFormat={recordingNameFormat}
             screenshotNameFormat={screenshotNameFormat}
             onChangeNameFormats={handleChangeNameFormats}
+            storageSenseClipsEnabled={storageSenseClipsEnabled}
+            storageSenseClipsMaxGb={storageSenseClipsMaxGb}
+            storageSenseClipsUsedBytes={storageSenseClipsUsedBytes}
+            storageSenseScreenshotsEnabled={storageSenseScreenshotsEnabled}
+            storageSenseScreenshotsMaxMb={storageSenseScreenshotsMaxMb}
+            storageSenseScreenshotsUsedBytes={storageSenseScreenshotsUsedBytes}
+            onChangeStorageSense={handleChangeStorageSense}
             onContinue={handleContinue}
             isRecording={status.mode === "recording"}
             selectedEncoder={selectedEncoder}
@@ -2295,14 +2537,33 @@ export function App() {
             onPreviewClipSound={handlePreviewClipSound}
             onPickCustomSound={handlePickCustomSound}
             theme={theme}
-            onChangeTheme={setTheme}
+            onChangeTheme={(next) => {
+              if (next === "wallpaper") {
+                refreshWallpaperTheme();
+              }
+              setTheme(next);
+            }}
+            wallpaperSwatch={
+              wallpaperPalette
+                ? { bg: wallpaperPalette.surface, accent: wallpaperPalette.accent }
+                : null
+            }
+            onRescanWallpaper={refreshWallpaperTheme}
+            reducedMotion={reducedMotion}
+            onToggleReducedMotion={setReducedMotion}
+            uiZoom={uiZoom}
+            onChangeUiZoom={applyZoom}
             onShowSetup={() => setEnteredApp(false)}
             onRestartRecorder={handleRestartRecorder}
             onResetSettings={handleResetSettings}
           />
           </div>
         )}
-      </main>
+        </main>
+        {(activeTab === "clips" || activeTab === "screenshots") && (
+          <div className="page-bottom-fade" aria-hidden="true" />
+        )}
+      </div>
       </div>
     </div>
   );

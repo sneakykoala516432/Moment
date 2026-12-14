@@ -11,6 +11,8 @@ interface ScreenshotReadyPayload {
   width: number;
   height: number;
   highlight_style?: string;
+  cursor_rx?: number;
+  cursor_ry?: number;
 }
 
 interface PickedColorPreview {
@@ -39,30 +41,64 @@ export function ScreenshotOverlay() {
   } | null>(null);
   const savingRef = useRef(false);
   const lastMouseRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const userMovedMouseRef = useRef(false);
+  const shownSeqRef = useRef<number>(0);
   const shiftHeldRef = useRef(false);
   const ctrlHeldRef = useRef(false);
-  const sourceCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const bgImgRef = useRef<HTMLImageElement | null>(null);
+  const sampleCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const loupeCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [imgReadySeq, setImgReadySeq] = useState<number>(0);
+
+  const revealOverlayWhenPainted = useCallback(
+    (seq: number, img: HTMLImageElement | null) => {
+      if (shownSeqRef.current === seq) return;
+      shownSeqRef.current = seq;
+      const signalReady = () => {
+        invoke("show_screenshot_overlay_ready", { seq }).catch(() => {});
+      };
+      const afterDecode = () => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          signalReady();
+        };
+        const timer = window.setTimeout(finish, 20);
+        requestAnimationFrame(() => {
+          window.clearTimeout(timer);
+          finish();
+        });
+      };
+      if (img && typeof img.decode === "function") {
+        img.decode().then(afterDecode, afterDecode);
+      } else {
+        afterDecode();
+      }
+    },
+    []
+  );
 
   const updateLoupeAt = useCallback(
     (clientX: number, clientY: number) => {
-      const src = sourceCanvasRef.current;
+      const img = bgImgRef.current;
       const loupe = loupeCanvasRef.current;
-      if (!src || !loupe || !shot) return;
+      if (!img || !img.complete || img.naturalWidth === 0 || !loupe || !shot) return;
 
-      const srcCtx = src.getContext("2d", { willReadFrequently: true });
       const lCtx = loupe.getContext("2d");
-      if (!srcCtx || !lCtx) return;
+      if (!lCtx) return;
 
       const vw = Math.max(1, window.innerWidth);
       const vh = Math.max(1, window.innerHeight);
+      const imgW = img.naturalWidth;
+      const imgH = img.naturalHeight;
       const px = Math.max(
         0,
-        Math.min(shot.width - 1, Math.round((clientX / vw) * (shot.width - 1)))
+        Math.min(imgW - 1, Math.round((clientX / vw) * (imgW - 1)))
       );
       const py = Math.max(
         0,
-        Math.min(shot.height - 1, Math.round((clientY / vh) * (shot.height - 1)))
+        Math.min(imgH - 1, Math.round((clientY / vh) * (imgH - 1)))
       );
 
       const half = Math.floor(GRID_CELLS / 2);
@@ -70,19 +106,19 @@ export function ScreenshotOverlay() {
       lCtx.fillStyle = "#09090b";
       lCtx.fillRect(0, 0, LOUPE_SIZE, LOUPE_SIZE);
 
-      // Draw sampled pixels clipped to image bounds
+      // Draw sampled 15x15 patch directly from the loaded frozen <img> (instant, zero 16MB canvas copy!)
       const sx0 = px - half;
       const sy0 = py - half;
       const dx0 = sx0 < 0 ? -sx0 * CELL_PX : 0;
       const dy0 = sy0 < 0 ? -sy0 * CELL_PX : 0;
       const clippedSx = Math.max(0, sx0);
       const clippedSy = Math.max(0, sy0);
-      const clippedW = Math.min(shot.width - clippedSx, GRID_CELLS - Math.max(0, -sx0));
-      const clippedH = Math.min(shot.height - clippedSy, GRID_CELLS - Math.max(0, -sy0));
+      const clippedW = Math.min(imgW - clippedSx, GRID_CELLS - Math.max(0, -sx0));
+      const clippedH = Math.min(imgH - clippedSy, GRID_CELLS - Math.max(0, -sy0));
 
       if (clippedW > 0 && clippedH > 0) {
         lCtx.drawImage(
-          src,
+          img,
           clippedSx,
           clippedSy,
           clippedW,
@@ -116,70 +152,46 @@ export function ScreenshotOverlay() {
       lCtx.lineWidth = 1;
       lCtx.strokeRect(cPos + 1.5, cPos + 1.5, CELL_PX - 3, CELL_PX - 3);
 
-      const pixel = srcCtx.getImageData(px, py, 1, 1).data;
-      const r = pixel[0];
-      const g = pixel[1];
-      const b = pixel[2];
-      const hex = `#${r.toString(16).padStart(2, "0")}${g
-        .toString(16)
-        .padStart(2, "0")}${b.toString(16).padStart(2, "0")}`.toUpperCase();
-      setColorPreview({ hex, r, g, b, x: px, y: py });
+      // Sample just the single 1x1 target pixel via a tiny reusable scratch canvas
+      try {
+        if (!sampleCanvasRef.current) {
+          const c = document.createElement("canvas");
+          c.width = 1;
+          c.height = 1;
+          sampleCanvasRef.current = c;
+        }
+        const sCtx = sampleCanvasRef.current.getContext("2d", { willReadFrequently: true });
+        if (sCtx) {
+          sCtx.drawImage(img, px, py, 1, 1, 0, 0, 1, 1);
+          const pixel = sCtx.getImageData(0, 0, 1, 1).data;
+          const r = pixel[0];
+          const g = pixel[1];
+          const b = pixel[2];
+          const hex = `#${r.toString(16).padStart(2, "0")}${g
+            .toString(16)
+            .padStart(2, "0")}${b.toString(16).padStart(2, "0")}`.toUpperCase();
+          setColorPreview((prev) =>
+            prev && prev.x === px && prev.y === py && prev.hex === hex
+              ? prev
+              : { hex, r, g, b, x: px, y: py }
+          );
+        }
+      } catch {
+        // Ignore if image isn't readable yet
+      }
     },
     [shot]
   );
 
-  // Decode frozen screenshot into an offscreen canvas only when picker mode is active
   useEffect(() => {
-    const releaseSourceCanvas = () => {
-      if (sourceCanvasRef.current) {
-        sourceCanvasRef.current.width = 0;
-        sourceCanvasRef.current.height = 0;
-        sourceCanvasRef.current = null;
-      }
-    };
-    if (!shot || mode !== "picker") {
-      releaseSourceCanvas();
-      if (!shot) setColorPreview(null);
+    if (!shot) {
+      setColorPreview(null);
       return;
     }
-    let cancelled = false;
-    (async () => {
-      try {
-        const resp = await fetch(convertFileSrc(shot.path));
-        const blob = await resp.blob();
-        const bmp = await createImageBitmap(blob);
-        if (cancelled) {
-          bmp.close();
-          return;
-        }
-        releaseSourceCanvas();
-        const canvas = document.createElement("canvas");
-        canvas.width = bmp.width;
-        canvas.height = bmp.height;
-        const ctx = canvas.getContext("2d", { willReadFrequently: true });
-        if (ctx) {
-          ctx.drawImage(bmp, 0, 0);
-          sourceCanvasRef.current = canvas;
-          if (cursor) {
-            updateLoupeAt(cursor.x, cursor.y);
-          }
-        }
-        bmp.close();
-      } catch {
-        // Fallback: backend still handles pick_color_from_frozen directly from BGRA buffer
-      }
-    })();
-    return () => {
-      cancelled = true;
-      releaseSourceCanvas();
-    };
-  }, [shot?.seq, shot?.path, mode]);
-
-  useEffect(() => {
     if (mode === "picker" && cursor) {
       updateLoupeAt(cursor.x, cursor.y);
     }
-  }, [mode, cursor, updateLoupeAt]);
+  }, [shot, mode, cursor, imgReadySeq, updateLoupeAt]);
 
   const applyDragUpdate = (clientX: number, clientY: number, shift: boolean, ctrl: boolean) => {
     const prevX = lastMouseRef.current.x;
@@ -220,10 +232,41 @@ export function ScreenshotOverlay() {
 
   useEffect(() => {
     const applyTheme = (t: string) => {
-      if (t === "default") {
-        delete document.documentElement.dataset.theme;
+      const root = document.documentElement;
+      const wpVars = [
+        "--bg", "--surface", "--surface-2", "--border", "--border-strong",
+        "--text", "--text-secondary", "--muted", "--accent", "--accent-hover", "--accent-fg",
+      ];
+      if (t === "wallpaper") {
+        delete root.dataset.theme;
+        try {
+          const raw = localStorage.getItem("moment_wallpaper_palette");
+          if (raw) {
+            const p = JSON.parse(raw);
+            root.style.colorScheme = p.color_scheme === "light" ? "light" : "dark";
+            root.style.setProperty("--bg", p.bg);
+            root.style.setProperty("--surface", p.surface);
+            root.style.setProperty("--surface-2", p.surface_2);
+            root.style.setProperty("--border", p.border);
+            root.style.setProperty("--border-strong", p.border_strong);
+            root.style.setProperty("--text", p.text);
+            root.style.setProperty("--text-secondary", p.text_secondary);
+            root.style.setProperty("--muted", p.muted);
+            root.style.setProperty("--accent", p.accent);
+            root.style.setProperty("--accent-hover", p.accent_hover);
+            root.style.setProperty("--accent-fg", p.accent_fg);
+            return;
+          }
+        } catch {
+          // ignore
+        }
+      }
+      root.style.removeProperty("color-scheme");
+      wpVars.forEach((v) => root.style.removeProperty(v));
+      if (t === "default" || t === "wallpaper") {
+        delete root.dataset.theme;
       } else {
-        document.documentElement.dataset.theme = t;
+        root.dataset.theme = t;
       }
     };
     const syncTheme = () => {
@@ -239,18 +282,31 @@ export function ScreenshotOverlay() {
     document.documentElement.classList.add("screenshot-mode");
     document.body.classList.add("screenshot-mode");
 
+    const acceptPayload = (incoming: ScreenshotReadyPayload) => {
+      setShot((prev) => {
+        if (prev?.seq === incoming.seq) return prev;
+        setDrag(null);
+        savingRef.current = false;
+        userMovedMouseRef.current = false;
+        setMode(incoming.mode === "picker" ? "picker" : "capture");
+        if (incoming.cursor_rx != null && incoming.cursor_ry != null) {
+          const vw = window.innerWidth;
+          const vh = window.innerHeight;
+          const cx = vw > 10 ? Math.round(incoming.cursor_rx * vw) : 0;
+          const cy = vh > 10 ? Math.round(incoming.cursor_ry * vh) : 0;
+          lastMouseRef.current = { x: cx, y: cy };
+          setCursor({ x: cx, y: cy });
+        }
+        return incoming;
+      });
+    };
+
     const fetchFrozen = () => {
       syncTheme();
       invoke<ScreenshotReadyPayload | null>("get_frozen_screenshot")
         .then((initial) => {
           if (!initial) return;
-          setShot((prev) => {
-            if (prev?.seq === initial.seq) return prev;
-            setDrag(null);
-            savingRef.current = false;
-            setMode(initial.mode === "picker" ? "picker" : "capture");
-            return initial;
-          });
+          acceptPayload(initial);
         })
         .catch(() => {});
     };
@@ -260,25 +316,17 @@ export function ScreenshotOverlay() {
     const unlisten = listen<ScreenshotReadyPayload>("screenshot-ready", (event) => {
       if (disposed) return;
       syncTheme();
-      setShot((prev) => {
-        if (prev?.seq === event.payload.seq) return prev;
-        setDrag(null);
-        savingRef.current = false;
-        setMode(event.payload.mode === "picker" ? "picker" : "capture");
-        return event.payload;
-      });
+      acceptPayload(event.payload);
     });
 
     const unlistenClear = listen("screenshot-clear", () => {
       if (disposed) return;
+      shownSeqRef.current = 0;
+      userMovedMouseRef.current = false;
       setDrag(null);
       setShot(null);
+      setCursor(null);
       setColorPreview(null);
-      if (sourceCanvasRef.current) {
-        sourceCanvasRef.current.width = 0;
-        sourceCanvasRef.current.height = 0;
-        sourceCanvasRef.current = null;
-      }
     });
 
     const onFocusOrVis = () => {
@@ -420,8 +468,17 @@ export function ScreenshotOverlay() {
         });
       }}
       onMouseMove={(e) => {
+        userMovedMouseRef.current = true;
         setCursor({ x: e.clientX, y: e.clientY });
-        if (mode !== "capture" || !drag) return;
+        if (mode === "picker") {
+          lastMouseRef.current = { x: e.clientX, y: e.clientY };
+          updateLoupeAt(e.clientX, e.clientY);
+          return;
+        }
+        if (mode !== "capture" || !drag) {
+          lastMouseRef.current = { x: e.clientX, y: e.clientY };
+          return;
+        }
         shiftHeldRef.current = e.shiftKey;
         ctrlHeldRef.current = e.ctrlKey;
         applyDragUpdate(e.clientX, e.clientY, e.shiftKey, e.ctrlKey);
@@ -441,14 +498,41 @@ export function ScreenshotOverlay() {
     >
       {shot && (
         <img
-          src={convertFileSrc(shot.path)}
+          key={shot.seq}
+          ref={bgImgRef}
+          crossOrigin="anonymous"
+          decoding="sync"
+          loading="eager"
+          src={convertFileSrc(shot.path, "frozen")}
           alt=""
           className="screenshot-frozen-img"
           draggable={false}
+          onLoad={(e) => {
+            if (
+              !userMovedMouseRef.current &&
+              shot.cursor_rx != null &&
+              shot.cursor_ry != null &&
+              window.innerWidth > 10 &&
+              window.innerHeight > 10
+            ) {
+              const cx = Math.round(shot.cursor_rx * window.innerWidth);
+              const cy = Math.round(shot.cursor_ry * window.innerHeight);
+              lastMouseRef.current = { x: cx, y: cy };
+              setCursor({ x: cx, y: cy });
+            }
+            setImgReadySeq(shot.seq);
+            if (mode === "picker") {
+              updateLoupeAt(lastMouseRef.current.x, lastMouseRef.current.y);
+            }
+            revealOverlayWhenPainted(shot.seq, e.currentTarget);
+          }}
+          onError={() => {
+            revealOverlayWhenPainted(shot.seq, null);
+          }}
         />
       )}
 
-      {mode === "capture" && !hasSelection && <div className="screenshot-dim-full" />}
+      {shot && mode === "capture" && !hasSelection && <div className="screenshot-dim-full" />}
 
       {hasSelection && (
         <div
@@ -510,7 +594,7 @@ export function ScreenshotOverlay() {
         </div>
       )}
 
-      {!drag && (
+      {shot && !drag && (
         <div className="screenshot-hint-pill">
           {mode === "picker" ? (
             <>

@@ -86,13 +86,20 @@ fn toggle_record_background(app: &AppHandle) {
                     );
                 }
                 Err(err) => {
-                    overlay::show_screen_notification(app, "Recording failed", Some(&err), "error");
+                    let (title, detail) = if let Some(d) =
+                        err.strip_prefix(config::STORAGE_LIMIT_ERR_PREFIX)
+                    {
+                        ("Storage limit reached", d)
+                    } else {
+                        ("Recording failed", err.as_str())
+                    };
+                    overlay::show_screen_notification(app, title, Some(detail), "error");
                     let _ = app.emit(
                         "shortcut-action",
                         ShortcutEventPayload {
                             action: "recording_error".into(),
                             detail: None,
-                            error: Some(err),
+                            error: Some(detail.to_string()),
                         },
                     );
                 }
@@ -214,11 +221,18 @@ fn register_shortcuts_inner(
                         );
                     }
                     Err(err) => {
+                        let (title, detail) = if let Some(d) =
+                            err.strip_prefix(config::STORAGE_LIMIT_ERR_PREFIX)
+                        {
+                            ("Storage limit reached", d)
+                        } else {
+                            ("Failed to save replay", err.as_str())
+                        };
                         if is_buffering {
                             overlay::show_screen_notification(
                                 &app_bg,
-                                "Failed to save replay",
-                                Some(&err),
+                                title,
+                                Some(detail),
                                 "error",
                             );
                         }
@@ -227,7 +241,7 @@ fn register_shortcuts_inner(
                             ShortcutEventPayload {
                                 action: "replay_error".into(),
                                 detail: None,
-                                error: Some(err),
+                                error: Some(detail.to_string()),
                             },
                         );
                     }
@@ -734,7 +748,65 @@ struct FactoryResetResult {
     screenshot_name_format: String,
     telemetry_enabled: bool,
     auto_check_updates: bool,
+    storage_sense_clips_enabled: bool,
+    storage_sense_clips_max_gb: u32,
+    storage_sense_screenshots_enabled: bool,
+    storage_sense_screenshots_max_mb: u32,
     capture: CaptureSettings,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct StorageSenseState {
+    clips_enabled: bool,
+    clips_max_gb: u32,
+    clips_used_bytes: u64,
+    screenshots_enabled: bool,
+    screenshots_max_mb: u32,
+    screenshots_used_bytes: u64,
+}
+
+#[tauri::command]
+async fn get_storage_sense_settings() -> Result<StorageSenseState, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let cfg = load_config();
+        StorageSenseState {
+            clips_enabled: cfg.storage_sense_clips_enabled,
+            clips_max_gb: cfg.storage_sense_clips_max_gb.clamp(1, 250),
+            clips_used_bytes: config::compute_clips_storage_bytes(),
+            screenshots_enabled: cfg.storage_sense_screenshots_enabled,
+            screenshots_max_mb: cfg.storage_sense_screenshots_max_mb.clamp(100, 10000),
+            screenshots_used_bytes: config::compute_screenshots_storage_bytes(),
+        }
+    })
+    .await
+    .map_err(|e| format!("Failed to read storage usage: {e}"))
+}
+
+#[tauri::command]
+async fn set_storage_sense_settings(
+    clips_enabled: bool,
+    clips_max_gb: u32,
+    screenshots_enabled: bool,
+    screenshots_max_mb: u32,
+) -> Result<StorageSenseState, String> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<StorageSenseState, String> {
+        let mut cfg = load_config();
+        cfg.storage_sense_clips_enabled = clips_enabled;
+        cfg.storage_sense_clips_max_gb = clips_max_gb.clamp(1, 250);
+        cfg.storage_sense_screenshots_enabled = screenshots_enabled;
+        cfg.storage_sense_screenshots_max_mb = screenshots_max_mb.clamp(100, 10000);
+        save_config(&cfg)?;
+        Ok(StorageSenseState {
+            clips_enabled: cfg.storage_sense_clips_enabled,
+            clips_max_gb: cfg.storage_sense_clips_max_gb,
+            clips_used_bytes: config::compute_clips_storage_bytes(),
+            screenshots_enabled: cfg.storage_sense_screenshots_enabled,
+            screenshots_max_mb: cfg.storage_sense_screenshots_max_mb,
+            screenshots_used_bytes: config::compute_screenshots_storage_bytes(),
+        })
+    })
+    .await
+    .map_err(|e| format!("Failed to save storage sense settings: {e}"))?
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -927,6 +999,10 @@ fn reset_factory_settings(app: AppHandle) -> Result<FactoryResetResult, String> 
         screenshot_name_format: cfg.screenshot_name_format,
         telemetry_enabled: cfg.telemetry_enabled,
         auto_check_updates: cfg.auto_check_updates,
+        storage_sense_clips_enabled: cfg.storage_sense_clips_enabled,
+        storage_sense_clips_max_gb: cfg.storage_sense_clips_max_gb,
+        storage_sense_screenshots_enabled: cfg.storage_sense_screenshots_enabled,
+        storage_sense_screenshots_max_mb: cfg.storage_sense_screenshots_max_mb,
         capture,
     })
 }
@@ -1500,6 +1576,254 @@ fn set_ui_zoom(window: tauri::WebviewWindow, zoom: f64) -> Result<f64, String> {
     Ok(clamped)
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct WallpaperPalette {
+    color_scheme: String,
+    bg: String,
+    surface: String,
+    surface_2: String,
+    border: String,
+    border_strong: String,
+    text: String,
+    text_secondary: String,
+    muted: String,
+    accent: String,
+    accent_hover: String,
+    accent_fg: String,
+}
+
+#[tauri::command]
+async fn extract_wallpaper_theme() -> Result<WallpaperPalette, String> {
+    #[cfg(not(target_os = "windows"))]
+    {
+        return Err("Wallpaper matching is currently only supported on Windows.".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        tauri::async_runtime::spawn_blocking(move || -> Result<WallpaperPalette, String> {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                SystemParametersInfoW, SPI_GETDESKWALLPAPER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+            };
+
+            let mut buf = vec![0u16; 520];
+            let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+            unsafe {
+                if SystemParametersInfoW(
+                    SPI_GETDESKWALLPAPER,
+                    buf.len() as u32,
+                    Some(buf.as_mut_ptr() as *mut std::ffi::c_void),
+                    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+                )
+                .is_ok()
+                {
+                    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                    let s = String::from_utf16_lossy(&buf[..len]).trim().to_string();
+                    if !s.is_empty() {
+                        candidates.push(std::path::PathBuf::from(s));
+                    }
+                }
+            }
+            if let Some(roaming) = dirs::config_dir() {
+                candidates.push(
+                    roaming
+                        .join("Microsoft")
+                        .join("Windows")
+                        .join("Themes")
+                        .join("TranscodedWallpaper"),
+                );
+            }
+
+            let mut decoded = None;
+            for p in &candidates {
+                if p.is_file() {
+                    if let Ok(img) = image::open(p) {
+                        decoded = Some(img);
+                        break;
+                    }
+                }
+            }
+            let img = decoded
+                .ok_or_else(|| "Could not read your current Windows desktop wallpaper.".to_string())?;
+            let small = img
+                .resize_exact(64, 64, image::imageops::FilterType::Triangle)
+                .to_rgb8();
+
+            let mut sum_r = 0.0f64;
+            let mut sum_g = 0.0f64;
+            let mut sum_b = 0.0f64;
+            let mut count = 0.0f64;
+
+            // Bucket hues into 24 bins to pick the most prominent vibrant accent color
+            let mut bins = [(0.0f64, 0.0f64, 0.0f64, 0.0f64); 24];
+
+            for px in small.pixels() {
+                let r = px[0] as f64 / 255.0;
+                let g = px[1] as f64 / 255.0;
+                let b = px[2] as f64 / 255.0;
+                sum_r += r;
+                sum_g += g;
+                sum_b += b;
+                count += 1.0;
+
+                let max = r.max(g).max(b);
+                let min = r.min(g).min(b);
+                let d = max - min;
+                let l = (max + min) * 0.5;
+                let s = if d < 1e-5 {
+                    0.0
+                } else {
+                    d / (1.0 - (2.0 * l - 1.0).abs()).max(1e-5)
+                };
+                if s > 0.16 && l > 0.08 && l < 0.92 {
+                    let mut h = if max == r {
+                        ((g - b) / d) % 6.0
+                    } else if max == g {
+                        (b - r) / d + 2.0
+                    } else {
+                        (r - g) / d + 4.0
+                    } * 60.0;
+                    if h < 0.0 {
+                        h += 360.0;
+                    }
+                    let idx = ((h / 15.0) as usize).min(23);
+                    let w = s * s * (1.0 - (l - 0.52).abs()).max(0.25);
+                    bins[idx].0 += w;
+                    bins[idx].1 += r * w;
+                    bins[idx].2 += g * w;
+                    bins[idx].3 += b * w;
+                }
+            }
+
+            let avg_r = (sum_r / count.max(1.0)).clamp(0.0, 1.0);
+            let avg_g = (sum_g / count.max(1.0)).clamp(0.0, 1.0);
+            let avg_b = (sum_b / count.max(1.0)).clamp(0.0, 1.0);
+            let avg_lum = 0.2126 * avg_r + 0.7152 * avg_g + 0.0722 * avg_b;
+
+            let best_bin = bins
+                .iter()
+                .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+                .copied()
+                .unwrap_or((0.0, 0.0, 0.0, 0.0));
+
+            let has_vivid = best_bin.0 > 0.35;
+            let (base_acc_r, base_acc_g, base_acc_b) = if has_vivid {
+                (
+                    best_bin.1 / best_bin.0,
+                    best_bin.2 / best_bin.0,
+                    best_bin.3 / best_bin.0,
+                )
+            } else {
+                (avg_r, avg_g, avg_b)
+            };
+
+            let hex = |r: f64, g: f64, b: f64| -> String {
+                format!(
+                    "#{:02x}{:02x}{:02x}",
+                    (r.clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (g.clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (b.clamp(0.0, 1.0) * 255.0).round() as u8
+                )
+            };
+            let lerp = |a: f64, b: f64, t: f64| a + (b - a) * t;
+            let mix_rgb = |a: (f64, f64, f64), b: (f64, f64, f64), t: f64| {
+                (lerp(a.0, b.0, t), lerp(a.1, b.1, t), lerp(a.2, b.2, t))
+            };
+
+            // Normalize tint direction toward the vivid accent + average wallpaper hue
+            let tint = mix_rgb((avg_r, avg_g, avg_b), (base_acc_r, base_acc_g, base_acc_b), 0.65);
+
+            if avg_lum > 0.62 {
+                // Bright/light wallpaper -> crisp light theme (like Glacier / Sky / Sakura)
+                let (mut ar, mut ag, mut ab) = if has_vivid {
+                    (base_acc_r, base_acc_g, base_acc_b)
+                } else {
+                    (0.14, 0.15, 0.18)
+                };
+                // Ensure dark enough accent on light backgrounds
+                let a_lum = 0.2126 * ar + 0.7152 * ag + 0.0722 * ab;
+                if a_lum > 0.48 {
+                    let scale = 0.42 / a_lum.max(0.01);
+                    ar *= scale;
+                    ag *= scale;
+                    ab *= scale;
+                }
+                let bg_c = mix_rgb((0.94, 0.94, 0.96), tint, 0.14);
+                let surf_c = mix_rgb((0.985, 0.985, 0.992), tint, 0.09);
+                let surf2_c = mix_rgb((0.90, 0.90, 0.93), tint, 0.18);
+                let text_c = mix_rgb((0.08, 0.08, 0.10), tint, 0.12);
+                let text2_c = mix_rgb((0.28, 0.29, 0.34), tint, 0.18);
+                let muted_c = mix_rgb((0.46, 0.47, 0.52), tint, 0.16);
+                let hov = (ar * 0.86, ag * 0.86, ab * 0.86);
+                let ar_u8 = (ar.clamp(0.0, 1.0) * 255.0).round() as u8;
+                let ag_u8 = (ag.clamp(0.0, 1.0) * 255.0).round() as u8;
+                let ab_u8 = (ab.clamp(0.0, 1.0) * 255.0).round() as u8;
+
+                Ok(WallpaperPalette {
+                    color_scheme: "light".to_string(),
+                    bg: hex(bg_c.0, bg_c.1, bg_c.2),
+                    surface: hex(surf_c.0, surf_c.1, surf_c.2),
+                    surface_2: hex(surf2_c.0, surf2_c.1, surf2_c.2),
+                    border: format!("rgba({ar_u8}, {ag_u8}, {ab_u8}, 0.16)"),
+                    border_strong: format!("rgba({ar_u8}, {ag_u8}, {ab_u8}, 0.34)"),
+                    text: hex(text_c.0, text_c.1, text_c.2),
+                    text_secondary: hex(text2_c.0, text2_c.1, text2_c.2),
+                    muted: hex(muted_c.0, muted_c.1, muted_c.2),
+                    accent: hex(ar, ag, ab),
+                    accent_hover: hex(hov.0, hov.1, hov.2),
+                    accent_fg: "#ffffff".to_string(),
+                })
+            } else {
+                // Dark or colorful wallpaper -> rich colored dark theme (like Galaxy / Ocean / Moss)
+                let (mut ar, mut ag, mut ab) = if has_vivid {
+                    (base_acc_r, base_acc_g, base_acc_b)
+                } else {
+                    (0.92, 0.93, 0.96)
+                };
+                // Lift accent brightness so it pops cleanly on dark surfaces
+                let a_lum = 0.2126 * ar + 0.7152 * ag + 0.0722 * ab;
+                if a_lum < 0.52 {
+                    let lift = ((0.60 - a_lum) / (1.0 - a_lum).max(0.1)).clamp(0.0, 0.72);
+                    ar += (1.0 - ar) * lift;
+                    ag += (1.0 - ag) * lift;
+                    ab += (1.0 - ab) * lift;
+                }
+                let bg_c = mix_rgb((0.035, 0.036, 0.042), tint, 0.16);
+                let surf_c = mix_rgb((0.062, 0.064, 0.074), tint, 0.22);
+                let surf2_c = mix_rgb((0.095, 0.098, 0.112), tint, 0.28);
+                let text_c = mix_rgb((0.96, 0.96, 0.98), (ar, ag, ab), 0.10);
+                let text2_c = mix_rgb((0.68, 0.70, 0.75), (ar, ag, ab), 0.20);
+                let muted_c = mix_rgb((0.42, 0.44, 0.49), (ar, ag, ab), 0.22);
+                let hov = mix_rgb((ar, ag, ab), (1.0, 1.0, 1.0), 0.18);
+                let ar_u8 = (ar.clamp(0.0, 1.0) * 255.0).round() as u8;
+                let ag_u8 = (ag.clamp(0.0, 1.0) * 255.0).round() as u8;
+                let ab_u8 = (ab.clamp(0.0, 1.0) * 255.0).round() as u8;
+                let final_lum = 0.2126 * ar + 0.7152 * ag + 0.0722 * ab;
+
+                Ok(WallpaperPalette {
+                    color_scheme: "dark".to_string(),
+                    bg: hex(bg_c.0, bg_c.1, bg_c.2),
+                    surface: hex(surf_c.0, surf_c.1, surf_c.2),
+                    surface_2: hex(surf2_c.0, surf2_c.1, surf2_c.2),
+                    border: format!("rgba({ar_u8}, {ag_u8}, {ab_u8}, 0.16)"),
+                    border_strong: format!("rgba({ar_u8}, {ag_u8}, {ab_u8}, 0.34)"),
+                    text: hex(text_c.0, text_c.1, text_c.2),
+                    text_secondary: hex(text2_c.0, text2_c.1, text2_c.2),
+                    muted: hex(muted_c.0, muted_c.1, muted_c.2),
+                    accent: hex(ar, ag, ab),
+                    accent_hover: hex(hov.0, hov.1, hov.2),
+                    accent_fg: if final_lum > 0.45 {
+                        "#09090b".to_string()
+                    } else {
+                        "#ffffff".to_string()
+                    },
+                })
+            }
+        })
+        .await
+        .map_err(|e| format!("Wallpaper theme task failed: {e}"))?
+    }
+}
+
 #[tauri::command]
 fn list_system_fonts() -> Vec<String> {
     #[cfg(target_os = "windows")]
@@ -1795,6 +2119,37 @@ fn spawn_session_lock_watcher(_app: AppHandle) {}
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .register_uri_scheme_protocol("frozen", |_ctx, req| {
+            if req.method() == tauri::http::Method::OPTIONS {
+                return tauri::http::Response::builder()
+                    .status(204)
+                    .header("Access-Control-Allow-Origin", "*")
+                    .header("Access-Control-Allow-Methods", "GET, OPTIONS")
+                    .body(Vec::new())
+                    .unwrap();
+            }
+            let path = req.uri().path().trim_start_matches('/');
+            let seq = path
+                .strip_suffix(".bmp")
+                .unwrap_or(path)
+                .parse::<u64>()
+                .unwrap_or(0);
+            if let Some(bytes) = screenshots::get_frozen_bmp_bytes(seq) {
+                tauri::http::Response::builder()
+                    .status(200)
+                    .header("Content-Type", "image/bmp")
+                    .header("Access-Control-Allow-Origin", "*")
+                    .header("Cache-Control", "no-store")
+                    .body(bytes)
+                    .unwrap()
+            } else {
+                tauri::http::Response::builder()
+                    .status(404)
+                    .header("Access-Control-Allow-Origin", "*")
+                    .body(Vec::new())
+                    .unwrap()
+            }
+        })
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(win) = app.get_webview_window("main") {
                 resume_webview(&win);
@@ -1917,11 +2272,18 @@ pub fn run() {
                                     );
                                 }
                                 Err(err) => {
-                                    telemetry::report_error("replay.save", &err);
+                                    let (title, detail) = if let Some(d) =
+                                        err.strip_prefix(config::STORAGE_LIMIT_ERR_PREFIX)
+                                    {
+                                        ("Storage limit reached", d)
+                                    } else {
+                                        telemetry::report_error("replay.save", &err);
+                                        ("Failed to save replay", err.as_str())
+                                    };
                                     overlay::show_screen_notification(
                                         &app_bg,
-                                        "Failed to save replay",
-                                        Some(&err),
+                                        title,
+                                        Some(detail),
                                         "error",
                                     );
                                     let _ = app_bg.emit(
@@ -1929,7 +2291,7 @@ pub fn run() {
                                         ShortcutEventPayload {
                                             action: "replay_error".into(),
                                             detail: None,
-                                            error: Some(err),
+                                            error: Some(detail.to_string()),
                                         },
                                     );
                                 }
@@ -2192,6 +2554,7 @@ pub fn run() {
             clips::list_clips,
             clips::prepare_clip_preview,
             clips::delete_clip,
+            clips::delete_clips,
             clips::open_clips_folder,
             clips::open_clip_file,
             clips::show_clip_in_files,
@@ -2208,9 +2571,11 @@ pub fn run() {
             desktop_audio::get_detected_game_audio,
             overlay::notify_screen,
             overlay::get_latest_overlay_toast,
+            overlay::resize_overlay_window,
             screenshots::trigger_screenshot,
             screenshots::trigger_color_picker,
             screenshots::get_frozen_screenshot,
+            screenshots::show_screenshot_overlay_ready,
             screenshots::cancel_screenshot_overlay,
             screenshots::pick_color_from_frozen,
             get_screenshot_settings,
@@ -2220,9 +2585,12 @@ pub fn run() {
             pick_screenshots_dir,
             get_name_formats,
             set_name_formats,
+            get_storage_sense_settings,
+            set_storage_sense_settings,
             screenshots::save_screenshot_crop,
             screenshots::list_screenshots,
             screenshots::delete_screenshot,
+            screenshots::delete_screenshots,
             screenshots::open_screenshots_folder,
             screenshots::copy_screenshot_to_clipboard,
             screenshots::save_edited_screenshot,
@@ -2261,6 +2629,7 @@ pub fn run() {
             uninstall_app,
             open_external_url,
             set_ui_zoom,
+            extract_wallpaper_theme,
             list_system_fonts,
         ])
         .run(tauri::generate_context!())

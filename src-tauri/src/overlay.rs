@@ -20,9 +20,24 @@ pub struct OverlayToastPayload {
 }
 
 const OVERLAY_W: f64 = 420.0;
-const OVERLAY_H: f64 = 112.0;
-const OVERLAY_PREVIEW_H: f64 = 260.0;
+const OVERLAY_H: f64 = 128.0;
+const OVERLAY_MAX_H: f64 = 520.0;
+const OVERLAY_PREVIEW_EXTRA_H: f64 = 152.0;
 const OVERLAY_MARGIN: f64 = 20.0;
+
+fn estimate_overlay_height(title: &str, detail: Option<&str>, has_preview: bool) -> f64 {
+    let title_lines = (title.chars().count().max(1) as f64 / 30.0).ceil();
+    let detail_lines = detail
+        .map(|d| {
+            d.split('\n')
+                .map(|line| (line.chars().count().max(1) as f64 / 38.0).ceil())
+                .sum::<f64>()
+        })
+        .unwrap_or(0.0);
+    let text_h = 56.0 + title_lines * 22.0 + detail_lines * 21.0;
+    let total = text_h + if has_preview { OVERLAY_PREVIEW_EXTRA_H } else { 0.0 };
+    total.clamp(OVERLAY_H, OVERLAY_MAX_H)
+}
 
 #[cfg(target_os = "windows")]
 fn configure_non_activating_overlay(win: &tauri::WebviewWindow) {
@@ -253,11 +268,11 @@ pub fn show_screen_notification_with_preview(
             return;
         };
 
-        let overlay_h = if has_preview {
-            OVERLAY_PREVIEW_H
-        } else {
-            OVERLAY_H
-        };
+        let overlay_h = estimate_overlay_height(
+            &payload_main.title,
+            payload_main.detail.as_deref(),
+            has_preview,
+        );
         let _ = win.set_shadow(false);
         let _ = win.set_ignore_cursor_events(true);
         crate::resume_webview(&win);
@@ -326,6 +341,49 @@ pub fn show_screen_notification_with_preview(
                     crate::suspend_webview(&w);
                 }
             });
+        }
+    });
+}
+
+#[tauri::command]
+pub fn resize_overlay_window(app: AppHandle, height: f64) {
+    let clamped_h = height.clamp(72.0, OVERLAY_MAX_H);
+    let app_main = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let Some(win) = app_main.get_webview_window("overlay") else {
+            return;
+        };
+        #[cfg(target_os = "windows")]
+        {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::WindowsAndMessaging::{
+                SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOZORDER,
+            };
+            let scale = app_main
+                .primary_monitor()
+                .ok()
+                .flatten()
+                .map(|m| m.scale_factor())
+                .unwrap_or(1.0);
+            let pw = (OVERLAY_W * scale).round() as i32;
+            let ph = (clamped_h * scale).round() as i32;
+            if let Ok(raw) = win.hwnd() {
+                unsafe {
+                    let _ = SetWindowPos(
+                        HWND(raw.0),
+                        None,
+                        0,
+                        0,
+                        pw,
+                        ph,
+                        SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
+                    );
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = win.set_size(LogicalSize::new(OVERLAY_W, clamped_h));
         }
     });
 }

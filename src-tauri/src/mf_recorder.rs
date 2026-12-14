@@ -13,7 +13,8 @@ use windows::core::{GUID, HSTRING, Interface};
 use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::Media::MediaFoundation::{
-    eAVEncCommonRateControlMode_PeakConstrainedVBR, eAVEncH264VProfile_High, ICodecAPI,
+    eAVEncCommonRateControlMode_PeakConstrainedVBR, eAVEncH264VLevel5_1, eAVEncH264VLevel5_2,
+    eAVEncH264VProfile_High, ICodecAPI,
     IMFAttributes, IMFDXGIDeviceManager, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer,
     MF_SINK_WRITER_D3D_MANAGER, IMFMediaBuffer, IMFSample, IMFSinkWriter, MFAudioFormat_AAC,
     MFAudioFormat_Float, MFCreateAttributes, MFCreateMemoryBuffer, MFCreateSample,
@@ -29,7 +30,8 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT,
     MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE,
     MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
-    MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
+    MF_MT_MAJOR_TYPE, MF_MT_MPEG2_LEVEL, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO,
+    MF_MT_SUBTYPE,
     MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_CHROMA_SITING, MF_MT_VIDEO_NOMINAL_RANGE,
     MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
     MF_SINK_WRITER_DISABLE_THROTTLING, MF_VERSION,
@@ -337,6 +339,51 @@ fn create_mf_writer(
     quality: EncodeQuality,
     audio_specs: &[(u32, u16)],
 ) -> windows::core::Result<WriterSession> {
+    let res = create_mf_writer_inner(
+        gpu,
+        out_path,
+        in_w,
+        in_h,
+        out_w,
+        out_h,
+        fps,
+        codec,
+        quality,
+        audio_specs,
+        true,
+    );
+    if res.is_err() && matches!(codec, VideoCodec::H264Hw | VideoCodec::H264Sw) {
+        // Some drivers reject explicit MF_MT_MPEG2_LEVEL and prefer auto-negotiated level.
+        return create_mf_writer_inner(
+            gpu,
+            out_path,
+            in_w,
+            in_h,
+            out_w,
+            out_h,
+            fps,
+            codec,
+            quality,
+            audio_specs,
+            false,
+        );
+    }
+    res
+}
+
+fn create_mf_writer_inner(
+    gpu: Option<&GpuWriterCfg>,
+    out_path: &PathBuf,
+    in_w: u32,
+    in_h: u32,
+    out_w: u32,
+    out_h: u32,
+    fps: u32,
+    codec: VideoCodec,
+    quality: EncodeQuality,
+    audio_specs: &[(u32, u16)],
+    set_h264_level: bool,
+) -> windows::core::Result<WriterSession> {
     unsafe {
         let _ = std::fs::remove_file(out_path);
         let mut attrs: Option<IMFAttributes> = None;
@@ -366,6 +413,17 @@ fn create_mf_writer(
         v_out.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
         if matches!(codec, VideoCodec::H264Hw | VideoCodec::H264Sw) {
             v_out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
+            if set_h264_level {
+                // Explicitly set H.264 Level 5.1 / 5.2 when pixel throughput exceeds 1080p60
+                // (e.g., 1080p120, 1440p120, 1080p144) so MFTs don't reject >60fps at default L4.1/4.2.
+                let mb_per_sec =
+                    ((out_w as u64).div_ceil(16)) * ((out_h as u64).div_ceil(16)) * (fps as u64);
+                if mb_per_sec > 983_040 {
+                    let _ = v_out.SetUINT32(&MF_MT_MPEG2_LEVEL, eAVEncH264VLevel5_2.0 as u32);
+                } else if mb_per_sec > 522_240 {
+                    let _ = v_out.SetUINT32(&MF_MT_MPEG2_LEVEL, eAVEncH264VLevel5_1.0 as u32);
+                }
+            }
         }
         let _ = v_out.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
         let _ = v_out.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
@@ -419,7 +477,19 @@ fn create_mf_writer(
             // 1-second VBV buffer prevents hardware MFTs from starving sudden bright UI popups
             let _ = codec_api.SetValue(&CODECAPI_AVEncCommonBufferSize, &variant_u32(target_bitrate));
             let _ = codec_api.SetValue(&CODECAPI_AVEncCommonQuality, &variant_u32(quality.codec_quality));
-            let _ = codec_api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &variant_u32(quality.quality_vs_speed));
+            // At 120-144fps (6.9-8.3ms frame budget), cap QualityVsSpeed so hardware MFTs stay in
+            // fast real-time encoding mode instead of multi-pass/heavy RDO that can drop frames.
+            let effective_qvs = if fps >= 140 {
+                quality.quality_vs_speed.min(50)
+            } else if fps >= 100 {
+                quality.quality_vs_speed.min(65)
+            } else {
+                quality.quality_vs_speed
+            };
+            let _ = codec_api.SetValue(
+                &CODECAPI_AVEncCommonQualityVsSpeed,
+                &variant_u32(effective_qvs),
+            );
             if matches!(codec, VideoCodec::H264Hw | VideoCodec::H264Sw) {
                 let _ = codec_api.SetValue(&CODECAPI_AVEncH264CABACEnable, &variant_bool(true));
             }
@@ -528,6 +598,7 @@ fn probe_gpu_writer(
     layout: &FrameLayout,
     fps: u32,
     codec: VideoCodec,
+    quality: EncodeQuality,
 ) -> Option<GpuWriterCfg> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -554,7 +625,7 @@ fn probe_gpu_writer(
                             out_h,
                             fps,
                             codec,
-                            EncodeQuality::default(),
+                            quality,
                             &[],
                         ) {
                             let ok = write_gpu_sample(
@@ -798,7 +869,7 @@ impl NativeRecorderHandle {
         let mut gpu_cfg: Option<GpuWriterCfg> = None;
         if codec.is_hardware() {
             if let Some(g) = gpu_ctx.as_ref() {
-                gpu_cfg = probe_gpu_writer(g, &frame_layout, clamped_fps, codec);
+                gpu_cfg = probe_gpu_writer(g, &frame_layout, clamped_fps, codec, quality);
             }
         }
         if gpu_cfg.is_none() && gpu_ctx.is_some() {
@@ -974,6 +1045,11 @@ impl NativeRecorderHandle {
             }
 
             let frame_interval = Duration::from_secs_f64(1.0 / (clamped_fps as f64));
+            // Scale the brief WGC phase-alignment wait to the frame budget so 120/144fps ticks
+            // (6.9-8.3ms) never waste 30% of their frame time waiting on static frames.
+            let phase_wait = Duration::from_micros(
+                ((frame_interval.as_micros() as u64) / 8).clamp(400, 2000),
+            );
 
             // Wait briefly for the first WGC frame
             let wait_deadline = Instant::now() + Duration::from_millis(1200);
@@ -1009,9 +1085,14 @@ impl NativeRecorderHandle {
             let mut single_last_pkt: Vec<Instant> = vec![capture_started; audio_streams.len()];
 
             while !stop_worker.load(Ordering::Relaxed) {
-                // Briefly wait up to 2.5ms if a fresh WGC frame is nearly ready on DWM refresh
-                if wgc.frame_seq.load(Ordering::Acquire) == last_copied_seq {
-                    wgc.wait_for_next_frame(last_copied_seq, Duration::from_micros(2500));
+                // Briefly wait if a fresh WGC frame is about to arrive on DWM refresh,
+                // only when we still have comfortable headroom before the next tick deadline.
+                let tick_deadline = capture_started
+                    + Duration::from_secs_f64(((master_tick + 1) as f64) / (clamped_fps as f64));
+                if wgc.frame_seq.load(Ordering::Acquire) == last_copied_seq
+                    && Instant::now() + phase_wait + Duration::from_millis(1) < tick_deadline
+                {
+                    wgc.wait_for_next_frame(last_copied_seq, phase_wait);
                 }
 
                 // 1. Grab latest WGC frame using O(1) pointer swap
