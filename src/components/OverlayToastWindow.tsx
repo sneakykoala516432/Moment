@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { Check, Circle, AlertCircle } from "lucide-react";
@@ -114,24 +114,30 @@ export function OverlayToastWindow() {
     };
   }, []);
 
-  useEffect(() => {
+  const syncHeight = useCallback(() => {
     const el = cardRef.current;
-    if (!toast || !el) return;
+    const seq = latestSeqRef.current;
+    if (!el || seq === null) return;
+    // Use untransformed layout height (offsetHeight/scrollHeight) rather than
+    // getBoundingClientRect(), which returns a 0.88x shrunken height during overlay-enter.
+    const naturalHeight = Math.max(el.offsetHeight, el.scrollHeight);
+    if (naturalHeight > 0) {
+      invoke("resize_overlay_window", {
+        height: Math.ceil(naturalHeight + 12),
+        seq,
+      }).catch(() => {});
+    }
+  }, []);
 
-    const syncHeight = () => {
-      const rect = el.getBoundingClientRect();
-      if (rect.height > 0) {
-        invoke("resize_overlay_window", {
-          height: Math.ceil(rect.height + 12),
-        }).catch(() => {});
-      }
-    };
+  useLayoutEffect(() => {
+    const el = cardRef.current;
+    if (!toast || !el || exiting) return;
 
     syncHeight();
     const ro = new ResizeObserver(syncHeight);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [toast]);
+  }, [toast, exiting, syncHeight]);
 
   if (!toast) return null;
 
@@ -163,6 +169,7 @@ export function OverlayToastWindow() {
               src={convertFileSrc(toast.preview_path)}
               alt=""
               draggable={false}
+              onLoad={syncHeight}
             />
           </div>
         )}

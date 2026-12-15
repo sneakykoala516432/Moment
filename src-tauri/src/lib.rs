@@ -10,6 +10,7 @@ mod recorder;
 mod screenshots;
 mod sound;
 mod telemetry;
+mod tray_menu;
 mod wgc_capture;
 
 use config::{
@@ -22,7 +23,6 @@ use recorder::{
 };
 use serde::Serialize;
 use std::str::FromStr;
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
@@ -2188,6 +2188,184 @@ fn spawn_session_lock_watcher(app: AppHandle) {
 #[cfg(not(target_os = "windows"))]
 fn spawn_session_lock_watcher(_app: AppHandle) {}
 
+pub(crate) fn show_main_window(app: &AppHandle, tab: Option<&str>) {
+    if let Some(win) = app.get_webview_window("main") {
+        resume_webview(&win);
+        let _ = win.emit("main-window-visibility", true);
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+    }
+    if let Some(t) = tab {
+        let _ = app.emit("tray-navigate", t);
+    }
+}
+
+pub(crate) fn execute_tray_action(app: &AppHandle, action: &str) {
+    match action {
+        "save-clip" => {
+            let app_bg = app.clone();
+            std::thread::spawn(move || {
+                let state = app_bg.state::<RecorderState>();
+                match save_replay_clip_inner(&state, Some(&app_bg)) {
+                    Ok(path) => {
+                        let file_name = std::path::Path::new(&path)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string());
+                        overlay::show_screen_notification(
+                            &app_bg,
+                            "Replay clip saved",
+                            file_name.as_deref(),
+                            "success",
+                        );
+                        let _ = app_bg.emit(
+                            "shortcut-action",
+                            ShortcutEventPayload {
+                                action: "replay_saved".into(),
+                                detail: Some(path),
+                                error: None,
+                            },
+                        );
+                    }
+                    Err(err) => {
+                        let (title, detail) = if let Some(d) =
+                            err.strip_prefix(config::STORAGE_LIMIT_ERR_PREFIX)
+                        {
+                            ("Storage limit reached", d)
+                        } else {
+                            telemetry::report_error("replay.save", &err);
+                            ("Failed to save replay", err.as_str())
+                        };
+                        overlay::show_screen_notification(
+                            &app_bg,
+                            title,
+                            Some(detail),
+                            "error",
+                        );
+                        let _ = app_bg.emit(
+                            "shortcut-action",
+                            ShortcutEventPayload {
+                                action: "replay_error".into(),
+                                detail: None,
+                                error: Some(detail.to_string()),
+                            },
+                        );
+                    }
+                }
+            });
+        }
+        "toggle-record" => {
+            let app_bg = app.clone();
+            std::thread::spawn(move || {
+                toggle_record_background(&app_bg);
+            });
+        }
+        "toggle-buffer" => {
+            let app_bg = app.clone();
+            std::thread::spawn(move || {
+                let state = app_bg.state::<RecorderState>();
+                let mode = state
+                    .inner
+                    .lock()
+                    .map(|g| g.mode)
+                    .unwrap_or(RecorderMode::Idle);
+                match mode {
+                    RecorderMode::Idle => {
+                        let cap = load_capture_settings();
+                        let encoder = cap.encoder.unwrap_or_else(|| "h264_mf".to_string());
+                        let fps = if cap.fps > 0 { cap.fps } else { 60 };
+                        let buf_secs = if cap.buffer_seconds >= 10 {
+                            cap.buffer_seconds
+                        } else {
+                            30
+                        };
+                        match start_replay_buffer_inner(
+                            &state,
+                            encoder,
+                            fps,
+                            cap.resolution,
+                            buf_secs,
+                            cap.audio_tracks,
+                        ) {
+                            Ok(_) => {
+                                overlay::show_screen_notification(
+                                    &app_bg,
+                                    "Clipping started",
+                                    Some("Listening in the background"),
+                                    "default",
+                                );
+                                let _ = app_bg.emit(
+                                    "shortcut-action",
+                                    ShortcutEventPayload {
+                                        action: "buffer_started".into(),
+                                        detail: None,
+                                        error: None,
+                                    },
+                                );
+                            }
+                            Err(err) => {
+                                overlay::show_screen_notification(
+                                    &app_bg,
+                                    "Clipping failed",
+                                    Some(&err),
+                                    "error",
+                                );
+                            }
+                        }
+                    }
+                    RecorderMode::Buffering => {
+                        let _ = stop_recording_inner(&state);
+                        overlay::show_screen_notification(
+                            &app_bg,
+                            "Clipping stopped",
+                            None,
+                            "default",
+                        );
+                        let _ = app_bg.emit(
+                            "shortcut-action",
+                            ShortcutEventPayload {
+                                action: "buffer_stopped".into(),
+                                detail: None,
+                                error: None,
+                            },
+                        );
+                    }
+                    RecorderMode::Recording => {
+                        overlay::show_screen_notification(
+                            &app_bg,
+                            "Recording in progress",
+                            Some("Stop recording first."),
+                            "error",
+                        );
+                    }
+                }
+            });
+        }
+        "open-clips" => show_main_window(app, Some("clips")),
+        "open-screenshots" => show_main_window(app, Some("screenshots")),
+        "open-settings" => show_main_window(app, Some("settings")),
+        "take-screenshot" => {
+            let app_bg = app.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(45));
+                let _ = screenshots::begin_screenshot_overlay(&app_bg);
+            });
+        }
+        "color-picker" => {
+            let app_bg = app.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(45));
+                let _ = screenshots::begin_color_picker_overlay(&app_bg);
+            });
+        }
+        "show" => show_main_window(app, None),
+        "quit" => {
+            graceful_shutdown(app);
+        }
+        _ => {}
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -2252,249 +2430,34 @@ pub fn run() {
                 &cfg.bookmark_shortcut,
             );
 
-            let save_clip_item =
-                MenuItem::with_id(app, "save-clip", "Save Replay Clip", true, None::<&str>)?;
-            let take_shot_item = MenuItem::with_id(
-                app,
-                "take-screenshot",
-                "Take Screenshot",
-                true,
-                None::<&str>,
-            )?;
-            let color_picker_item =
-                MenuItem::with_id(app, "color-picker", "Color Picker", true, None::<&str>)?;
-            let toggle_rec_item = MenuItem::with_id(
-                app,
-                "toggle-record",
-                "Start / Stop Recording",
-                true,
-                None::<&str>,
-            )?;
-            let toggle_buf_item = MenuItem::with_id(
-                app,
-                "toggle-buffer",
-                "Start / Stop Clipping",
-                true,
-                None::<&str>,
-            )?;
-            let sep1 = PredefinedMenuItem::separator(app)?;
-            let clips_item =
-                MenuItem::with_id(app, "open-clips", "Clip Library", true, None::<&str>)?;
-            let settings_item =
-                MenuItem::with_id(app, "open-settings", "Settings", true, None::<&str>)?;
-            let sep2 = PredefinedMenuItem::separator(app)?;
-            let show_item = MenuItem::with_id(app, "show", "Show Moment", true, None::<&str>)?;
-            let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-            let tray_menu = Menu::with_items(
-                app,
-                &[
-                    &save_clip_item,
-                    &take_shot_item,
-                    &color_picker_item,
-                    &toggle_rec_item,
-                    &toggle_buf_item,
-                    &sep1,
-                    &clips_item,
-                    &settings_item,
-                    &sep2,
-                    &show_item,
-                    &quit_item,
-                ],
-            )?;
-
-            let show_main_window = |app: &AppHandle, tab: Option<&str>| {
-                if let Some(win) = app.get_webview_window("main") {
-                    resume_webview(&win);
-                    let _ = win.emit("main-window-visibility", true);
-                    let _ = win.show();
-                    let _ = win.unminimize();
-                    let _ = win.set_focus();
-                }
-                if let Some(t) = tab {
-                    let _ = app.emit("tray-navigate", t);
-                }
-            };
-
             let mut tray_builder = TrayIconBuilder::with_id("main-tray")
-                .menu(&tray_menu)
                 .tooltip("Moment — Clipping & Instant Replay")
                 .show_menu_on_left_click(false)
-                .on_menu_event(move |app, event| match event.id.as_ref() {
-                    "save-clip" => {
-                        let app_bg = app.clone();
-                        std::thread::spawn(move || {
-                            let state = app_bg.state::<RecorderState>();
-                            match save_replay_clip_inner(&state, Some(&app_bg)) {
-                                Ok(path) => {
-                                    let file_name = std::path::Path::new(&path)
-                                        .file_name()
-                                        .map(|n| n.to_string_lossy().to_string());
-                                    overlay::show_screen_notification(
-                                        &app_bg,
-                                        "Replay clip saved",
-                                        file_name.as_deref(),
-                                        "success",
-                                    );
-                                    let _ = app_bg.emit(
-                                        "shortcut-action",
-                                        ShortcutEventPayload {
-                                            action: "replay_saved".into(),
-                                            detail: Some(path),
-                                            error: None,
-                                        },
-                                    );
-                                }
-                                Err(err) => {
-                                    let (title, detail) = if let Some(d) =
-                                        err.strip_prefix(config::STORAGE_LIMIT_ERR_PREFIX)
-                                    {
-                                        ("Storage limit reached", d)
-                                    } else {
-                                        telemetry::report_error("replay.save", &err);
-                                        ("Failed to save replay", err.as_str())
-                                    };
-                                    overlay::show_screen_notification(
-                                        &app_bg,
-                                        title,
-                                        Some(detail),
-                                        "error",
-                                    );
-                                    let _ = app_bg.emit(
-                                        "shortcut-action",
-                                        ShortcutEventPayload {
-                                            action: "replay_error".into(),
-                                            detail: None,
-                                            error: Some(detail.to_string()),
-                                        },
-                                    );
-                                }
-                            }
-                        });
-                    }
-                    "toggle-record" => {
-                        let app_bg = app.clone();
-                        std::thread::spawn(move || {
-                            toggle_record_background(&app_bg);
-                        });
-                    }
-                    "toggle-buffer" => {
-                        let app_bg = app.clone();
-                        std::thread::spawn(move || {
-                            let state = app_bg.state::<RecorderState>();
-                            let mode = state
-                                .inner
-                                .lock()
-                                .map(|g| g.mode)
-                                .unwrap_or(RecorderMode::Idle);
-                            match mode {
-                                RecorderMode::Idle => {
-                                    let cap = load_capture_settings();
-                                    let encoder =
-                                        cap.encoder.unwrap_or_else(|| "h264_mf".to_string());
-                                    let fps = if cap.fps > 0 { cap.fps } else { 60 };
-                                    let buf_secs = if cap.buffer_seconds >= 10 {
-                                        cap.buffer_seconds
-                                    } else {
-                                        30
-                                    };
-                                    match start_replay_buffer_inner(
-                                        &state,
-                                        encoder,
-                                        fps,
-                                        cap.resolution,
-                                        buf_secs,
-                                        cap.audio_tracks,
-                                    ) {
-                                        Ok(_) => {
-                                            overlay::show_screen_notification(
-                                                &app_bg,
-                                                "Clipping started",
-                                                Some("Listening in the background"),
-                                                "default",
-                                            );
-                                            let _ = app_bg.emit(
-                                                "shortcut-action",
-                                                ShortcutEventPayload {
-                                                    action: "buffer_started".into(),
-                                                    detail: None,
-                                                    error: None,
-                                                },
-                                            );
-                                        }
-                                        Err(err) => {
-                                            overlay::show_screen_notification(
-                                                &app_bg,
-                                                "Clipping failed",
-                                                Some(&err),
-                                                "error",
-                                            );
-                                        }
-                                    }
-                                }
-                                RecorderMode::Buffering => {
-                                    let _ = stop_recording_inner(&state);
-                                    overlay::show_screen_notification(
-                                        &app_bg,
-                                        "Clipping stopped",
-                                        None,
-                                        "default",
-                                    );
-                                    let _ = app_bg.emit(
-                                        "shortcut-action",
-                                        ShortcutEventPayload {
-                                            action: "buffer_stopped".into(),
-                                            detail: None,
-                                            error: None,
-                                        },
-                                    );
-                                }
-                                RecorderMode::Recording => {
-                                    overlay::show_screen_notification(
-                                        &app_bg,
-                                        "Recording in progress",
-                                        Some("Stop recording first."),
-                                        "error",
-                                    );
-                                }
-                            }
-                        });
-                    }
-                    "open-clips" => show_main_window(app, Some("clips")),
-                    "open-settings" => show_main_window(app, Some("settings")),
-                    "take-screenshot" => {
-                        let app_bg = app.clone();
-                        std::thread::spawn(move || {
-                            std::thread::sleep(std::time::Duration::from_millis(120));
-                            let _ = screenshots::begin_screenshot_overlay(&app_bg);
-                        });
-                    }
-                    "color-picker" => {
-                        let app_bg = app.clone();
-                        std::thread::spawn(move || {
-                            std::thread::sleep(std::time::Duration::from_millis(120));
-                            let _ = screenshots::begin_color_picker_overlay(&app_bg);
-                        });
-                    }
-                    "show" => show_main_window(app, None),
-                    "quit" => {
-                        graceful_shutdown(app);
-                    }
-                    _ => {}
-                })
                 .on_tray_icon_event(|tray, event| {
                     if let TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
+                        button,
+                        button_state,
+                        position,
                         ..
                     } = event
                     {
                         let app = tray.app_handle();
-                        if let Some(win) = app.get_webview_window("main") {
-                            resume_webview(&win);
-                            let _ = win.emit("main-window-visibility", true);
-                            let _ = win.show();
-                            let _ = win.unminimize();
-                            let _ = win.set_focus();
+                        match (button, button_state) {
+                            (MouseButton::Left, MouseButtonState::Up) => {
+                                tray_menu::hide_tray_menu_inner(app, false);
+                                show_main_window(app, None);
+                            }
+                            (MouseButton::Right, MouseButtonState::Down) => {
+                                tray_menu::on_tray_right_down(app);
+                            }
+                            (MouseButton::Right, MouseButtonState::Up) => {
+                                tray_menu::on_tray_right_up(
+                                    app,
+                                    position.x.round() as i32,
+                                    position.y.round() as i32,
+                                );
+                            }
+                            _ => {}
                         }
                     }
                 });
@@ -2579,6 +2542,19 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if window.label() == "tray-menu" {
+                match event {
+                    WindowEvent::Focused(false) => {
+                        tray_menu::on_window_blur(window.app_handle());
+                    }
+                    WindowEvent::CloseRequested { api, .. } => {
+                        api.prevent_close();
+                        tray_menu::hide_tray_menu_inner(window.app_handle(), false);
+                    }
+                    _ => {}
+                }
+                return;
+            }
             if window.label() == "main" {
                 if let WindowEvent::CloseRequested { api, .. } = event {
                     api.prevent_close();
@@ -2650,6 +2626,10 @@ pub fn run() {
             overlay::notify_screen,
             overlay::get_latest_overlay_toast,
             overlay::resize_overlay_window,
+            tray_menu::get_tray_menu_state,
+            tray_menu::show_tray_menu_ready,
+            tray_menu::hide_tray_menu,
+            tray_menu::tray_menu_action,
             screenshots::trigger_screenshot,
             screenshots::trigger_color_picker,
             screenshots::get_frozen_screenshot,

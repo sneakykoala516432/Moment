@@ -22,7 +22,7 @@ pub struct OverlayToastPayload {
 const OVERLAY_W: f64 = 420.0;
 const OVERLAY_H: f64 = 128.0;
 const OVERLAY_MAX_H: f64 = 520.0;
-const OVERLAY_PREVIEW_EXTRA_H: f64 = 152.0;
+const OVERLAY_PREVIEW_EXTRA_H: f64 = 192.0;
 const OVERLAY_MARGIN: f64 = 20.0;
 
 fn estimate_overlay_height(title: &str, detail: Option<&str>, has_preview: bool) -> f64 {
@@ -385,7 +385,12 @@ pub fn show_screen_notification_with_preview(
 }
 
 #[tauri::command]
-pub fn resize_overlay_window(app: AppHandle, height: f64) {
+pub fn resize_overlay_window(app: AppHandle, height: f64, seq: Option<u64>) {
+    if let Some(s) = seq {
+        if OVERLAY_SEQ.load(Ordering::SeqCst) != s {
+            return;
+        }
+    }
     let clamped_h = height.clamp(72.0, OVERLAY_MAX_H);
     let app_main = app.clone();
     let _ = app.run_on_main_thread(move || {

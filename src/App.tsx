@@ -35,6 +35,7 @@ import { SettingsView } from "./components/SettingsView";
 import { ToastContainer } from "./components/ToastContainer";
 import { OverlayToastWindow } from "./components/OverlayToastWindow";
 import { ScreenshotOverlay } from "./components/ScreenshotOverlay";
+import { TrayMenuWindow } from "./components/TrayMenuWindow";
 import type {
   AudioTrackInput,
   AvailableUpdateInfo,
@@ -141,6 +142,9 @@ export function App() {
   }
   if (window.location.search.includes("screenshot=1")) {
     return <ScreenshotOverlay />;
+  }
+  if (window.location.search.includes("tray-menu=1")) {
+    return <TrayMenuWindow />;
   }
 
   const [report, setReport] = useState<EnvironmentReport | null>(null);

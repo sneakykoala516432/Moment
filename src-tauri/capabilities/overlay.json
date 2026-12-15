@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "overlays",
-  "description": "Minimal capability for notification and screenshot overlay windows",
-  "windows": ["overlay", "screenshot-overlay"],
+  "description": "Minimal capability for notification, screenshot, and tray menu overlay windows",
+  "windows": ["overlay", "screenshot-overlay", "tray-menu"],
   "permissions": [
     "core:default"
   ]
