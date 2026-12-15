@@ -1901,11 +1901,11 @@ export const SettingsView = memo(function SettingsView({
               </div>
             </div>
             <div className="sound-controls">
-              {Math.round(uiZoom * 100) !== 100 && (
+              {Math.round(uiZoom * 100) !== 120 && (
                 <button
                   type="button"
                   className="btn btn-secondary btn-sm"
-                  onClick={() => onChangeUiZoom(1)}
+                  onClick={() => onChangeUiZoom(1.2)}
                 >
                   Reset
                 </button>
@@ -1916,7 +1916,7 @@ export const SettingsView = memo(function SettingsView({
                     <input
                       type="range"
                       min={75}
-                      max={135}
+                      max={150}
                       step={5}
                       value={Math.round(uiZoom * 100)}
                       className="duration-slider"

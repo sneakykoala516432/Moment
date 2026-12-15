@@ -65,6 +65,8 @@ const DEFAULT_PROFILE_STATS: ProfileStats = {
   first_used_epoch: 0,
 };
 
+const DEFAULT_UI_ZOOM = 1.2;
+
 const DEFAULT_STATUS: RecorderStatus = {
   mode: "idle",
   elapsed_seconds: 0,
@@ -457,8 +459,17 @@ export function App() {
     selectedText: string;
   }>();
   const [uiZoom, setUiZoom] = useState<number>(() => {
-    const saved = Number(localStorage.getItem("moment_ui_zoom"));
-    return Number.isFinite(saved) && saved >= 0.6 && saved <= 1.75 ? saved : 1;
+    const raw = localStorage.getItem("moment_ui_zoom");
+    const saved = raw === null ? NaN : Number(raw);
+    if (!localStorage.getItem("moment_ui_zoom_default_v2")) {
+      localStorage.setItem("moment_ui_zoom_default_v2", "1");
+      if (!Number.isFinite(saved) || Math.abs(saved - 1) < 0.001) {
+        return DEFAULT_UI_ZOOM;
+      }
+    }
+    return Number.isFinite(saved) && saved >= 0.6 && saved <= 1.75
+      ? saved
+      : DEFAULT_UI_ZOOM;
   });
 
   const applyZoom = useCallback((nextZoom: number) => {
@@ -688,7 +699,7 @@ export function App() {
         applyZoom(uiZoom - 0.1);
       } else if (e.key === "0" || e.code === "Numpad0") {
         e.preventDefault();
-        applyZoom(1);
+        applyZoom(DEFAULT_UI_ZOOM);
       }
     };
 
@@ -1806,7 +1817,7 @@ export function App() {
           type="button"
           className="context-item"
           onClick={() => {
-            applyZoom(1);
+            applyZoom(DEFAULT_UI_ZOOM);
             closeGlobalMenu();
           }}
         >
@@ -2415,7 +2426,7 @@ export function App() {
       localStorage.removeItem("moment_theme");
       setReducedMotion(false);
       localStorage.removeItem("moment_reduced_motion");
-      applyZoom(1);
+      applyZoom(DEFAULT_UI_ZOOM);
       pushToast("Settings reset", "All settings restored to factory defaults.", "success", undefined, "reset");
     } catch (err) {
       pushToast("Reset failed", String(err), "error");
@@ -2632,11 +2643,11 @@ export function App() {
                 {report?.all_required_ready ? "System ready" : "Setup needed"}
               </span>
             )}
-            {!sidebarCollapsed && uiZoom !== 1 && (
+            {!sidebarCollapsed && uiZoom !== DEFAULT_UI_ZOOM && (
               <button
                 type="button"
                 className="zoom-reset-pill"
-                onClick={() => applyZoom(1)}
+                onClick={() => applyZoom(DEFAULT_UI_ZOOM)}
                 title="Reset UI scale (Ctrl+0)"
               >
                 {Math.round(uiZoom * 100)}%
