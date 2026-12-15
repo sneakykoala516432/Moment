@@ -6,6 +6,7 @@ mod env_check;
 mod library;
 mod mf_recorder;
 mod overlay;
+mod profile;
 mod recorder;
 mod screenshots;
 mod sound;
@@ -604,6 +605,7 @@ pub fn sync_asset_protocol_scope(app: &AppHandle) {
 }
 
 fn graceful_shutdown(app: &AppHandle) {
+    profile::flush_usage_time();
     screenshots::clear_frozen_capture();
     let state = app.state::<RecorderState>();
     let _ = stop_recording_inner(&state);
@@ -2692,6 +2694,7 @@ pub fn run() {
             }
 
             sync_asset_protocol_scope(app.handle());
+            profile::start_usage_tracker();
             std::thread::spawn(|| {
                 clips::cleanup_orphan_caches();
             });
@@ -2843,6 +2846,10 @@ pub fn run() {
             tray_menu::show_tray_menu_ready,
             tray_menu::hide_tray_menu,
             tray_menu::tray_menu_action,
+            profile::get_profile_stats,
+            profile::set_profile_username,
+            profile::pick_profile_avatar,
+            profile::clear_profile_avatar,
             screenshots::trigger_screenshot,
             screenshots::trigger_color_picker,
             screenshots::get_frozen_screenshot,

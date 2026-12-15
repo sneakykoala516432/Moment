@@ -195,3 +195,12 @@ export interface PendingWhatsNew {
   version: string;
   notes: string | null;
 }
+
+export interface ProfileStats {
+  username: string;
+  avatar_path: string | null;
+  total_clips_captured: number;
+  total_screenshots_captured: number;
+  total_usage_seconds: number;
+  first_used_epoch: number;
+}

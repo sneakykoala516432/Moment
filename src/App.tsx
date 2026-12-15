@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { emit, listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
+  Home,
   Film,
   Camera,
   Settings,
@@ -27,6 +28,7 @@ import {
 import { DONATION_LINKS, CRYPTO_WALLETS, isPlaceholderValue } from "./donations";
 import { SetupScreen } from "./components/SetupScreen";
 import { useAnimatedMenu } from "./hooks/useAnimatedMenu";
+import { HomeView } from "./components/HomeView";
 import { ClipsView } from "./components/ClipsView";
 import { ScreenshotsView } from "./components/ScreenshotsView";
 import { SettingsView } from "./components/SettingsView";
@@ -45,13 +47,23 @@ import type {
   LibraryMeta,
   NotificationFilters,
   PendingWhatsNew,
+  ProfileStats,
   RecorderStatus,
   ScreenshotItem,
   ToastItem,
 } from "./types";
 import "./App.css";
 
-type Tab = "clips" | "screenshots" | "settings";
+type Tab = "home" | "clips" | "screenshots" | "settings";
+
+const DEFAULT_PROFILE_STATS: ProfileStats = {
+  username: "",
+  avatar_path: null,
+  total_clips_captured: 0,
+  total_screenshots_captured: 0,
+  total_usage_seconds: 0,
+  first_used_epoch: 0,
+};
 
 const DEFAULT_STATUS: RecorderStatus = {
   mode: "idle",
@@ -150,8 +162,9 @@ export function App() {
   const [downloading, setDownloading] = useState(false);
   const [installError, setInstallError] = useState<string | null>(null);
   const [enteredApp, setEnteredApp] = useState(true);
-  const [activeTab, setActiveTab] = useState<Tab>("clips");
+  const [activeTab, setActiveTab] = useState<Tab>("home");
   const [windowVisible, setWindowVisible] = useState<boolean>(true);
+  const [profileStats, setProfileStats] = useState<ProfileStats>(DEFAULT_PROFILE_STATS);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(
     () => localStorage.getItem("moment_sidebar_collapsed") === "1"
   );
@@ -1011,6 +1024,7 @@ export function App() {
       refreshStatus();
       if (p.action === "replay_saved") {
         refreshClips();
+        invoke<ProfileStats>("get_profile_stats").then(setProfileStats).catch(() => {});
         invoke<LibraryMeta>("get_library_meta").then(setLibraryMeta).catch(() => {});
         const fileName = p.detail?.split(/[\\/]/).pop() ?? "Replay saved";
         pushToast(`Replay clip saved (${clipShortcut})`, fileName, "success", undefined, "film");
@@ -1024,6 +1038,7 @@ export function App() {
         );
       } else if (p.action === "recording_stopped") {
         refreshClips();
+        invoke<ProfileStats>("get_profile_stats").then(setProfileStats).catch(() => {});
         invoke<LibraryMeta>("get_library_meta").then(setLibraryMeta).catch(() => {});
         pushToast(
           `Recording stopped (${recordShortcut})`,
@@ -1051,6 +1066,7 @@ export function App() {
     const unlistenShotSaved = listen<string>("screenshot-saved", () => {
       refreshScreenshots();
       refreshStorageSense();
+      invoke<ProfileStats>("get_profile_stats").then(setProfileStats).catch(() => {});
     });
 
     const unlistenShotBlocked = listen<string>("screenshot-storage-blocked", (event) => {
@@ -1085,6 +1101,7 @@ export function App() {
         refreshStatus();
         refreshClips();
         refreshScreenshots();
+        invoke<ProfileStats>("get_profile_stats").then(setProfileStats).catch(() => {});
       } else {
         // Release media elements and drop cached library lists while hidden in the tray
         document.querySelectorAll<HTMLMediaElement>("video, audio").forEach((el) => {
@@ -1112,6 +1129,23 @@ export function App() {
       unlistenWinVis.then((unlisten) => unlisten());
     };
   }, [upsertToast, refreshStatus, refreshClips, refreshScreenshots, refreshStorageSense, pushToast, clipShortcut, recordShortcut]);
+
+  const refreshProfileStats = useCallback(() => {
+    invoke<ProfileStats>("get_profile_stats")
+      .then(setProfileStats)
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    refreshProfileStats();
+  }, [refreshProfileStats]);
+
+  useEffect(() => {
+    if (!windowVisible || activeTab !== "home") return;
+    refreshProfileStats();
+    const id = window.setInterval(refreshProfileStats, 30_000);
+    return () => window.clearInterval(id);
+  }, [windowVisible, activeTab, refreshProfileStats]);
 
   useEffect(() => {
     if (activeTab === "settings") {
@@ -2526,6 +2560,15 @@ export function App() {
       >
         <nav className="nav-list">
           <button
+            className={`nav-item ${activeTab === "home" ? "active" : ""}`}
+            onClick={() => setActiveTab("home")}
+            aria-label="Home"
+            data-tooltip="Home"
+          >
+            <Home size={15} />
+            {!sidebarCollapsed && <span>Home</span>}
+          </button>
+          <button
             className={`nav-item ${activeTab === "clips" ? "active" : ""}`}
             onClick={() => setActiveTab("clips")}
             aria-label="Clips"
@@ -2605,10 +2648,23 @@ export function App() {
 
       <div
         className={`main-stage${
-          activeTab === "clips" || activeTab === "screenshots" ? " has-bottom-fade" : ""
+          activeTab === "home" || activeTab === "clips" || activeTab === "screenshots"
+            ? " has-bottom-fade"
+            : ""
         }`}
       >
         <main className="main-content">
+        {windowVisible && activeTab === "home" && (
+          <div className="tab-pane">
+            <HomeView
+              profile={profileStats}
+              status={status}
+              clips={clips}
+              screenshots={screenshots}
+              onNavigateTab={(tab) => setActiveTab(tab)}
+            />
+          </div>
+        )}
         {windowVisible && activeTab === "clips" && (
           <div className="tab-pane">
             <ClipsView
@@ -2827,7 +2883,7 @@ export function App() {
           </div>
         )}
         </main>
-        {(activeTab === "clips" || activeTab === "screenshots") && (
+        {(activeTab === "home" || activeTab === "clips" || activeTab === "screenshots") && (
           <div className="page-bottom-fade" aria-hidden="true" />
         )}
       </div>

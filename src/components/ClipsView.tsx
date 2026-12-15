@@ -1,9 +1,6 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import {
-  Circle,
-  Square,
-  Zap,
   FolderOpen,
   Folder,
   FolderPlus,
@@ -12,7 +9,6 @@ import {
   Play,
   RefreshCw,
   Film,
-  Radio,
   AlertCircle,
   Info,
   X,
@@ -96,13 +92,6 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function formatBufferDuration(secs: number): string {
-  if (secs < 60) return `${secs}s`;
-  const m = Math.floor(secs / 60);
-  const s = secs % 60;
-  return s === 0 ? `${m}m` : `${m}m ${s}s`;
-}
-
 export const ClipsView = memo(function ClipsView({
   report,
   status,
@@ -117,14 +106,8 @@ export const ClipsView = memo(function ClipsView({
   onCopyClipToClipboard,
   onExportClipForDiscord,
   onClipExported,
-  clipShortcut,
-  recordShortcut,
   bookmarkShortcut,
   onRefreshClips,
-  onStartRecording,
-  onStopRecording,
-  onStartBuffer,
-  onSaveReplay,
   onRestartRecorder,
   onDeleteClips,
   onOpenFolder,
@@ -357,9 +340,6 @@ export const ClipsView = memo(function ClipsView({
   ]);
 
   const toolsReady = Boolean(report?.ffmpeg_path);
-  const isIdle = status.mode === "idle";
-  const isRecording = status.mode === "recording";
-  const isBuffering = status.mode === "buffering";
 
   const runAction = async (fn: () => Promise<void>) => {
     setBusy(true);
@@ -619,108 +599,36 @@ export const ClipsView = memo(function ClipsView({
           }}
         />
       )}
-      {/* Top Bar: Status, Keybinds, Duration & Capture Controls */}
-      <section className="capture-bar" onClick={(e) => e.stopPropagation()}>
-        <div className="capture-bar-top">
-          <div className="capture-status">
-            <span className={`live-pill pill-${status.mode}`}>
-              <Radio size={13} />
-              {isIdle && "Idle"}
-              {isRecording &&
-                `Recording ${formatDuration(status.elapsed_seconds)}`}
-              {isBuffering &&
-                `Clipping Active (${formatBufferDuration(status.buffer_seconds)})`}
-            </span>
-
-            {!toolsReady && (
+      {(!toolsReady || actionError || status.last_error) && (
+        <section className="capture-bar" onClick={(e) => e.stopPropagation()}>
+          {!toolsReady && (
+            <div className="capture-status">
               <span className="warn-pill">
                 <AlertCircle size={13} /> Clip tools missing — install in Settings → Advanced
               </span>
-            )}
-          </div>
-
-          <div className="capture-controls">
-            {isIdle && (
-              <>
-                <button
-                  className="btn btn-accent"
-                  disabled={!toolsReady || busy}
-                  onClick={() => runAction(onStartBuffer)}
-                >
-                  <Zap size={15} /> Start Clipping
-                </button>
-                <button
-                  className="btn btn-danger"
-                  disabled={busy}
-                  onClick={() => runAction(onStartRecording)}
-                >
-                  <Circle size={14} fill="currentColor" /> Record Screen
-                  <kbd className="kbd-hint">{recordShortcut}</kbd>
-                </button>
-              </>
-            )}
-
-            {isBuffering && (
-              <>
-                <button
-                  className="btn btn-accent"
-                  disabled={busy}
-                  onClick={() => runAction(onSaveReplay)}
-                >
-                  <Zap size={15} /> Save Last {formatBufferDuration(status.buffer_seconds)}
-                  <kbd className="kbd-hint kbd-dark">{clipShortcut}</kbd>
-                </button>
-                <button
-                  className="btn btn-secondary"
-                  disabled={busy}
-                  onClick={() => runAction(onStopRecording)}
-                >
-                  <Square size={14} fill="currentColor" /> Stop Clipping
-                </button>
-                <button
-                  className="btn btn-danger"
-                  disabled={busy}
-                  onClick={() => runAction(onStartRecording)}
-                >
-                  <Circle size={14} fill="currentColor" /> Record Screen
-                  <kbd className="kbd-hint">{recordShortcut}</kbd>
-                </button>
-              </>
-            )}
-
-            {isRecording && (
-              <button
-                className="btn btn-danger"
-                disabled={busy}
-                onClick={() => runAction(onStopRecording)}
-              >
-                <Square size={14} fill="currentColor" /> Stop Recording
-                <kbd className="kbd-hint">{recordShortcut}</kbd>
-              </button>
-            )}
-          </div>
-        </div>
-
-        {(actionError || status.last_error) && (() => {
-          const errMsg = actionError ?? status.last_error ?? "";
-          const isAlreadyActive = errMsg.toLowerCase().includes("already active");
-          return (
-            <div className="error-inline">
-              <span>{errMsg}</span>
-              {isAlreadyActive && (
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  disabled={busy}
-                  onClick={() => runAction(onRestartRecorder)}
-                >
-                  <RefreshCw size={13} className={busy ? "spin" : ""} /> Restart Recorder
-                </button>
-              )}
             </div>
-          );
-        })()}
-      </section>
+          )}
+          {(actionError || status.last_error) && (() => {
+            const errMsg = actionError ?? status.last_error ?? "";
+            const isAlreadyActive = errMsg.toLowerCase().includes("already active");
+            return (
+              <div className="error-inline">
+                <span>{errMsg}</span>
+                {isAlreadyActive && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={busy}
+                    onClick={() => runAction(onRestartRecorder)}
+                  >
+                    <RefreshCw size={13} className={busy ? "spin" : ""} /> Restart Recorder
+                  </button>
+                )}
+              </div>
+            );
+          })()}
+        </section>
+      )}
 
       {/* Clips Library */}
       <section className="library-section">
@@ -915,11 +823,8 @@ export const ClipsView = memo(function ClipsView({
                 <Film size={32} />
                 <h3>No clips yet</h3>
                 <p>
-                  Start Clipping and press{" "}
-                  <kbd className="kbd-hint">{clipShortcut}</kbd> to save instant
-                  moments, or hit Record Screen (
-                  <kbd className="kbd-hint">{recordShortcut}</kbd>) to record directly
-                  to your library.
+                  Capture instant replays or recordings from the Home page or with your
+                  global shortcuts to see them here.
                 </p>
               </>
             )}

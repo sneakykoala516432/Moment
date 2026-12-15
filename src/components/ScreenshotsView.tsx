@@ -15,7 +15,6 @@ import {
   Image as ImageIcon,
   Info,
   Pencil,
-  Pipette,
   RefreshCw,
   Star,
   Trash2,
@@ -87,18 +86,13 @@ export const ScreenshotsView = memo(function ScreenshotsView({
   onDeleteFolder,
   onAssignToFolder,
   screenshotsDir,
-  screenshotShortcut,
-  colorPickerShortcut,
   onRefreshScreenshots,
-  onTakeScreenshot,
-  onPickColor,
   onDeleteScreenshots,
   onOpenScreenshotsFolder,
   onCopyScreenshot,
   onScreenshotEdited,
   actionError,
 }: ScreenshotsViewProps) {
-  const [busy, setBusy] = useState(false);
   const [viewingShot, setViewingShot] = useState<ScreenshotItem | null>(null);
   const [editingShot, setEditingShot] = useState<ScreenshotItem | null>(null);
   const [detailsShot, setDetailsShot] = useState<ScreenshotItem | null>(null);
@@ -343,24 +337,6 @@ export const ScreenshotsView = memo(function ScreenshotsView({
     pendingDeletePaths.length,
   ]);
 
-  const handleCapture = async () => {
-    setBusy(true);
-    try {
-      await onTakeScreenshot();
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleColorPick = async () => {
-    setBusy(true);
-    try {
-      await onPickColor();
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const handleCardClick = (
     e: React.MouseEvent,
     shot: ScreenshotItem,
@@ -580,40 +556,11 @@ export const ScreenshotsView = memo(function ScreenshotsView({
         />
       )}
 
-      {/* Top Bar: Screenshot Capture Action */}
-      <section className="capture-bar" onClick={(e) => e.stopPropagation()}>
-        <div className="capture-bar-top">
-          <div className="capture-status">
-            <span className="live-pill pill-idle">
-              <Camera size={13} />
-              Region Snipping Ready
-            </span>
-          </div>
-
-          <div className="capture-controls">
-            <button
-              className="btn btn-secondary"
-              disabled={busy}
-              onClick={handleColorPick}
-              title="Freeze screen and pick any pixel color with a magnifying glass"
-            >
-              <Pipette size={14} /> Color Picker
-              <kbd className="kbd-hint">{colorPickerShortcut}</kbd>
-            </button>
-            <button
-              className="btn btn-accent"
-              disabled={busy}
-              onClick={handleCapture}
-              title="Freeze screen and drag to capture a screenshot"
-            >
-              <Camera size={14} /> Take Screenshot
-              <kbd className="kbd-hint kbd-dark">{screenshotShortcut}</kbd>
-            </button>
-          </div>
-        </div>
-
-        {actionError && <div className="error-inline">{actionError}</div>}
-      </section>
+      {actionError && (
+        <section className="capture-bar" onClick={(e) => e.stopPropagation()}>
+          <div className="error-inline">{actionError}</div>
+        </section>
+      )}
 
       {/* Screenshots Library */}
       <section className="library-section">
@@ -817,9 +764,8 @@ export const ScreenshotsView = memo(function ScreenshotsView({
                 <Camera size={32} />
                 <h3>No screenshots yet</h3>
                 <p>
-                  Click Take Screenshot above or press{" "}
-                  <kbd className="kbd-hint">{screenshotShortcut}</kbd> to freeze the
-                  screen and capture a region to your library.
+                  Capture a screenshot from the Home page or with your global shortcut
+                  to save it to your library.
                 </p>
               </>
             )}

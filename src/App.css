@@ -5421,3 +5421,361 @@ body.tray-menu-mode #root {
   font-size: 11px;
   color: var(--muted);
 }
+
+/* ================================
+   Home Page (Status, Stats & Recents)
+   ================================ */
+.home-view {
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+  width: 100%;
+  padding-bottom: 104px;
+}
+
+.home-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.home-title {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  color: var(--text);
+}
+
+.home-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.home-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+
+.home-status-pill.is-buffering .home-status-dot {
+  background: #4ade80;
+  box-shadow: 0 0 8px rgba(74, 222, 128, 0.6);
+}
+
+.home-status-pill.is-recording {
+  border-color: rgba(248, 113, 113, 0.35);
+  color: #f87171;
+}
+
+.home-status-pill.is-recording .home-status-dot {
+  background: #f87171;
+  box-shadow: 0 0 8px rgba(248, 113, 113, 0.7);
+  animation: tray-rec-pulse 1.4s ease-in-out infinite;
+}
+
+.home-stats-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.home-stat-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 20px 22px;
+  border-radius: 13px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  text-align: left;
+  color: var(--text);
+  transition: border-color 0.14s ease, background 0.14s ease, transform 0.14s ease;
+}
+
+.home-stat-card.is-clickable {
+  cursor: pointer;
+}
+
+.home-stat-card.is-clickable:hover {
+  border-color: var(--border-strong);
+  background: var(--surface-2);
+  transform: translateY(-1px);
+}
+
+.home-stat-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.home-stat-label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.home-stat-icon {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.home-stat-value {
+  font-size: 30px;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  line-height: 1.1;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+
+.home-stat-sub {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.home-section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.home-section-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.home-section-header h2 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  letter-spacing: -0.01em;
+}
+
+.home-section-link {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  padding: 2px 4px;
+  border-radius: 5px;
+  transition: color 0.12s ease;
+}
+
+.home-section-link:hover {
+  color: var(--text);
+}
+
+.home-recent-grid {
+  display: grid;
+  gap: 12px;
+}
+
+.home-recent-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px;
+  border-radius: 11px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+  transition: border-color 0.14s ease, background 0.14s ease, transform 0.14s ease;
+}
+
+.home-recent-card:hover {
+  border-color: var(--border-strong);
+  background: var(--surface-2);
+  transform: translateY(-1px);
+}
+
+.home-recent-thumb {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  border-radius: 7px;
+  overflow: hidden;
+  background: var(--surface-2);
+}
+
+.home-recent-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.home-recent-placeholder {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+}
+
+.home-recent-badge {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: rgba(0, 0, 0, 0.74);
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.home-recent-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 2px 2px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.home-recent-name span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 820px) {
+  .home-stats-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* ================================
+   Global Squircle UI Geometry
+   ================================ */
+@supports (corner-shape: squircle) {
+  *,
+  *::before,
+  *::after {
+    corner-shape: squircle;
+  }
+
+  /* Keep true micro-dots, toggle switches, slider thumbs & carets circular */
+  .req-dot,
+  .nav-dot,
+  .mini-dot,
+  .tray-status-dot,
+  .home-status-dot,
+  .theme-swatch-dot,
+  .toggle-switch,
+  .toggle-thumb,
+  .clip-play-badge,
+  .ccp-sv-thumb,
+  .ccp-hue-bar,
+  .ccp-hue-thumb,
+  .image-swatch,
+  .fx-color-dot,
+  .storage-sense-bar,
+  .storage-sense-bar-fill,
+  .sidebar.is-collapsed [data-tooltip]::before,
+  ::-webkit-scrollbar-thumb {
+    corner-shape: round;
+  }
+
+  /* Large surfaces & modals */
+  .modal-card,
+  .setup-card,
+  .settings-card,
+  .donate-modal-card {
+    border-radius: 20px;
+  }
+
+  /* Medium cards, stat tiles & overlays */
+  .home-stat-card,
+  .capture-bar,
+  .toast-card,
+  .overlay-toast-card,
+  .clip-card,
+  .home-recent-card,
+  .color-loupe {
+    border-radius: 16px;
+  }
+
+  /* Context menus, popovers & option cards */
+  .context-menu,
+  .context-menu.tray-context-menu,
+  .custom-select-menu,
+  .aspect-picker-menu,
+  .donate-link-card,
+  .donate-crypto-row,
+  .theme-card,
+  .keybind-row {
+    border-radius: 14px;
+  }
+
+  /* Media thumbnails & previews */
+  .clip-thumb,
+  .home-recent-thumb,
+  .overlay-toast-preview img,
+  .color-loupe-canvas {
+    border-radius: 12px;
+  }
+
+  /* Primary interactive controls, nav buttons & tooltips */
+  .btn,
+  .nav-item,
+  .custom-select-trigger,
+  .home-stat-icon,
+  .library-tab-btn,
+  .sidebar.is-collapsed [data-tooltip]::after {
+    border-radius: 12px;
+  }
+
+  /* Squircle pills & badges */
+  .filter-pill,
+  .home-status-pill,
+  .live-pill,
+  .warn-pill,
+  .donate-crypto-badge {
+    border-radius: 14px;
+  }
+
+  /* Menu items & compact inner chips */
+  .context-item,
+  .custom-select-option,
+  .aspect-picker-option,
+  .theme-swatch,
+  .color-loupe-swatch,
+  .home-recent-badge {
+    border-radius: 9px;
+  }
+}

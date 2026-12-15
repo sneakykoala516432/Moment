@@ -1447,6 +1447,9 @@ pub async fn save_screenshot_crop(
     .map_err(|e| format!("Screenshot save task failed: {e}"))??;
 
     crate::sound::play_configured_clip_sound();
+    if saved_path.is_some() || copy_clip {
+        crate::profile::record_screenshot_captured();
+    }
     if let Some(ref path_str) = saved_path {
         let file_name = Path::new(path_str)
             .file_name()

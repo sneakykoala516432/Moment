@@ -475,8 +475,11 @@ pub fn stop_recording_detach_resume(
     };
 
     if let Some((path, bms)) = saved_rec_bookmarks {
-        if !bms.is_empty() && path.is_file() {
-            let _ = crate::library::set_clip_bookmarks_inner(&path.to_string_lossy(), bms);
+        if path.is_file() {
+            crate::profile::record_clip_captured();
+            if !bms.is_empty() {
+                let _ = crate::library::set_clip_bookmarks_inner(&path.to_string_lossy(), bms);
+            }
         }
     }
 
@@ -897,6 +900,7 @@ pub fn save_replay_clip_inner(
     }
 
     let out_str = out_path.to_string_lossy().to_string();
+    crate::profile::record_clip_captured();
     if !clip_bookmarks.is_empty() {
         let _ = crate::library::set_clip_bookmarks_inner(&out_str, clip_bookmarks);
     }
