@@ -1151,10 +1151,241 @@ fn get_app_info() -> AppInfo {
     }
 }
 
+fn curl_get(url: &str, accept: &str) -> Result<Vec<u8>, String> {
+    let mut cmd = std::process::Command::new("curl");
+    cmd.args([
+        "-fsSL",
+        "--connect-timeout",
+        "10",
+        "--max-time",
+        "20",
+        "-H",
+        &format!("Accept: {accept}"),
+        "-H",
+        "User-Agent: Moment-Updater",
+        url,
+    ]);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Failed to reach GitHub: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            "Could not fetch latest release from GitHub.".into()
+        } else {
+            err
+        });
+    }
+    Ok(out.stdout)
+}
+
+fn unescape_entities(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+fn html_release_notes_to_markdown(xml_escaped_html: &str) -> Option<String> {
+    let html = unescape_entities(xml_escaped_html);
+    let mut s = html
+        .replace("\r\n", "\n")
+        .replace("<h1>", "\n### ")
+        .replace("</h1>", "\n")
+        .replace("<h2>", "\n### ")
+        .replace("</h2>", "\n")
+        .replace("<h3>", "\n### ")
+        .replace("</h3>", "\n")
+        .replace("<h4>", "\n### ")
+        .replace("</h4>", "\n")
+        .replace("<li>", "\n- ")
+        .replace("</li>", "")
+        .replace("<p>", "\n")
+        .replace("</p>", "\n")
+        .replace("<br>", "\n")
+        .replace("<br/>", "\n")
+        .replace("<br />", "\n")
+        .replace("<strong>", "**")
+        .replace("</strong>", "**")
+        .replace("<b>", "**")
+        .replace("</b>", "**")
+        .replace("<code>", "`")
+        .replace("</code>", "`");
+
+    // Strip any remaining HTML tags (e.g. <ul>, </ul>, <a ...>, </a>).
+    let mut stripped = String::with_capacity(s.len());
+    let mut in_tag = false;
+    for ch in s.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => stripped.push(ch),
+            _ => {}
+        }
+    }
+    s = unescape_entities(&stripped);
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut prev_blank = true;
+    for raw in s.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            if !prev_blank {
+                lines.push(String::new());
+                prev_blank = true;
+            }
+        } else {
+            lines.push(trimmed.to_string());
+            prev_blank = false;
+        }
+    }
+    let joined = lines.join("\n").trim().to_string();
+    if joined.is_empty() {
+        None
+    } else {
+        Some(joined)
+    }
+}
+
+fn pick_preferred_asset(assets: &[(String, String)]) -> Option<String> {
+    // Prefer NSIS *-setup.exe (clean silent /S upgrade), then .msi, then any .exe
+    let find_by = |pred: &dyn Fn(&str) -> bool| -> Option<String> {
+        assets.iter().find_map(|(name, url)| {
+            let lower = name.to_ascii_lowercase();
+            if pred(&lower) {
+                Some(url.clone())
+            } else {
+                None
+            }
+        })
+    };
+    find_by(&|n| n.ends_with("-setup.exe"))
+        .or_else(|| find_by(&|n| n.ends_with(".msi")))
+        .or_else(|| find_by(&|n| n.ends_with(".exe")))
+}
+
+fn fetch_latest_tag_web(repo: &str) -> Result<String, String> {
+    let url = format!("https://github.com/{repo}/releases/latest");
+    let raw = curl_get(&url, "application/json")?;
+    let body: serde_json::Value =
+        serde_json::from_slice(&raw).map_err(|e| format!("Invalid GitHub response: {e}"))?;
+    let tag = body
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if tag.is_empty() {
+        return Err("No published release tag found on GitHub.".into());
+    }
+    Ok(tag)
+}
+
+fn fetch_release_asset_web(repo: &str, tag: &str) -> Option<String> {
+    let url = format!("https://github.com/{repo}/releases/expanded_assets/{tag}");
+    let raw = curl_get(&url, "text/html").ok()?;
+    let html = String::from_utf8_lossy(&raw);
+    let needle = format!("/{repo}/releases/download/{tag}/");
+    let needle_lower = needle.to_ascii_lowercase();
+    let html_lower = html.to_ascii_lowercase();
+
+    let mut assets: Vec<(String, String)> = Vec::new();
+    let mut search_from = 0usize;
+    while let Some(rel_idx) = html_lower[search_from..].find(&needle_lower) {
+        let start = search_from + rel_idx + needle.len();
+        if let Some(end_rel) = html[start..].find(['"', '\'', '?', '#', '<', ' ']) {
+            let file_name = &html[start..start + end_rel];
+            if !file_name.is_empty() && !file_name.contains('/') {
+                let full_url = format!("https://github.com/{repo}/releases/download/{tag}/{file_name}");
+                assets.push((file_name.to_string(), full_url));
+            }
+            search_from = start + end_rel;
+        } else {
+            break;
+        }
+    }
+    pick_preferred_asset(&assets)
+}
+
+fn fetch_release_notes_atom(repo: &str, tag: &str) -> Option<String> {
+    let url = format!("https://github.com/{repo}/releases.atom");
+    let raw = curl_get(&url, "application/atom+xml").ok()?;
+    let xml = String::from_utf8_lossy(&raw);
+    let tag_href = format!("/releases/tag/{tag}\"");
+
+    let mut rest = xml.as_ref();
+    while let Some(entry_start) = rest.find("<entry>") {
+        let after_start = &rest[entry_start + 7..];
+        let Some(entry_end) = after_start.find("</entry>") else {
+            break;
+        };
+        let entry = &after_start[..entry_end];
+        if entry.contains(&tag_href) || entry.contains(&format!("<title>{tag}</title>")) {
+            if let Some(c_start) = entry.find("<content") {
+                if let Some(gt) = entry[c_start..].find('>') {
+                    let content_body = &entry[c_start + gt + 1..];
+                    if let Some(c_end) = content_body.find("</content>") {
+                        return html_release_notes_to_markdown(&content_body[..c_end]);
+                    }
+                }
+            }
+            return None;
+        }
+        rest = &after_start[entry_end + 8..];
+    }
+    None
+}
+
+fn fetch_release_details_api(
+    repo: &str,
+) -> Result<(String, Option<String>, Option<String>, Option<String>), String> {
+    let url = format!("https://api.github.com/repos/{repo}/releases/latest");
+    let raw = curl_get(&url, "application/vnd.github+json")?;
+    let body: serde_json::Value =
+        serde_json::from_slice(&raw).map_err(|e| format!("Invalid GitHub response: {e}"))?;
+    let tag = body
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let release_url = body
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    let notes = body
+        .get("body")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let assets: Vec<(String, String)> = body
+        .get("assets")
+        .and_then(|a| a.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|asset| {
+                    let name = asset.get("name")?.as_str()?.to_string();
+                    let dl = asset.get("browser_download_url")?.as_str()?.to_string();
+                    Some((name, dl))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let download_url = pick_preferred_asset(&assets);
+    Ok((tag, release_url, download_url, notes))
+}
+
 #[tauri::command]
 async fn check_for_updates() -> Result<UpdateCheckResult, String> {
     let current = env!("CARGO_PKG_VERSION").to_string();
-    let repo = GITHUB_REPO.trim();
+    let repo = GITHUB_REPO.trim().to_string();
     if repo.is_empty() {
         return Ok(UpdateCheckResult {
             status: "unconfigured".to_string(),
@@ -1166,73 +1397,55 @@ async fn check_for_updates() -> Result<UpdateCheckResult, String> {
         });
     }
 
-    let url = format!("https://api.github.com/repos/{repo}/releases/latest");
     tauri::async_runtime::spawn_blocking(move || -> Result<UpdateCheckResult, String> {
-        let mut cmd = std::process::Command::new("curl");
-        cmd.args([
-            "-fsSL",
-            "-H",
-            "Accept: application/vnd.github+json",
-            "-H",
-            "User-Agent: Moment-Updater",
-            &url,
-        ]);
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000);
-        }
-        let out = cmd
-            .output()
-            .map_err(|e| format!("Failed to reach GitHub: {e}"))?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(if err.is_empty() {
-                "Could not fetch latest release from GitHub.".into()
-            } else {
-                err
-            });
-        }
-        let body: serde_json::Value = serde_json::from_slice(&out.stdout)
-            .map_err(|e| format!("Invalid GitHub response: {e}"))?;
-        let tag = body
-            .get("tag_name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        let release_url = body
-            .get("html_url")
-            .and_then(|v| v.as_str())
-            .map(String::from);
-        let notes = body
-            .get("body")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let download_url = body
-            .get("assets")
-            .and_then(|a| a.as_array())
-            .and_then(|assets| {
-                // Prefer NSIS *-setup.exe (clean silent /S upgrade), then .msi, then any .exe
-                let find_by = |pred: &dyn Fn(&str) -> bool| -> Option<String> {
-                    assets.iter().find_map(|asset| {
-                        let name = asset.get("name")?.as_str()?.to_ascii_lowercase();
-                        if pred(&name) {
-                            asset
-                                .get("browser_download_url")
-                                .and_then(|u| u.as_str())
-                                .map(String::from)
-                        } else {
-                            None
-                        }
-                    })
-                };
-                find_by(&|n| n.ends_with("-setup.exe"))
-                    .or_else(|| find_by(&|n| n.ends_with(".msi")))
-                    .or_else(|| find_by(&|n| n.ends_with(".exe")))
-            });
+        // 1. Check latest tag via github.com (not api.github.com) so routine update checks
+        // never hit GitHub's 60 req/hr unauthenticated REST API rate limit (HTTP 403).
+        if let Ok(web_tag) = fetch_latest_tag_web(&repo) {
+            let is_newer = parse_semver(&web_tag) > parse_semver(&current);
+            let web_release_url = Some(format!("https://github.com/{repo}/releases/tag/{web_tag}"));
 
+            if !is_newer {
+                return Ok(UpdateCheckResult {
+                    status: "up_to_date".to_string(),
+                    current_version: current,
+                    latest_version: Some(web_tag),
+                    release_url: web_release_url,
+                    download_url: None,
+                    notes: None,
+                });
+            }
+
+            // Newer release exists: prefer REST API for pristine Markdown notes + assets,
+            // falling back seamlessly to github.com expanded_assets + releases.atom if rate-limited.
+            if let Ok((api_tag, api_url, api_dl, api_notes)) = fetch_release_details_api(&repo) {
+                if !api_tag.is_empty() {
+                    let dl = api_dl.or_else(|| fetch_release_asset_web(&repo, &api_tag));
+                    let notes = api_notes.or_else(|| fetch_release_notes_atom(&repo, &api_tag));
+                    return Ok(UpdateCheckResult {
+                        status: "update_available".to_string(),
+                        current_version: current,
+                        latest_version: Some(api_tag),
+                        release_url: api_url.or(web_release_url),
+                        download_url: dl,
+                        notes,
+                    });
+                }
+            }
+
+            let download_url = fetch_release_asset_web(&repo, &web_tag);
+            let notes = fetch_release_notes_atom(&repo, &web_tag);
+            return Ok(UpdateCheckResult {
+                status: "update_available".to_string(),
+                current_version: current,
+                latest_version: Some(web_tag),
+                release_url: web_release_url,
+                download_url,
+                notes,
+            });
+        }
+
+        // 2. Fallback to GitHub REST API if github.com/releases/latest JSON ever changes format.
+        let (tag, release_url, download_url, notes) = fetch_release_details_api(&repo)?;
         let is_newer = !tag.is_empty() && parse_semver(&tag) > parse_semver(&current);
         Ok(UpdateCheckResult {
             status: if is_newer {

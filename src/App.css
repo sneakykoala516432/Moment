@@ -1047,33 +1047,35 @@ code {
 }
 
 .sidebar {
+  position: relative;
+  z-index: 40;
+  overflow: visible;
   width: 236px;
   background: var(--bg);
   border-right: 1px solid var(--border);
-  padding: 20px 16px;
+  padding: 14px 16px 20px;
   display: flex;
   flex-direction: column;
-  gap: 22px;
+  gap: 14px;
   flex-shrink: 0;
   transition: width 0.18s cubic-bezier(0.22, 1, 0.36, 1), padding 0.18s ease;
 }
 
 .sidebar.is-collapsed {
   width: 58px;
-  padding: 16px 8px;
+  padding: 14px 8px 16px;
   align-items: center;
 }
 
 .brand-row {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-end;
   gap: 6px;
 }
 
 .sidebar.is-collapsed .brand-row {
-  flex-direction: column;
-  gap: 10px;
+  justify-content: center;
 }
 
 .brand {
@@ -1181,6 +1183,70 @@ code {
 .nav-item.active {
   background: var(--surface-2);
   color: var(--text);
+}
+
+/* Discord / Lunar Client-style floating sidebar tooltips (collapsed rail only) */
+.sidebar.is-collapsed [data-tooltip] {
+  position: relative;
+}
+
+.sidebar.is-collapsed [data-tooltip]::after {
+  content: attr(data-tooltip);
+  position: absolute;
+  left: calc(100% + 14px);
+  top: 50%;
+  transform: translateY(-50%) translateX(-6px) scale(0.94);
+  transform-origin: left center;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  padding: 6px 11px;
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  line-height: 1.2;
+  white-space: nowrap;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.42);
+  pointer-events: none;
+  opacity: 0;
+  z-index: 950;
+  transition:
+    opacity 0.12s cubic-bezier(0.22, 1, 0.36, 1),
+    transform 0.14s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.sidebar.is-collapsed [data-tooltip]::before {
+  content: "";
+  position: absolute;
+  left: calc(100% + 10px);
+  top: 50%;
+  width: 8px;
+  height: 8px;
+  background: var(--surface);
+  border-left: 1px solid var(--border-strong);
+  border-bottom: 1px solid var(--border-strong);
+  border-bottom-left-radius: 1.5px;
+  transform: translateY(-50%) translateX(-6px) rotate(45deg) scale(0.94);
+  transform-origin: center;
+  pointer-events: none;
+  opacity: 0;
+  z-index: 951;
+  transition:
+    opacity 0.12s cubic-bezier(0.22, 1, 0.36, 1),
+    transform 0.14s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.sidebar.is-collapsed [data-tooltip]:hover::after,
+.sidebar.is-collapsed [data-tooltip]:focus-visible::after {
+  opacity: 1;
+  transform: translateY(-50%) translateX(0) scale(1);
+}
+
+.sidebar.is-collapsed [data-tooltip]:hover::before,
+.sidebar.is-collapsed [data-tooltip]:focus-visible::before {
+  opacity: 1;
+  transform: translateY(-50%) translateX(0) rotate(45deg) scale(1);
 }
 
 .nav-dot {

@@ -15,8 +15,6 @@ import {
   Minus,
   Square,
   X,
-  PanelLeftClose,
-  PanelLeftOpen,
   AlertCircle,
   Download,
   Sparkles,
@@ -2526,43 +2524,12 @@ export function App() {
           });
         }}
       >
-        <div className="brand-row">
-          <div className="brand" title="Moment">
-            <div className="brand-mark">
-              <img
-                src="/app-icon.png"
-                alt="Moment"
-                className="brand-icon-img"
-                draggable={false}
-              />
-            </div>
-            {!sidebarCollapsed && <span className="brand-name">Moment</span>}
-          </div>
-          <button
-            type="button"
-            className="sidebar-collapse-btn"
-            title={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
-            onClick={() =>
-              setSidebarCollapsed((prev) => {
-                const next = !prev;
-                localStorage.setItem("moment_sidebar_collapsed", next ? "1" : "0");
-                return next;
-              })
-            }
-          >
-            {sidebarCollapsed ? (
-              <PanelLeftOpen size={14} />
-            ) : (
-              <PanelLeftClose size={14} />
-            )}
-          </button>
-        </div>
-
         <nav className="nav-list">
           <button
             className={`nav-item ${activeTab === "clips" ? "active" : ""}`}
             onClick={() => setActiveTab("clips")}
-            title="Clips"
+            aria-label="Clips"
+            data-tooltip="Clips"
           >
             <Film size={15} />
             {!sidebarCollapsed && <span>Clips</span>}
@@ -2570,7 +2537,8 @@ export function App() {
           <button
             className={`nav-item ${activeTab === "screenshots" ? "active" : ""}`}
             onClick={() => setActiveTab("screenshots")}
-            title="Screenshots"
+            aria-label="Screenshots"
+            data-tooltip="Screenshots"
           >
             <Camera size={15} />
             {!sidebarCollapsed && <span>Screenshots</span>}
@@ -2582,7 +2550,8 @@ export function App() {
             type="button"
             className="nav-item nav-item-donate"
             onClick={() => setDonateModalOpen(true)}
-            title="Donate / Support Moment"
+            aria-label="Donate"
+            data-tooltip="Donate"
           >
             <Heart size={15} />
             {!sidebarCollapsed && <span>Donate</span>}
@@ -2590,7 +2559,8 @@ export function App() {
           <button
             className={`nav-item ${activeTab === "settings" ? "active" : ""}`}
             onClick={() => setActiveTab("settings")}
-            title="Settings"
+            aria-label="Settings"
+            data-tooltip={availableUpdate ? "Settings • Update available" : "Settings"}
           >
             <Settings size={15} />
             {!sidebarCollapsed && <span>Settings</span>}
@@ -2600,7 +2570,14 @@ export function App() {
           </button>
           <div
             className="env-mini"
-            title={report?.all_required_ready ? "System ready" : "Setup needed"}
+            aria-label={report?.all_required_ready ? "System ready" : "Setup needed"}
+            data-tooltip={
+              sidebarCollapsed
+                ? report?.all_required_ready
+                  ? "System ready"
+                  : "Setup needed"
+                : undefined
+            }
           >
             <span
               className={`mini-dot ${
@@ -2836,6 +2813,11 @@ export function App() {
             onRescanWallpaper={refreshWallpaperTheme}
             reducedMotion={reducedMotion}
             onToggleReducedMotion={setReducedMotion}
+            sidebarCollapsed={sidebarCollapsed}
+            onToggleSidebarCollapsed={(next) => {
+              setSidebarCollapsed(next);
+              localStorage.setItem("moment_sidebar_collapsed", next ? "1" : "0");
+            }}
             uiZoom={uiZoom}
             onChangeUiZoom={applyZoom}
             onShowSetup={() => setEnteredApp(false)}

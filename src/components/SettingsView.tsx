@@ -154,6 +154,8 @@ interface SettingsViewProps {
   onRescanWallpaper: () => Promise<void>;
   reducedMotion: boolean;
   onToggleReducedMotion: (enabled: boolean) => void;
+  sidebarCollapsed: boolean;
+  onToggleSidebarCollapsed: (collapsed: boolean) => void;
   uiZoom: number;
   onChangeUiZoom: (zoom: number) => void;
   onShowSetup: () => void;
@@ -310,6 +312,8 @@ export const SettingsView = memo(function SettingsView({
   onRescanWallpaper,
   reducedMotion,
   onToggleReducedMotion,
+  sidebarCollapsed,
+  onToggleSidebarCollapsed,
   uiZoom,
   onChangeUiZoom,
   onShowSetup,
@@ -1940,6 +1944,24 @@ export const SettingsView = memo(function SettingsView({
               aria-checked={reducedMotion}
               className={`toggle-switch ${reducedMotion ? "is-on" : ""}`}
               onClick={() => onToggleReducedMotion(!reducedMotion)}
+            >
+              <span className="toggle-thumb" />
+            </button>
+          </div>
+
+          <div className="keybind-row">
+            <div>
+              <div className="keybind-name">Collapse Sidebar</div>
+              <div className="keybind-desc">
+                Show a compact icon-only sidebar with hover tooltips
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={sidebarCollapsed}
+              className={`toggle-switch ${sidebarCollapsed ? "is-on" : ""}`}
+              onClick={() => onToggleSidebarCollapsed(!sidebarCollapsed)}
             >
               <span className="toggle-thumb" />
             </button>
