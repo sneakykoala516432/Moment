@@ -28,6 +28,7 @@ import type {
 } from "../types";
 import { useMarqueeSelection } from "../hooks/useMarqueeSelection";
 import { useAnimatedMenu } from "../hooks/useAnimatedMenu";
+import { useClampedMenuRef, useClampedSubmenuRef } from "../hooks/useViewportMenu";
 import { ImageEditor } from "./ImageEditor";
 
 interface ScreenshotsViewProps {
@@ -118,6 +119,8 @@ export const ScreenshotsView = memo(function ScreenshotsView({
     closeImmediate: closeFolderSubmenuImmediate,
   } = useAnimatedMenu<true>(100);
   const contextMenu = contextMenuState?.value ?? null;
+  const contextMenuRef = useClampedMenuRef(contextMenu, contextMenuState?.key);
+  const folderSubmenuRef = useClampedSubmenuRef(Boolean(folderSubmenuState), folderSubmenuState?.key);
   const [pendingDeletePaths, setPendingDeletePaths] = useState<string[]>([]);
   const [deleting, setDeleting] = useState(false);
   const [useRecycleBin, setUseRecycleBin] = useState<boolean>(
@@ -389,34 +392,22 @@ export const ScreenshotsView = memo(function ScreenshotsView({
       lastSelectedIdxRef.current = index;
     }
 
-    const menuWidth = 210;
-    const menuHeight = 250;
-    const x = Math.min(e.clientX, window.innerWidth - menuWidth - 10);
-    const y = Math.min(e.clientY, window.innerHeight - menuHeight - 10);
     closeFolderSubmenuImmediate();
-    openContextMenu({ kind: "screenshot", x, y, screenshot });
+    openContextMenu({ kind: "screenshot", x: e.clientX, y: e.clientY, screenshot });
   };
 
   const handleFolderContextMenu = (e: React.MouseEvent, folder: LibraryFolder) => {
     e.preventDefault();
     e.stopPropagation();
-    const menuWidth = 188;
-    const menuHeight = 140;
-    const x = Math.min(e.clientX, window.innerWidth - menuWidth - 10);
-    const y = Math.min(e.clientY, window.innerHeight - menuHeight - 10);
     closeFolderSubmenuImmediate();
-    openContextMenu({ kind: "folder", x, y, folder });
+    openContextMenu({ kind: "folder", x: e.clientX, y: e.clientY, folder });
   };
 
   const handleEmptyContextMenu = (e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
-    const menuWidth = 196;
-    const menuHeight = 140;
-    const x = Math.min(e.clientX, window.innerWidth - menuWidth - 10);
-    const y = Math.min(e.clientY, window.innerHeight - menuHeight - 10);
     closeFolderSubmenuImmediate();
-    openContextMenu({ kind: "empty", x, y });
+    openContextMenu({ kind: "empty", x: e.clientX, y: e.clientY });
   };
 
   const openCreateFolderModal = (assignPaths?: string[]) => {
@@ -851,6 +842,7 @@ export const ScreenshotsView = memo(function ScreenshotsView({
       {/* Custom Right-Click Context Menu */}
       {contextMenuState && contextMenu && (
         <div
+          ref={contextMenuRef}
           key={contextMenuState.key}
           className={`context-menu ${contextMenuState.closing ? "is-closing" : ""}`}
           style={{ left: contextMenu.x, top: contextMenu.y }}
@@ -1017,10 +1009,11 @@ export const ScreenshotsView = memo(function ScreenshotsView({
                   </button>
                   {folderSubmenuState && (
                     <div
+                      ref={folderSubmenuRef}
                       key={folderSubmenuState.key}
                       className={`context-menu context-submenu ${
-                        contextMenu.x + 420 > window.innerWidth ? "flip-left" : ""
-                      } ${folderSubmenuState.closing ? "is-closing" : ""}`}
+                        folderSubmenuState.closing ? "is-closing" : ""
+                      }`}
                     >
                       {shotFolders.map((f) => {
                         const isAssigned = currentFolderId === f.id;

@@ -34,6 +34,7 @@ import type {
 import { VideoPlayer } from "./VideoPlayer";
 import { useMarqueeSelection } from "../hooks/useMarqueeSelection";
 import { useAnimatedMenu } from "../hooks/useAnimatedMenu";
+import { useClampedMenuRef, useClampedSubmenuRef } from "../hooks/useViewportMenu";
 
 interface ClipsViewProps {
   report: EnvironmentReport | null;
@@ -146,6 +147,9 @@ export const ClipsView = memo(function ClipsView({
     closeImmediate: closeDiscordSubmenuImmediate,
   } = useAnimatedMenu<true>(100);
   const contextMenu = contextMenuState?.value ?? null;
+  const contextMenuRef = useClampedMenuRef(contextMenu, contextMenuState?.key);
+  const folderSubmenuRef = useClampedSubmenuRef(Boolean(folderSubmenuState), folderSubmenuState?.key);
+  const discordSubmenuRef = useClampedSubmenuRef(Boolean(discordSubmenuState), discordSubmenuState?.key);
   const [detailsClip, setDetailsClip] = useState<ClipDetails | null>(null);
   const [loadingDetails, setLoadingDetails] = useState(false);
   const [pendingDeletePaths, setPendingDeletePaths] = useState<string[]>([]);
@@ -402,10 +406,8 @@ export const ClipsView = memo(function ClipsView({
       lastSelectedIdxRef.current = index;
     }
 
-    const menuWidth = 210;
-    const menuHeight = 250;
-    const x = Math.min(e.clientX, window.innerWidth - menuWidth - 10);
-    const y = Math.min(e.clientY, window.innerHeight - menuHeight - 10);
+    const x = e.clientX;
+    const y = e.clientY;
     closeFolderSubmenuImmediate();
     openContextMenu({ kind: "clip", x, y, clip });
   };
@@ -413,23 +415,15 @@ export const ClipsView = memo(function ClipsView({
   const handleFolderContextMenu = (e: React.MouseEvent, folder: LibraryFolder) => {
     e.preventDefault();
     e.stopPropagation();
-    const menuWidth = 188;
-    const menuHeight = 140;
-    const x = Math.min(e.clientX, window.innerWidth - menuWidth - 10);
-    const y = Math.min(e.clientY, window.innerHeight - menuHeight - 10);
     closeFolderSubmenuImmediate();
-    openContextMenu({ kind: "folder", x, y, folder });
+    openContextMenu({ kind: "folder", x: e.clientX, y: e.clientY, folder });
   };
 
   const handleEmptyContextMenu = (e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
-    const menuWidth = 196;
-    const menuHeight = 140;
-    const x = Math.min(e.clientX, window.innerWidth - menuWidth - 10);
-    const y = Math.min(e.clientY, window.innerHeight - menuHeight - 10);
     closeFolderSubmenuImmediate();
-    openContextMenu({ kind: "empty", x, y });
+    openContextMenu({ kind: "empty", x: e.clientX, y: e.clientY });
   };
 
   const openCreateFolderModal = (assignPaths?: string[]) => {
@@ -935,6 +929,7 @@ export const ClipsView = memo(function ClipsView({
       {/* Custom Right-Click Context Menu */}
       {contextMenuState && contextMenu && (
         <div
+          ref={contextMenuRef}
           key={contextMenuState.key}
           className={`context-menu ${contextMenuState.closing ? "is-closing" : ""}`}
           style={{ left: contextMenu.x, top: contextMenu.y }}
@@ -1083,10 +1078,11 @@ export const ClipsView = memo(function ClipsView({
                     </button>
                     {discordSubmenuState && (
                       <div
+                        ref={discordSubmenuRef}
                         key={discordSubmenuState.key}
                         className={`context-menu context-submenu ${
-                          contextMenu.x + 420 > window.innerWidth ? "flip-left" : ""
-                        } ${discordSubmenuState.closing ? "is-closing" : ""}`}
+                          discordSubmenuState.closing ? "is-closing" : ""
+                        }`}
                       >
                         {[
                           { mb: 10, tag: "Free" },
@@ -1149,10 +1145,11 @@ export const ClipsView = memo(function ClipsView({
                   </button>
                   {folderSubmenuState && (
                     <div
+                      ref={folderSubmenuRef}
                       key={folderSubmenuState.key}
                       className={`context-menu context-submenu ${
-                        contextMenu.x + 420 > window.innerWidth ? "flip-left" : ""
-                      } ${folderSubmenuState.closing ? "is-closing" : ""}`}
+                        folderSubmenuState.closing ? "is-closing" : ""
+                      }`}
                     >
                       {clipFolders.map((f) => {
                         const isAssigned = currentFolderId === f.id;

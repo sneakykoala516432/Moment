@@ -28,6 +28,7 @@ import {
 import { DONATION_LINKS, CRYPTO_WALLETS, isPlaceholderValue } from "./donations";
 import { SetupScreen } from "./components/SetupScreen";
 import { useAnimatedMenu } from "./hooks/useAnimatedMenu";
+import { useClampedMenuRef } from "./hooks/useViewportMenu";
 import { HomeView } from "./components/HomeView";
 import { ClipsView } from "./components/ClipsView";
 import { ScreenshotsView } from "./components/ScreenshotsView";
@@ -458,6 +459,7 @@ export function App() {
     y: number;
     selectedText: string;
   }>();
+  const globalMenuRef = useClampedMenuRef(globalMenuState?.value, globalMenuState?.key);
   const [uiZoom, setUiZoom] = useState<number>(() => {
     const raw = localStorage.getItem("moment_ui_zoom");
     const saved = raw === null ? NaN : Number(raw);
@@ -715,11 +717,7 @@ export function App() {
         return;
       }
       const selectedText = window.getSelection()?.toString().trim() ?? "";
-      const menuWidth = 200;
-      const menuHeight = 230;
-      const x = Math.min(e.clientX, window.innerWidth - menuWidth - 10);
-      const y = Math.min(e.clientY, window.innerHeight - menuHeight - 10);
-      openGlobalMenu({ x, y, selectedText });
+      openGlobalMenu({ x: e.clientX, y: e.clientY, selectedText });
     };
 
     const handleCloseGlobalMenu = () => closeGlobalMenu();
@@ -1743,6 +1741,7 @@ export function App() {
   const renderGlobalMenu = () =>
     globalMenuState && (
       <div
+        ref={globalMenuRef}
         key={globalMenuState.key}
         className={`context-menu context-menu-wide ${globalMenuState.closing ? "is-closing" : ""}`}
         style={{ left: globalMenuState.value.x, top: globalMenuState.value.y }}

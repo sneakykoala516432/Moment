@@ -31,6 +31,7 @@ import type {
 } from "../types";
 import { CustomSelect, type SelectOption } from "./CustomSelect";
 import { useAnimatedMenu } from "../hooks/useAnimatedMenu";
+import { useClampedMenuRef } from "../hooks/useViewportMenu";
 import { SetupScreen } from "./SetupScreen";
 
 interface SettingsViewProps {
@@ -401,6 +402,7 @@ export const SettingsView = memo(function SettingsView({
     selEnd: number;
   }>();
   const tokenMenu = tokenMenuState?.value ?? null;
+  const tokenMenuRef = useClampedMenuRef(tokenMenu, tokenMenuState?.key);
 
   const NAME_TOKENS = [
     { token: "{game}", desc: "Detected game" },
@@ -1316,12 +1318,10 @@ export const SettingsView = memo(function SettingsView({
                 e.preventDefault();
                 e.stopPropagation();
                 const el = e.currentTarget;
-                const menuW = 244;
-                const menuH = 340;
                 openTokenMenu({
                   target: "clip",
-                  x: Math.min(e.clientX, window.innerWidth - menuW - 10),
-                  y: Math.min(e.clientY, window.innerHeight - menuH - 10),
+                  x: e.clientX,
+                  y: e.clientY,
                   selStart: el.selectionStart ?? clipNameFormat.length,
                   selEnd: el.selectionEnd ?? clipNameFormat.length,
                 });
@@ -1348,12 +1348,10 @@ export const SettingsView = memo(function SettingsView({
                 e.preventDefault();
                 e.stopPropagation();
                 const el = e.currentTarget;
-                const menuW = 244;
-                const menuH = 340;
                 openTokenMenu({
                   target: "recording",
-                  x: Math.min(e.clientX, window.innerWidth - menuW - 10),
-                  y: Math.min(e.clientY, window.innerHeight - menuH - 10),
+                  x: e.clientX,
+                  y: e.clientY,
                   selStart: el.selectionStart ?? recordingNameFormat.length,
                   selEnd: el.selectionEnd ?? recordingNameFormat.length,
                 });
@@ -1380,12 +1378,10 @@ export const SettingsView = memo(function SettingsView({
                 e.preventDefault();
                 e.stopPropagation();
                 const el = e.currentTarget;
-                const menuW = 244;
-                const menuH = 340;
                 openTokenMenu({
                   target: "screenshot",
-                  x: Math.min(e.clientX, window.innerWidth - menuW - 10),
-                  y: Math.min(e.clientY, window.innerHeight - menuH - 10),
+                  x: e.clientX,
+                  y: e.clientY,
                   selStart: el.selectionStart ?? screenshotNameFormat.length,
                   selEnd: el.selectionEnd ?? screenshotNameFormat.length,
                 });
@@ -2582,6 +2578,7 @@ export const SettingsView = memo(function SettingsView({
 
       {tokenMenuState && (
         <div
+          ref={tokenMenuRef}
           key={tokenMenuState.key}
           className={`context-menu token-context-menu ${tokenMenuState.closing ? "is-closing" : ""}`}
           style={{ left: tokenMenuState.value.x, top: tokenMenuState.value.y }}
