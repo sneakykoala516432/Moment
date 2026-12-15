@@ -1,7 +1,46 @@
-import { useLayoutEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useRef } from "react";
 
 const EDGE_PAD = 10;
 const TOP_INSET = 46; // Clears the 40px custom titlebar + 6px margin
+
+/**
+ * Reliably dismisses an open `.context-menu` when clicking/pressing anywhere outside it
+ * (using capture-phase `pointerdown` so child `stopPropagation()` handlers cannot block
+ * dismissal), when scrolling outside the menu, or when the window loses focus.
+ */
+export function useDismissContextMenu(isOpen: boolean, onDismiss: () => void) {
+  const onDismissRef = useRef(onDismiss);
+  onDismissRef.current = onDismiss;
+
+  useEffect(() => {
+    if (!isOpen) return;
+
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest?.(".context-menu")) return;
+      onDismissRef.current();
+    };
+
+    const onScroll = (e: Event) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest?.(".context-menu")) return;
+      onDismissRef.current();
+    };
+
+    const onBlur = () => {
+      onDismissRef.current();
+    };
+
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("scroll", onScroll, true);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, [isOpen]);
+}
 
 /**
  * Measures the actual rendered size of a fixed-position `.context-menu` before paint

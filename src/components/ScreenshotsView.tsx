@@ -28,7 +28,11 @@ import type {
 } from "../types";
 import { useMarqueeSelection } from "../hooks/useMarqueeSelection";
 import { useAnimatedMenu } from "../hooks/useAnimatedMenu";
-import { useClampedMenuRef, useClampedSubmenuRef } from "../hooks/useViewportMenu";
+import {
+  useClampedMenuRef,
+  useClampedSubmenuRef,
+  useDismissContextMenu,
+} from "../hooks/useViewportMenu";
 import { ImageEditor } from "./ImageEditor";
 
 interface ScreenshotsViewProps {
@@ -121,6 +125,10 @@ export const ScreenshotsView = memo(function ScreenshotsView({
   const contextMenu = contextMenuState?.value ?? null;
   const contextMenuRef = useClampedMenuRef(contextMenu, contextMenuState?.key);
   const folderSubmenuRef = useClampedSubmenuRef(Boolean(folderSubmenuState), folderSubmenuState?.key);
+  useDismissContextMenu(Boolean(contextMenuState && !contextMenuState.closing), () => {
+    closeContextMenu();
+    closeFolderSubmenu();
+  });
   const [pendingDeletePaths, setPendingDeletePaths] = useState<string[]>([]);
   const [deleting, setDeleting] = useState(false);
   const [useRecycleBin, setUseRecycleBin] = useState<boolean>(
@@ -220,10 +228,6 @@ export const ScreenshotsView = memo(function ScreenshotsView({
   };
 
   useEffect(() => {
-    const closeMenu = () => {
-      closeContextMenu();
-      closeFolderSubmenu();
-    };
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       const isTyping =
@@ -320,12 +324,8 @@ export const ScreenshotsView = memo(function ScreenshotsView({
         }
       }
     };
-    window.addEventListener("click", closeMenu);
-    window.addEventListener("contextmenu", closeMenu);
     window.addEventListener("keydown", onKeyDown);
     return () => {
-      window.removeEventListener("click", closeMenu);
-      window.removeEventListener("contextmenu", closeMenu);
       window.removeEventListener("keydown", onKeyDown);
     };
   }, [

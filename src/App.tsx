@@ -28,7 +28,7 @@ import {
 import { DONATION_LINKS, CRYPTO_WALLETS, isPlaceholderValue } from "./donations";
 import { SetupScreen } from "./components/SetupScreen";
 import { useAnimatedMenu } from "./hooks/useAnimatedMenu";
-import { useClampedMenuRef } from "./hooks/useViewportMenu";
+import { useClampedMenuRef, useDismissContextMenu } from "./hooks/useViewportMenu";
 import { HomeView } from "./components/HomeView";
 import { ClipsView } from "./components/ClipsView";
 import { ScreenshotsView } from "./components/ScreenshotsView";
@@ -460,6 +460,7 @@ export function App() {
     selectedText: string;
   }>();
   const globalMenuRef = useClampedMenuRef(globalMenuState?.value, globalMenuState?.key);
+  useDismissContextMenu(Boolean(globalMenuState && !globalMenuState.closing), closeGlobalMenu);
   const [uiZoom, setUiZoom] = useState<number>(() => {
     const raw = localStorage.getItem("moment_ui_zoom");
     const saved = raw === null ? NaN : Number(raw);
@@ -720,11 +721,6 @@ export function App() {
       openGlobalMenu({ x: e.clientX, y: e.clientY, selectedText });
     };
 
-    const handleCloseGlobalMenu = () => closeGlobalMenu();
-    const onMouseDown = (e: MouseEvent) => {
-      if ((e.target as HTMLElement | null)?.closest(".context-menu")) return;
-      closeGlobalMenu();
-    };
     const onDragStart = (e: DragEvent) => {
       if ((e.target as HTMLElement | null)?.closest("[draggable='true']")) return;
       e.preventDefault();
@@ -745,16 +741,12 @@ export function App() {
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("wheel", onWheel, { passive: false });
     window.addEventListener("contextmenu", onContextMenu);
-    window.addEventListener("click", handleCloseGlobalMenu);
-    window.addEventListener("mousedown", onMouseDown);
     window.addEventListener("dragstart", onDragStart);
     window.addEventListener("selectstart", onSelectStart);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("wheel", onWheel);
       window.removeEventListener("contextmenu", onContextMenu);
-      window.removeEventListener("click", handleCloseGlobalMenu);
-      window.removeEventListener("mousedown", onMouseDown);
       window.removeEventListener("dragstart", onDragStart);
       window.removeEventListener("selectstart", onSelectStart);
     };

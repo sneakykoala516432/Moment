@@ -34,7 +34,11 @@ import type {
 import { VideoPlayer } from "./VideoPlayer";
 import { useMarqueeSelection } from "../hooks/useMarqueeSelection";
 import { useAnimatedMenu } from "../hooks/useAnimatedMenu";
-import { useClampedMenuRef, useClampedSubmenuRef } from "../hooks/useViewportMenu";
+import {
+  useClampedMenuRef,
+  useClampedSubmenuRef,
+  useDismissContextMenu,
+} from "../hooks/useViewportMenu";
 
 interface ClipsViewProps {
   report: EnvironmentReport | null;
@@ -150,6 +154,11 @@ export const ClipsView = memo(function ClipsView({
   const contextMenuRef = useClampedMenuRef(contextMenu, contextMenuState?.key);
   const folderSubmenuRef = useClampedSubmenuRef(Boolean(folderSubmenuState), folderSubmenuState?.key);
   const discordSubmenuRef = useClampedSubmenuRef(Boolean(discordSubmenuState), discordSubmenuState?.key);
+  useDismissContextMenu(Boolean(contextMenuState && !contextMenuState.closing), () => {
+    closeContextMenu();
+    closeFolderSubmenu();
+    closeDiscordSubmenu();
+  });
   const [detailsClip, setDetailsClip] = useState<ClipDetails | null>(null);
   const [loadingDetails, setLoadingDetails] = useState(false);
   const [pendingDeletePaths, setPendingDeletePaths] = useState<string[]>([]);
@@ -229,10 +238,6 @@ export const ClipsView = memo(function ClipsView({
   }, [clips, playingClip]);
 
   useEffect(() => {
-    const closeMenu = () => {
-      closeContextMenu();
-      closeFolderSubmenu();
-    };
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       const isTyping =
@@ -243,6 +248,7 @@ export const ClipsView = memo(function ClipsView({
       if (e.key === "Escape") {
         closeContextMenu();
         closeFolderSubmenu();
+        closeDiscordSubmenu();
         setFolderModal(null);
         setDetailsClip(null);
         setPendingDeletePaths([]);
@@ -324,17 +330,14 @@ export const ClipsView = memo(function ClipsView({
         }
       }
     };
-    window.addEventListener("click", closeMenu);
-    window.addEventListener("contextmenu", closeMenu);
     window.addEventListener("keydown", onKeyDown);
     return () => {
-      window.removeEventListener("click", closeMenu);
-      window.removeEventListener("contextmenu", closeMenu);
       window.removeEventListener("keydown", onKeyDown);
     };
   }, [
     closeContextMenu,
     closeFolderSubmenu,
+    closeDiscordSubmenu,
     playingClip,
     visibleClips,
     selectedPaths,

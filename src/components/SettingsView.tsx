@@ -31,7 +31,7 @@ import type {
 } from "../types";
 import { CustomSelect, type SelectOption } from "./CustomSelect";
 import { useAnimatedMenu } from "../hooks/useAnimatedMenu";
-import { useClampedMenuRef } from "../hooks/useViewportMenu";
+import { useClampedMenuRef, useDismissContextMenu } from "../hooks/useViewportMenu";
 import { SetupScreen } from "./SetupScreen";
 
 interface SettingsViewProps {
@@ -419,16 +419,7 @@ export const SettingsView = memo(function SettingsView({
     { token: "{second}", desc: "Second" },
   ];
 
-  useEffect(() => {
-    if (!tokenMenuState) return;
-    const close = () => closeTokenMenu();
-    window.addEventListener("click", close);
-    window.addEventListener("contextmenu", close);
-    return () => {
-      window.removeEventListener("click", close);
-      window.removeEventListener("contextmenu", close);
-    };
-  }, [tokenMenuState, closeTokenMenu]);
+  useDismissContextMenu(Boolean(tokenMenuState && !tokenMenuState.closing), closeTokenMenu);
 
   const insertToken = (token: string) => {
     if (!tokenMenu) return;
