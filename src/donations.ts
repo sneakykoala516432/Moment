@@ -25,7 +25,7 @@ export const DONATION_LINKS: DonationLink[] = [
     id: "github-star",
     name: "Star Moment on GitHub",
     subtitle: "Leave a star on the repository to help more people discover Moment",
-    url: "https://github.com/sneakykoala516432/Moment",
+    url: "https://github.com/vendorlang/Moment",
     badge: "Free",
   },
 ];

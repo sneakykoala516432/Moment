@@ -29,7 +29,7 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use tauri_plugin_opener::OpenerExt;
 
 /// GitHub repository (`"owner/repo"`) used by the built-in silent updater.
-const GITHUB_REPO: &str = "sneakykoala516432/Moment";
+const GITHUB_REPO: &str = "vendorlang/Moment";
 
 #[derive(Debug, Clone, Serialize)]
 struct ShortcutEventPayload {
