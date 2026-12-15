@@ -1094,37 +1094,303 @@ fn probe_audio_stream_titles(ffprobe: &Path, target: &Path) -> Vec<String> {
         .collect()
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ExportClipResult {
+    pub path: String,
+    pub size_bytes: u64,
+    pub copied_to_clipboard: bool,
+}
+
+fn validate_export_file_path(path: &str) -> Result<PathBuf, String> {
+    let link_meta = fs::symlink_metadata(path).map_err(|e| format!("File not found: {e}"))?;
+    if link_meta.file_type().is_symlink() {
+        return Err("Refusing to access symbolic link.".into());
+    }
+    let clips_root = resolve_clips_dir();
+    let canon_root = fs::canonicalize(&clips_root).unwrap_or(clips_root);
+    let canon_target = fs::canonicalize(path).map_err(|e| format!("File not found: {e}"))?;
+    if !canon_target.starts_with(&canon_root) || !canon_target.is_file() {
+        return Err("Refusing to access file outside the clips directory.".into());
+    }
+    let ext = canon_target
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !matches!(ext.as_str(), "mp4" | "mkv" | "mov" | "webm" | "gif") {
+        return Err("Unsupported media file type.".into());
+    }
+    Ok(canon_target)
+}
+
+/// Put a clip or GIF file onto the Windows clipboard as CF_HDROP so pressing Ctrl+V
+/// in Discord, Slack, or Explorer pastes/attaches the file directly.
+pub fn copy_file_to_clipboard_sync(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::{GlobalFree, HANDLE};
+        use windows::Win32::System::DataExchange::{
+            CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+        };
+        use windows::Win32::System::Memory::{
+            GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
+        };
+
+        const CF_HDROP: u32 = 15;
+        #[repr(C)]
+        struct DropFiles {
+            p_files: u32,
+            pt_x: i32,
+            pt_y: i32,
+            f_nc: i32,
+            f_wide: i32,
+        }
+
+        // Strip extended-length verbatim prefix (`\\?\`) so apps like Discord accept the path.
+        let raw_str = path.to_string_lossy();
+        let clean_str = raw_str.strip_prefix(r"\\?\").unwrap_or(&raw_str);
+        let mut utf16: Vec<u16> = clean_str.encode_utf16().collect();
+        utf16.push(0); // end of first path
+        utf16.push(0); // double-null list terminator
+
+        let hdr_size = std::mem::size_of::<DropFiles>();
+        let total_bytes = hdr_size + utf16.len() * 2;
+        let header = DropFiles {
+            p_files: hdr_size as u32,
+            pt_x: 0,
+            pt_y: 0,
+            f_nc: 0,
+            f_wide: 1,
+        };
+
+        unsafe {
+            let hmem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total_bytes)
+                .map_err(|e| format!("GlobalAlloc failed: {e}"))?;
+            let ptr = GlobalLock(hmem) as *mut u8;
+            if ptr.is_null() {
+                let _ = GlobalFree(Some(hmem));
+                return Err("GlobalLock failed".into());
+            }
+            std::ptr::copy_nonoverlapping(&header as *const DropFiles as *const u8, ptr, hdr_size);
+            std::ptr::copy_nonoverlapping(
+                utf16.as_ptr() as *const u8,
+                ptr.add(hdr_size),
+                utf16.len() * 2,
+            );
+            let _ = GlobalUnlock(hmem);
+
+            let mut opened = false;
+            for _ in 0..8 {
+                if OpenClipboard(None).is_ok() {
+                    opened = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if !opened {
+                let _ = GlobalFree(Some(hmem));
+                return Err("Failed to open Windows clipboard.".into());
+            }
+            let _ = EmptyClipboard();
+            let res = SetClipboardData(CF_HDROP, Some(HANDLE(hmem.0)));
+            let _ = CloseClipboard();
+            if res.is_err() {
+                let _ = GlobalFree(Some(hmem));
+                return Err("SetClipboardData(CF_HDROP) failed.".into());
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = path;
+        Err("Copying video files to clipboard is currently only supported on Windows.".into())
+    }
+}
+
+#[tauri::command]
+pub async fn copy_clip_to_clipboard(path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let canon = validate_export_file_path(&path)?;
+        copy_file_to_clipboard_sync(&canon)
+    })
+    .await
+    .map_err(|e| format!("Clipboard task failed: {e}"))?
+}
+
+fn build_atempo_chain(speed: f64) -> String {
+    let mut rem = speed.clamp(0.25, 4.0);
+    let mut filters = Vec::new();
+    while rem > 2.0 + 1e-4 {
+        filters.push("atempo=2.0".to_string());
+        rem /= 2.0;
+    }
+    while rem < 0.5 - 1e-4 {
+        filters.push("atempo=0.5".to_string());
+        rem /= 0.5;
+    }
+    filters.push(format!("atempo={rem:.4}"));
+    filters.join(",")
+}
+
+fn escape_ffmpeg_filter_path(p: &Path) -> String {
+    let raw = p.to_string_lossy();
+    let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    clean
+        .replace('\\', "/")
+        .replace(':', "\\:")
+        .replace('\'', "\\'")
+}
+
+fn find_caption_fontfile() -> Option<String> {
+    let candidates = [
+        r"C:\Windows\Fonts\segoeuib.ttf",
+        r"C:\Windows\Fonts\arialbd.ttf",
+        r"C:\Windows\Fonts\segoeui.ttf",
+        r"C:\Windows\Fonts\arial.ttf",
+    ];
+    for c in candidates {
+        let p = Path::new(c);
+        if p.is_file() {
+            return Some(escape_ffmpeg_filter_path(p));
+        }
+    }
+    None
+}
+
+fn sanitize_hex_color(input: Option<&str>) -> String {
+    let raw = input.unwrap_or("#FFFFFF").trim();
+    let hex = raw.strip_prefix('#').unwrap_or(raw);
+    if hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        format!("0x{}", hex.to_ascii_uppercase())
+    } else {
+        "0xFFFFFF".to_string()
+    }
+}
+
+struct CaptionFilterSpec {
+    filter: String,
+    temp_file: PathBuf,
+}
+
+fn build_caption_drawtext(
+    text: Option<&str>,
+    position: Option<&str>,
+    color: Option<&str>,
+    size: Option<u32>,
+) -> Option<CaptionFilterSpec> {
+    let clean = text?.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    let sanitized: String = clean
+        .chars()
+        .filter(|&c| c == '\n' || !c.is_control())
+        .take(240)
+        .collect();
+    if sanitized.trim().is_empty() {
+        return None;
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let temp_file = std::env::temp_dir().join(format!("moment_caption_{stamp}.txt"));
+    fs::write(&temp_file, sanitized.as_bytes()).ok()?;
+
+    let escaped_txt = escape_ffmpeg_filter_path(&temp_file);
+    let font_part = find_caption_fontfile()
+        .map(|f| format!("fontfile='{f}':"))
+        .unwrap_or_default();
+    let font_size = size.unwrap_or(44).clamp(18, 96);
+    let font_color = sanitize_hex_color(color);
+    let y_expr = match position.unwrap_or("bottom") {
+        "top" => "h*0.07",
+        "center" => "(h-text_h)/2",
+        _ => "h-text_h-h*0.07",
+    };
+
+    let filter = format!(
+        "drawtext={font_part}textfile='{escaped_txt}':fontsize={font_size}:fontcolor={font_color}:borderw=3:bordercolor=black@0.85:shadowx=2:shadowy=2:shadowcolor=black@0.65:line_spacing=6:x=(w-text_w)/2:y={y_expr}"
+    );
+    Some(CaptionFilterSpec { filter, temp_file })
+}
+
 fn build_video_filter_complex(
     blur_filter: Option<&str>,
     aspect_mode: Option<&str>,
+    speed: f64,
+    fade_in: f64,
+    fade_out: f64,
+    out_duration: f64,
+    caption_filter: Option<&str>,
+    extra_scale: Option<&str>,
 ) -> Option<String> {
+    let mut post_filters: Vec<String> = Vec::new();
+    if let Some(sc) = extra_scale {
+        post_filters.push(sc.to_string());
+    }
+    if let Some(cap) = caption_filter {
+        post_filters.push(cap.to_string());
+    }
+    let has_speed = (speed - 1.0).abs() > 0.01;
+    if has_speed {
+        post_filters.push(format!("setpts=PTS/{speed:.4}"));
+    }
+    if fade_in > 0.05 {
+        let d = fade_in.min(out_duration * 0.45);
+        post_filters.push(format!("fade=t=in:st=0:d={d:.3}"));
+    }
+    if fade_out > 0.05 {
+        let d = fade_out.min(out_duration * 0.45);
+        let st = (out_duration - d).max(0.0);
+        post_filters.push(format!("fade=t=out:st={st:.3}:d={d:.3}"));
+    }
+
+    let post_suffix = if post_filters.is_empty() {
+        String::new()
+    } else {
+        format!(",{}", post_filters.join(","))
+    };
+
     let prefix = blur_filter.map(|bf| format!("{bf},")).unwrap_or_default();
     match aspect_mode.unwrap_or("original") {
         "9:16_crop" => Some(format!(
-            "[0:v]{prefix}crop=trunc(min(iw\\,ih*9/16)/2)*2:trunc(min(ih\\,iw*16/9)/2)*2,scale=1080:1920:flags=fast_bilinear,setsar=1[vout]"
+            "[0:v]{prefix}crop=trunc(min(iw\\,ih*9/16)/2)*2:trunc(min(ih\\,iw*16/9)/2)*2,scale=1080:1920:flags=fast_bilinear,setsar=1{post_suffix}[vout]"
         )),
         "9:16_blur" => Some(format!(
-            "[0:v]{prefix}split=2[vbg][vfg];[vbg]scale=270:480:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=270:480,boxblur=6:2,scale=1080:1920:flags=fast_bilinear,setsar=1[vbgb];[vfg]scale=1080:1920:force_original_aspect_ratio=decrease:flags=fast_bilinear,setsar=1[vfgf];[vbgb][vfgf]overlay=(W-w)/2:(H-h)/2[vout]"
+            "[0:v]{prefix}split=2[vbg][vfg];[vbg]scale=270:480:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=270:480,boxblur=6:2,scale=1080:1920:flags=fast_bilinear,setsar=1[vbgb];[vfg]scale=1080:1920:force_original_aspect_ratio=decrease:flags=fast_bilinear,setsar=1[vfgf];[vbgb][vfgf]overlay=(W-w)/2:(H-h)/2{post_suffix}[vout]"
         )),
         "9:16_stretch" => Some(format!(
-            "[0:v]{prefix}scale=1080:1920:flags=fast_bilinear,setsar=1[vout]"
+            "[0:v]{prefix}scale=1080:1920:flags=fast_bilinear,setsar=1{post_suffix}[vout]"
         )),
         "1:1_crop" => Some(format!(
-            "[0:v]{prefix}crop=trunc(min(iw\\,ih)/2)*2:trunc(min(iw\\,ih)/2)*2,scale=1080:1080:flags=fast_bilinear,setsar=1[vout]"
+            "[0:v]{prefix}crop=trunc(min(iw\\,ih)/2)*2:trunc(min(iw\\,ih)/2)*2,scale=1080:1080:flags=fast_bilinear,setsar=1{post_suffix}[vout]"
         )),
         "1:1_blur" => Some(format!(
-            "[0:v]{prefix}split=2[vbg][vfg];[vbg]scale=270:270:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=270:270,boxblur=6:2,scale=1080:1080:flags=fast_bilinear,setsar=1[vbgb];[vfg]scale=1080:1080:force_original_aspect_ratio=decrease:flags=fast_bilinear,setsar=1[vfgf];[vbgb][vfgf]overlay=(W-w)/2:(H-h)/2[vout]"
+            "[0:v]{prefix}split=2[vbg][vfg];[vbg]scale=270:270:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=270:270,boxblur=6:2,scale=1080:1080:flags=fast_bilinear,setsar=1[vbgb];[vfg]scale=1080:1080:force_original_aspect_ratio=decrease:flags=fast_bilinear,setsar=1[vfgf];[vbgb][vfgf]overlay=(W-w)/2:(H-h)/2{post_suffix}[vout]"
         )),
         "4:3_stretch" => Some(format!(
-            "[0:v]{prefix}scale=1440:1080:flags=fast_bilinear,setsar=1[vout]"
+            "[0:v]{prefix}scale=1440:1080:flags=fast_bilinear,setsar=1{post_suffix}[vout]"
         )),
         "16:9_stretch" => Some(format!(
-            "[0:v]{prefix}scale=1920:1080:flags=fast_bilinear,setsar=1[vout]"
+            "[0:v]{prefix}scale=1920:1080:flags=fast_bilinear,setsar=1{post_suffix}[vout]"
         )),
         "21:9_crop" => Some(format!(
-            "[0:v]{prefix}crop=trunc(min(iw\\,ih*21/9)/2)*2:trunc(min(ih\\,iw*9/21)/2)*2,setsar=1[vout]"
+            "[0:v]{prefix}crop=trunc(min(iw\\,ih*21/9)/2)*2:trunc(min(ih\\,iw*9/21)/2)*2,setsar=1{post_suffix}[vout]"
         )),
-        _ => blur_filter.map(|bf| format!("[0:v]{bf}[vout]")),
+        _ => {
+            let mut chain: Vec<String> = Vec::new();
+            if let Some(bf) = blur_filter {
+                chain.push(bf.to_string());
+            }
+            chain.extend(post_filters);
+            if chain.is_empty() {
+                None
+            } else {
+                Some(format!("[0:v]{}[vout]", chain.join(",")))
+            }
+        }
     }
 }
 
@@ -1251,6 +1517,102 @@ fn push_video_encode_args(args: &mut Vec<String>, hw_encoder: Option<&str>) {
     }
 }
 
+fn push_bitrate_video_encode_args(
+    args: &mut Vec<String>,
+    hw_encoder: Option<&str>,
+    video_kbps: u32,
+) {
+    let max_kbps = ((video_kbps as f64) * 1.2).round() as u32;
+    let buf_kbps = (video_kbps * 2).max(500);
+    let bv = format!("{video_kbps}k");
+    let mr = format!("{max_kbps}k");
+    let bs = format!("{buf_kbps}k");
+    match hw_encoder {
+        Some("h264_nvenc") => {
+            args.extend([
+                "-c:v".to_string(),
+                "h264_nvenc".to_string(),
+                "-preset".to_string(),
+                "p4".to_string(),
+                "-rc".to_string(),
+                "vbr".to_string(),
+                "-b:v".to_string(),
+                bv,
+                "-maxrate".to_string(),
+                mr,
+                "-bufsize".to_string(),
+                bs,
+                "-pix_fmt".to_string(),
+                "yuv420p".to_string(),
+            ]);
+        }
+        Some("h264_amf") => {
+            args.extend([
+                "-c:v".to_string(),
+                "h264_amf".to_string(),
+                "-quality".to_string(),
+                "balanced".to_string(),
+                "-rc".to_string(),
+                "vbr_peak".to_string(),
+                "-b:v".to_string(),
+                bv,
+                "-maxrate".to_string(),
+                mr,
+                "-bufsize".to_string(),
+                bs,
+                "-pix_fmt".to_string(),
+                "yuv420p".to_string(),
+            ]);
+        }
+        Some("h264_qsv") => {
+            args.extend([
+                "-c:v".to_string(),
+                "h264_qsv".to_string(),
+                "-preset".to_string(),
+                "veryfast".to_string(),
+                "-b:v".to_string(),
+                bv,
+                "-maxrate".to_string(),
+                mr,
+                "-bufsize".to_string(),
+                bs,
+                "-pix_fmt".to_string(),
+                "yuv420p".to_string(),
+            ]);
+        }
+        Some("h264_mf") => {
+            args.extend([
+                "-c:v".to_string(),
+                "h264_mf".to_string(),
+                "-rate_control".to_string(),
+                "cbr".to_string(),
+                "-b:v".to_string(),
+                bv,
+                "-pix_fmt".to_string(),
+                "yuv420p".to_string(),
+            ]);
+        }
+        _ => {
+            args.extend([
+                "-c:v".to_string(),
+                "libx264".to_string(),
+                "-preset".to_string(),
+                "veryfast".to_string(),
+                "-b:v".to_string(),
+                bv,
+                "-maxrate".to_string(),
+                mr,
+                "-bufsize".to_string(),
+                bs,
+                "-threads".to_string(),
+                "0".to_string(),
+                "-pix_fmt".to_string(),
+                "yuv420p".to_string(),
+            ]);
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn trim_clip(
     path: String,
@@ -1260,6 +1622,13 @@ pub async fn trim_clip(
     audio_mix: Option<Vec<AudioTrackEdit>>,
     motion_blur: Option<String>,
     aspect_mode: Option<String>,
+    speed: Option<f64>,
+    fade_in: Option<f64>,
+    fade_out: Option<f64>,
+    caption_text: Option<String>,
+    caption_position: Option<String>,
+    caption_color: Option<String>,
+    caption_size: Option<u32>,
 ) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         trim_clip_sync(
@@ -1270,12 +1639,20 @@ pub async fn trim_clip(
             audio_mix,
             motion_blur,
             aspect_mode,
+            speed,
+            fade_in,
+            fade_out,
+            caption_text,
+            caption_position,
+            caption_color,
+            caption_size,
         )
     })
     .await
     .map_err(|e| format!("Trim task failed: {e}"))?
 }
 
+#[allow(clippy::too_many_arguments)]
 fn trim_clip_sync(
     path: String,
     start_seconds: f64,
@@ -1284,6 +1661,13 @@ fn trim_clip_sync(
     audio_mix: Option<Vec<AudioTrackEdit>>,
     motion_blur: Option<String>,
     aspect_mode: Option<String>,
+    speed: Option<f64>,
+    fade_in: Option<f64>,
+    fade_out: Option<f64>,
+    caption_text: Option<String>,
+    caption_position: Option<String>,
+    caption_color: Option<String>,
+    caption_size: Option<u32>,
 ) -> Result<String, String> {
     if !start_seconds.is_finite() || !end_seconds.is_finite() || end_seconds <= start_seconds + 0.1 {
         return Err("Invalid trim range.".into());
@@ -1318,17 +1702,41 @@ fn trim_clip_sync(
     };
 
     let duration = (end_seconds - start_seconds).max(0.1);
+    let speed_val = speed.unwrap_or(1.0).clamp(0.25, 4.0);
+    let has_speed = (speed_val - 1.0).abs() > 0.01;
+    let out_duration = (duration / speed_val).max(0.1);
+    let fade_in_val = fade_in.unwrap_or(0.0).clamp(0.0, 5.0);
+    let fade_out_val = fade_out.unwrap_or(0.0).clamp(0.0, 5.0);
+    let has_fade = fade_in_val > 0.05 || fade_out_val > 0.05;
+
+    let caption_spec = build_caption_drawtext(
+        caption_text.as_deref(),
+        caption_position.as_deref(),
+        caption_color.as_deref(),
+        caption_size,
+    );
+
     let mix_list = audio_mix.unwrap_or_default();
     let has_audio_edits = mix_list
         .iter()
         .any(|m| (m.volume - 1.0).abs() > 0.01);
+    let needs_audio_reencode = has_audio_edits || has_speed || has_fade;
 
     let blur_filter = match motion_blur.as_deref() {
         Some("light") => Some("tmix=frames=3:weights='1 2 1'"),
         Some("strong") => Some("tmix=frames=5:weights='1 2 4 2 1'"),
         _ => None,
     };
-    let video_fc = build_video_filter_complex(blur_filter, aspect_mode.as_deref());
+    let video_fc = build_video_filter_complex(
+        blur_filter,
+        aspect_mode.as_deref(),
+        speed_val,
+        fade_in_val,
+        fade_out_val,
+        out_duration,
+        caption_spec.as_ref().map(|c| c.filter.as_str()),
+        None,
+    );
 
     let ffprobe = locate_binary("ffprobe", cfg.custom_ffmpeg_dir.as_deref());
     let source_duration = probe_duration(ffprobe.as_deref(), &canon_target);
@@ -1337,7 +1745,7 @@ fn trim_clip_sync(
         None => true,
     };
 
-    let audio_titles = if has_audio_edits {
+    let audio_titles = if needs_audio_reencode {
         ffprobe
             .as_deref()
             .map(|fp| probe_audio_stream_titles(fp, &canon_target))
@@ -1346,7 +1754,29 @@ fn trim_clip_sync(
         Vec::new()
     };
     let rebuild_all_audio =
-        has_audio_edits && audio_titles.len() > 1 && audio_titles[0] == "All Audio";
+        needs_audio_reencode && audio_titles.len() > 1 && audio_titles[0] == "All Audio";
+
+    let build_audio_fx_chain = |vol: Option<f64>| -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(v) = vol {
+            if (v - 1.0).abs() > 0.01 {
+                parts.push(format!("volume={v:.3}"));
+            }
+        }
+        if has_speed {
+            parts.push(build_atempo_chain(speed_val));
+        }
+        if fade_in_val > 0.05 {
+            let d = fade_in_val.min(out_duration * 0.45);
+            parts.push(format!("afade=t=in:st=0:d={d:.3}"));
+        }
+        if fade_out_val > 0.05 {
+            let d = fade_out_val.min(out_duration * 0.45);
+            let st = (out_duration - d).max(0.0);
+            parts.push(format!("afade=t=out:st={st:.3}:d={d:.3}"));
+        }
+        parts.join(",")
+    };
 
     let needs_video_reencode = video_fc.is_some();
     let hw_encoder = if needs_video_reencode {
@@ -1393,8 +1823,14 @@ fn trim_clip_sync(
                         .find(|m| m.index == idx)
                         .map(|m| m.volume.clamp(0.0, 2.0))
                         .unwrap_or(1.0);
+                    let fx = build_audio_fx_chain(Some(vol));
+                    let fx_prefix = if fx.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{fx},")
+                    };
                     filter_parts.push(format!(
-                        "[0:a:{idx}]volume={vol:.3},asplit=2[a{idx}_mix][a{idx}_out]"
+                        "[0:a:{idx}]{fx_prefix}asplit=2[a{idx}_mix][a{idx}_out]"
                     ));
                 }
                 if track_count > 1 {
@@ -1430,14 +1866,24 @@ fn trim_clip_sync(
             push_video_encode_args(&mut args, if use_hw { hw_encoder } else { None });
         }
 
-        if has_audio_edits {
+        if needs_audio_reencode {
             if !rebuild_all_audio {
-                for edit in &mix_list {
-                    let vol = edit.volume.clamp(0.0, 2.0);
-                    args.extend([
-                        format!("-filter:a:{}", edit.index),
-                        format!("volume={vol:.3}"),
-                    ]);
+                if !audio_titles.is_empty() {
+                    for idx in 0..audio_titles.len() {
+                        let vol = mix_list
+                            .iter()
+                            .find(|m| m.index == idx)
+                            .map(|m| m.volume.clamp(0.0, 2.0));
+                        let fx = build_audio_fx_chain(vol);
+                        if !fx.is_empty() {
+                            args.extend([format!("-filter:a:{idx}"), fx]);
+                        }
+                    }
+                } else {
+                    let fx = build_audio_fx_chain(None);
+                    if !fx.is_empty() {
+                        args.extend(["-af".to_string(), fx]);
+                    }
                 }
             }
             args.extend([
@@ -1500,6 +1946,9 @@ fn trim_clip_sync(
         let _ = fs::remove_file(&write_path);
         out = run_ffmpeg(&build_args(false))?;
     }
+    if let Some(ref cap) = caption_spec {
+        let _ = fs::remove_file(&cap.temp_file);
+    }
     if !out.status.success() {
         let _ = fs::remove_file(&write_path);
         let err = String::from_utf8_lossy(&out.stderr);
@@ -1507,6 +1956,14 @@ fn trim_clip_sync(
         crate::telemetry::report_error("clips.trim", &msg);
         return Err(msg);
     }
+
+    // Preserve & shift bookmarks that fall inside the trimmed range.
+    let orig_bms = crate::library::get_clip_bookmarks(&canon_target.to_string_lossy());
+    let shifted_bms: Vec<f64> = orig_bms
+        .into_iter()
+        .filter(|&t| t >= start_seconds && t <= end_seconds)
+        .map(|t| ((t - start_seconds) / speed_val).max(0.0))
+        .collect();
 
     if replace {
         if let Err(e) = fs::rename(&write_path, &final_path) {
@@ -1527,7 +1984,389 @@ fn trim_clip_sync(
                 }
             }
         }
+        let _ = crate::library::set_clip_bookmarks_inner(&final_path.to_string_lossy(), shifted_bms);
+    } else if !shifted_bms.is_empty() {
+        let _ = crate::library::set_clip_bookmarks_inner(&final_path.to_string_lossy(), shifted_bms);
     }
 
     Ok(final_path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn export_clip_for_discord(
+    path: String,
+    max_mb: u32,
+    start_seconds: Option<f64>,
+    end_seconds: Option<f64>,
+    audio_mix: Option<Vec<AudioTrackEdit>>,
+    motion_blur: Option<String>,
+    aspect_mode: Option<String>,
+    speed: Option<f64>,
+    fade_in: Option<f64>,
+    fade_out: Option<f64>,
+    caption_text: Option<String>,
+    caption_position: Option<String>,
+    caption_color: Option<String>,
+    caption_size: Option<u32>,
+    copy_to_clipboard: Option<bool>,
+) -> Result<ExportClipResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::config::check_clips_storage_limit()?;
+
+        let clips_root = resolve_clips_dir();
+        let canon_target = validate_clip_path(&path)?;
+        let cfg = load_config();
+        let ffmpeg = locate_binary("ffmpeg", cfg.custom_ffmpeg_dir.as_deref())
+            .ok_or_else(|| "FFmpeg not found.".to_string())?;
+        let ffprobe = locate_binary("ffprobe", cfg.custom_ffmpeg_dir.as_deref());
+
+        let src_dur = probe_duration(ffprobe.as_deref(), &canon_target).unwrap_or(30.0);
+        let start = start_seconds.unwrap_or(0.0).max(0.0);
+        let end = end_seconds.unwrap_or(src_dur).min(src_dur.max(start + 0.2));
+        let duration = (end - start).max(0.2);
+        let is_trimmed = start > 0.05 || end < (src_dur - 0.05);
+
+        let speed_val = speed.unwrap_or(1.0).clamp(0.25, 4.0);
+        let has_speed = (speed_val - 1.0).abs() > 0.01;
+        let out_duration = (duration / speed_val).max(0.2);
+        let fade_in_val = fade_in.unwrap_or(0.0).clamp(0.0, 5.0);
+        let fade_out_val = fade_out.unwrap_or(0.0).clamp(0.0, 5.0);
+
+        let clamped_mb = max_mb.clamp(4, 500);
+        // Reserve 8% headroom for MP4 muxer overhead & VBR peaks so Discord accepts the upload cleanly.
+        let target_bytes = (clamped_mb as f64) * 1024.0 * 1024.0 * 0.92;
+        let total_kbps = (target_bytes * 8.0 / 1000.0) / out_duration;
+        let audio_kbps: u32 = if total_kbps < 1100.0 { 96 } else { 128 };
+        let video_kbps = ((total_kbps - audio_kbps as f64).clamp(180.0, 24000.0)).round() as u32;
+
+        // Auto-downscale if bitrate is tight and no explicit aspect crop was selected, keeping image sharp.
+        let extra_scale = if aspect_mode.as_deref().unwrap_or("original") == "original" {
+            if video_kbps < 650 {
+                Some("scale=-2:'min(ih,480)':flags=fast_bilinear")
+            } else if video_kbps < 1800 {
+                Some("scale=-2:'min(ih,720)':flags=fast_bilinear")
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let caption_spec = build_caption_drawtext(
+            caption_text.as_deref(),
+            caption_position.as_deref(),
+            caption_color.as_deref(),
+            caption_size,
+        );
+        let blur_filter = match motion_blur.as_deref() {
+            Some("light") => Some("tmix=frames=3:weights='1 2 1'"),
+            Some("strong") => Some("tmix=frames=5:weights='1 2 4 2 1'"),
+            _ => None,
+        };
+        let video_fc = build_video_filter_complex(
+            blur_filter,
+            aspect_mode.as_deref(),
+            speed_val,
+            fade_in_val,
+            fade_out_val,
+            out_duration,
+            caption_spec.as_ref().map(|c| c.filter.as_str()),
+            extra_scale,
+        );
+
+        let audio_titles = ffprobe
+            .as_deref()
+            .map(|fp| probe_audio_stream_titles(fp, &canon_target))
+            .unwrap_or_default();
+        let mix_list = audio_mix.unwrap_or_default();
+        let has_audio_edits = mix_list.iter().any(|m| (m.volume - 1.0).abs() > 0.01);
+        let rebuild_all_audio =
+            has_audio_edits && audio_titles.len() > 1 && audio_titles[0] == "All Audio";
+
+        let edits_dir = clips_root.join("Edits");
+        fs::create_dir_all(&edits_dir)
+            .map_err(|e| format!("Failed to create Edits subfolder: {e}"))?;
+        let stem = canon_target
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "clip".to_string());
+        let ts = Local::now().format("%H-%M-%S").to_string();
+        let out_path = edits_dir.join(format!("{stem}_discord_{clamped_mb}mb_{ts}.mp4"));
+
+        let hw_encoder = detect_fast_hw_h264_encoder(&ffmpeg);
+        let build_args = |use_hw: bool| -> Vec<String> {
+            let mut args = vec!["-y".to_string()];
+            if use_hw {
+                args.extend(["-hwaccel".to_string(), "auto".to_string()]);
+            }
+            if is_trimmed {
+                args.extend([
+                    "-ss".to_string(),
+                    format!("{start:.3}"),
+                    "-i".to_string(),
+                    canon_target.to_string_lossy().to_string(),
+                    "-t".to_string(),
+                    format!("{duration:.3}"),
+                ]);
+            } else {
+                args.extend([
+                    "-i".to_string(),
+                    canon_target.to_string_lossy().to_string(),
+                ]);
+            }
+
+            let mut filter_parts: Vec<String> = Vec::new();
+            let video_map = if let Some(ref vfc) = video_fc {
+                filter_parts.push(vfc.clone());
+                "[vout]".to_string()
+            } else {
+                "0:v:0".to_string()
+            };
+
+            let mut audio_fx: Vec<String> = Vec::new();
+            if has_speed {
+                audio_fx.push(build_atempo_chain(speed_val));
+            }
+            if fade_in_val > 0.05 {
+                let d = fade_in_val.min(out_duration * 0.45);
+                audio_fx.push(format!("afade=t=in:st=0:d={d:.3}"));
+            }
+            if fade_out_val > 0.05 {
+                let d = fade_out_val.min(out_duration * 0.45);
+                let st = (out_duration - d).max(0.0);
+                audio_fx.push(format!("afade=t=out:st={st:.3}:d={d:.3}"));
+            }
+            let audio_fx_str = audio_fx.join(",");
+
+            let audio_map = if rebuild_all_audio {
+                let track_count = audio_titles.len() - 1;
+                for idx in 1..audio_titles.len() {
+                    let vol = mix_list
+                        .iter()
+                        .find(|m| m.index == idx)
+                        .map(|m| m.volume.clamp(0.0, 2.0))
+                        .unwrap_or(1.0);
+                    let extra = if audio_fx_str.is_empty() {
+                        String::new()
+                    } else {
+                        format!(",{audio_fx_str}")
+                    };
+                    filter_parts.push(format!("[0:a:{idx}]volume={vol:.3}{extra}[ad{idx}]"));
+                }
+                if track_count > 1 {
+                    let inputs: String = (1..audio_titles.len())
+                        .map(|idx| format!("[ad{idx}]"))
+                        .collect();
+                    filter_parts.push(format!(
+                        "{inputs}amix=inputs={track_count}:duration=longest:normalize=0[aout]"
+                    ));
+                } else {
+                    filter_parts.push("[ad1]anull[aout]".to_string());
+                }
+                Some("[aout]".to_string())
+            } else if !audio_titles.is_empty() {
+                // Export a single stereo mix track (track 0) for Discord to maximize video bitrate.
+                let vol = mix_list
+                    .iter()
+                    .find(|m| m.index == 0)
+                    .map(|m| m.volume.clamp(0.0, 2.0))
+                    .unwrap_or(1.0);
+                let mut parts: Vec<String> = Vec::new();
+                if (vol - 1.0).abs() > 0.01 {
+                    parts.push(format!("volume={vol:.3}"));
+                }
+                if !audio_fx_str.is_empty() {
+                    parts.push(audio_fx_str.clone());
+                }
+                if parts.is_empty() {
+                    Some("0:a:0?".to_string())
+                } else {
+                    filter_parts.push(format!("[0:a:0]{}[aout]", parts.join(",")));
+                    Some("[aout]".to_string())
+                }
+            } else {
+                Some("0:a:0?".to_string())
+            };
+
+            if !filter_parts.is_empty() {
+                args.extend(["-filter_complex".to_string(), filter_parts.join(";")]);
+            }
+            args.extend(["-map".to_string(), video_map]);
+            if let Some(amap) = audio_map {
+                args.extend(["-map".to_string(), amap]);
+            }
+
+            push_bitrate_video_encode_args(&mut args, if use_hw { hw_encoder } else { None }, video_kbps);
+            args.extend([
+                "-c:a".to_string(),
+                "aac".to_string(),
+                "-ar".to_string(),
+                "48000".to_string(),
+                "-ac".to_string(),
+                "2".to_string(),
+                "-b:a".to_string(),
+                format!("{audio_kbps}k"),
+                "-movflags".to_string(),
+                "+faststart".to_string(),
+                out_path.to_string_lossy().to_string(),
+            ]);
+            args
+        };
+
+        let run_ffmpeg = |args: &[String]| -> Result<std::process::Output, String> {
+            let mut cmd = Command::new(&ffmpeg);
+            cmd.args(args);
+            #[cfg(target_os = "windows")]
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            cmd.output()
+                .map_err(|e| format!("Failed to run Discord export: {e}"))
+        };
+
+        let mut out = run_ffmpeg(&build_args(hw_encoder.is_some()))?;
+        if !out.status.success() && hw_encoder.is_some() {
+            let _ = fs::remove_file(&out_path);
+            out = run_ffmpeg(&build_args(false))?;
+        }
+        if let Some(ref cap) = caption_spec {
+            let _ = fs::remove_file(&cap.temp_file);
+        }
+        if !out.status.success() {
+            let _ = fs::remove_file(&out_path);
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("Discord export failed: {}", err.trim()));
+        }
+
+        let size_bytes = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+        let copied = if copy_to_clipboard.unwrap_or(true) {
+            copy_file_to_clipboard_sync(&out_path).is_ok()
+        } else {
+            false
+        };
+
+        Ok(ExportClipResult {
+            path: out_path.to_string_lossy().to_string(),
+            size_bytes,
+            copied_to_clipboard: copied,
+        })
+    })
+    .await
+    .map_err(|e| format!("Discord export task failed: {e}"))?
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn export_clip_as_gif(
+    path: String,
+    start_seconds: f64,
+    end_seconds: f64,
+    fps: Option<u32>,
+    width: Option<u32>,
+    speed: Option<f64>,
+    aspect_mode: Option<String>,
+    caption_text: Option<String>,
+    caption_position: Option<String>,
+    caption_color: Option<String>,
+    caption_size: Option<u32>,
+    copy_to_clipboard: Option<bool>,
+) -> Result<ExportClipResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if !start_seconds.is_finite() || !end_seconds.is_finite() || end_seconds <= start_seconds + 0.1 {
+            return Err("Invalid GIF range.".into());
+        }
+        crate::config::check_clips_storage_limit()?;
+
+        let clips_root = resolve_clips_dir();
+        let canon_target = validate_clip_path(&path)?;
+        let cfg = load_config();
+        let ffmpeg = locate_binary("ffmpeg", cfg.custom_ffmpeg_dir.as_deref())
+            .ok_or_else(|| "FFmpeg not found.".to_string())?;
+
+        let speed_val = speed.unwrap_or(1.0).clamp(0.25, 4.0);
+        let raw_duration = (end_seconds - start_seconds).max(0.2);
+        // Cap GIF output length to 20s so files stay crisp and shareable.
+        let duration = raw_duration.min(20.0 * speed_val);
+        let gif_fps = fps.unwrap_or(15).clamp(8, 30);
+        let gif_w = width.unwrap_or(480).clamp(240, 960);
+
+        let caption_spec = build_caption_drawtext(
+            caption_text.as_deref(),
+            caption_position.as_deref(),
+            caption_color.as_deref(),
+            caption_size,
+        );
+
+        let mut base_fc = build_video_filter_complex(
+            None,
+            aspect_mode.as_deref(),
+            speed_val,
+            0.0,
+            0.0,
+            duration / speed_val,
+            caption_spec.as_ref().map(|c| c.filter.as_str()),
+            None,
+        )
+        .unwrap_or_else(|| "[0:v]null[vout]".to_string());
+
+        base_fc.push_str(&format!(
+            ";[vout]fps={gif_fps},scale={gif_w}:-1:flags=lanczos,split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3[gifout]"
+        ));
+
+        let edits_dir = clips_root.join("Edits");
+        fs::create_dir_all(&edits_dir)
+            .map_err(|e| format!("Failed to create Edits subfolder: {e}"))?;
+        let stem = canon_target
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "clip".to_string());
+        let ts = Local::now().format("%H-%M-%S").to_string();
+        let out_path = edits_dir.join(format!("{stem}_{ts}.gif"));
+
+        let mut cmd = Command::new(&ffmpeg);
+        cmd.args([
+            "-y",
+            "-ss",
+            &format!("{start_seconds:.3}"),
+            "-i",
+            &canon_target.to_string_lossy(),
+            "-t",
+            &format!("{duration:.3}"),
+            "-filter_complex",
+            &base_fc,
+            "-map",
+            "[gifout]",
+            "-loop",
+            "0",
+            &out_path.to_string_lossy(),
+        ]);
+        #[cfg(target_os = "windows")]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let out = cmd
+            .output()
+            .map_err(|e| format!("Failed to run GIF export: {e}"))?;
+        if let Some(ref cap) = caption_spec {
+            let _ = fs::remove_file(&cap.temp_file);
+        }
+        if !out.status.success() {
+            let _ = fs::remove_file(&out_path);
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("GIF export failed: {}", err.trim()));
+        }
+
+        let size_bytes = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+        let copied = if copy_to_clipboard.unwrap_or(true) {
+            copy_file_to_clipboard_sync(&out_path).is_ok()
+        } else {
+            false
+        };
+
+        Ok(ExportClipResult {
+            path: out_path.to_string_lossy().to_string(),
+            size_bytes,
+            copied_to_clipboard: copied,
+        })
+    })
+    .await
+    .map_err(|e| format!("GIF export task failed: {e}"))?
 }

@@ -174,8 +174,38 @@ fn build_overlay_window(app_main: &AppHandle) -> Option<tauri::WebviewWindow> {
     }
 }
 
-/// Pre-create the hidden overlay webview so the first notification appears with zero startup delay,
-/// then suspend it while idle to keep RAM minimal.
+#[cfg(target_os = "windows")]
+fn set_notification_memory_level(win: &tauri::WebviewWindow, low: bool) {
+    let _ = win.with_webview(move |wv| unsafe {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            ICoreWebView2_19, ICoreWebView2_3, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+        };
+        use windows_core::Interface;
+
+        let controller = wv.controller();
+        if !low {
+            let _ = controller.SetIsVisible(true);
+        }
+        if let Ok(core) = controller.CoreWebView2() {
+            if !low {
+                if let Ok(core3) = core.cast::<ICoreWebView2_3>() {
+                    let _ = core3.Resume();
+                }
+            }
+            if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
+                let level = if low {
+                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+                } else {
+                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+                };
+                let _ = core19.SetMemoryUsageTargetLevel(level);
+            }
+        }
+    });
+}
+
+/// Pre-create the hidden overlay webview so notifications appear with zero startup or cold-resume delay.
 pub fn prewarm_overlay(app: &AppHandle) {
     let app_main = app.clone();
     let _ = app.run_on_main_thread(move || {
@@ -189,7 +219,8 @@ pub fn prewarm_overlay(app: &AppHandle) {
             let _ = app_idle.run_on_main_thread(move || {
                 if let Some(w) = app_m.get_webview_window("overlay") {
                     if !w.is_visible().unwrap_or(false) {
-                        crate::suspend_webview(&w);
+                        #[cfg(target_os = "windows")]
+                        set_notification_memory_level(&w, true);
                     }
                 }
             });
@@ -275,6 +306,9 @@ pub fn show_screen_notification_with_preview(
         );
         let _ = win.set_shadow(false);
         let _ = win.set_ignore_cursor_events(true);
+        #[cfg(target_os = "windows")]
+        set_notification_memory_level(&win, false);
+        #[cfg(not(target_os = "windows"))]
         crate::resume_webview(&win);
 
         #[cfg(target_os = "windows")]
@@ -335,10 +369,15 @@ pub fn show_screen_notification_with_preview(
             let _ = app_handle.run_on_main_thread(move || {
                 if let Some(w) = app_hide.get_webview_window("overlay") {
                     #[cfg(target_os = "windows")]
-                    hide_overlay_no_activate(&w);
+                    {
+                        hide_overlay_no_activate(&w);
+                        set_notification_memory_level(&w, true);
+                    }
                     #[cfg(not(target_os = "windows"))]
-                    let _ = w.hide();
-                    crate::suspend_webview(&w);
+                    {
+                        let _ = w.hide();
+                        crate::suspend_webview(&w);
+                    }
                 }
             });
         }

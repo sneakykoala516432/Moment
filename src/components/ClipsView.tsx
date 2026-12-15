@@ -22,11 +22,15 @@ import {
   ChevronLeft,
   ChevronRight,
   Check,
+  Bookmark,
+  Copy,
+  Share2,
 } from "lucide-react";
 import type {
   ClipDetails,
   ClipItem,
   EnvironmentReport,
+  ExportClipResult,
   LibraryFolder,
   LibraryMeta,
   RecorderStatus,
@@ -49,8 +53,13 @@ interface ClipsViewProps {
     folderId: string | null,
     folderName?: string
   ) => Promise<void>;
+  onSetClipBookmarks?: (path: string, timestamps: number[]) => Promise<void>;
+  onCopyClipToClipboard?: (path: string, name: string) => Promise<void>;
+  onExportClipForDiscord?: (path: string, maxMb: number, clipName?: string) => Promise<void>;
+  onClipExported?: (result: ExportClipResult, kind: "discord" | "gif") => void;
   clipShortcut: string;
   recordShortcut: string;
+  bookmarkShortcut?: string;
   onRefreshClips: () => void;
   onStartRecording: () => Promise<void>;
   onStopRecording: () => Promise<void>;
@@ -104,8 +113,13 @@ export const ClipsView = memo(function ClipsView({
   onRenameFolder,
   onDeleteFolder,
   onAssignToFolder,
+  onSetClipBookmarks,
+  onCopyClipToClipboard,
+  onExportClipForDiscord,
+  onClipExported,
   clipShortcut,
   recordShortcut,
+  bookmarkShortcut,
   onRefreshClips,
   onStartRecording,
   onStopRecording,
@@ -141,6 +155,12 @@ export const ClipsView = memo(function ClipsView({
     open: openFolderSubmenu,
     close: closeFolderSubmenu,
     closeImmediate: closeFolderSubmenuImmediate,
+  } = useAnimatedMenu<true>(100);
+  const {
+    menu: discordSubmenuState,
+    open: openDiscordSubmenu,
+    close: closeDiscordSubmenu,
+    closeImmediate: closeDiscordSubmenuImmediate,
   } = useAnimatedMenu<true>(100);
   const contextMenu = contextMenuState?.value ?? null;
   const [detailsClip, setDetailsClip] = useState<ClipDetails | null>(null);
@@ -538,11 +558,37 @@ export const ClipsView = memo(function ClipsView({
 
   const selectedCount = selectedPaths.size;
 
+  const getBookmarksForPath = (path: string): number[] => {
+    const map = libraryMeta.bookmarks;
+    if (!map) return [];
+    if (map[path]) return map[path];
+    const lower = path.toLowerCase();
+    const key = Object.keys(map).find((k) => k.toLowerCase() === lower);
+    return key ? map[key] : [];
+  };
+
   if (playingClip) {
+    const activeBookmarks = getBookmarksForPath(playingClip.path);
     return (
       <div className="clips-view clips-editor-mode">
         <VideoPlayer
           clip={playingClip}
+          bookmarks={activeBookmarks}
+          onUpdateBookmarks={
+            onSetClipBookmarks
+              ? (next) => {
+                  onSetClipBookmarks(playingClip.path, next);
+                }
+              : undefined
+          }
+          onCopyClip={
+            onCopyClipToClipboard
+              ? () => {
+                  onCopyClipToClipboard(playingClip.path, playingClip.name);
+                }
+              : undefined
+          }
+          onExported={onClipExported}
           onClose={() => setPlayingClip(null)}
           onTrimmed={onClipTrimmed}
         />
@@ -950,6 +996,20 @@ export const ClipsView = memo(function ClipsView({
                     <span className="clip-duration">
                       {formatDuration(clip.duration_seconds)}
                     </span>
+                    {(() => {
+                      const bmCount = getBookmarksForPath(clip.path).length;
+                      if (bmCount === 0) return null;
+                      return (
+                        <span
+                          className="clip-bookmark-badge"
+                          title={`${bmCount} timeline ${bmCount === 1 ? "bookmark" : "bookmarks"}${
+                            bookmarkShortcut ? ` (${bookmarkShortcut})` : ""
+                          }`}
+                        >
+                          <Bookmark size={10} fill="currentColor" /> {bmCount}
+                        </span>
+                      );
+                    })()}
                   </div>
                   <div className="clip-meta">
                     <div className="clip-name" title={clip.name}>
@@ -1061,6 +1121,7 @@ export const ClipsView = memo(function ClipsView({
               targets.length === 1 ? libraryMeta.folder_items[c.path] : undefined;
             const anyInFolder = targets.some((p) => Boolean(libraryMeta.folder_items[p]));
             const submenuActive = Boolean(folderSubmenuState && !folderSubmenuState.closing);
+            const discordSubActive = Boolean(discordSubmenuState && !discordSubmenuState.closing);
             return (
               <>
                 <button
@@ -1082,6 +1143,72 @@ export const ClipsView = memo(function ClipsView({
                   <Pencil size={14} />
                   <span>Open In Editor</span>
                 </button>
+                {onCopyClipToClipboard && (
+                  <button
+                    type="button"
+                    className="context-item"
+                    onClick={() => {
+                      closeContextMenu();
+                      onCopyClipToClipboard(c.path, c.name);
+                    }}
+                  >
+                    <Copy size={14} />
+                    <span>Copy Video File</span>
+                  </button>
+                )}
+                {onExportClipForDiscord && (
+                  <div
+                    className="context-submenu-wrap"
+                    onMouseEnter={() => {
+                      closeFolderSubmenuImmediate();
+                      openDiscordSubmenu(true);
+                    }}
+                    onMouseLeave={() => closeDiscordSubmenu()}
+                  >
+                    <button
+                      type="button"
+                      className={`context-item context-item-sub ${discordSubActive ? "is-open" : ""}`}
+                      onClick={() =>
+                        discordSubActive ? closeDiscordSubmenu() : openDiscordSubmenu(true)
+                      }
+                    >
+                      <Share2 size={14} />
+                      <span>Export for Discord</span>
+                      <ChevronRight size={13} style={{ marginLeft: "auto" }} />
+                    </button>
+                    {discordSubmenuState && (
+                      <div
+                        key={discordSubmenuState.key}
+                        className={`context-menu context-submenu ${
+                          contextMenu.x + 420 > window.innerWidth ? "flip-left" : ""
+                        } ${discordSubmenuState.closing ? "is-closing" : ""}`}
+                      >
+                        {[
+                          { mb: 10, tag: "Free" },
+                          { mb: 25, tag: "Basic" },
+                          { mb: 50, tag: "Nitro" },
+                        ].map((preset) => (
+                          <button
+                            key={preset.mb}
+                            type="button"
+                            className="context-item"
+                            onClick={() => {
+                              closeContextMenu();
+                              closeDiscordSubmenuImmediate();
+                              onExportClipForDiscord(c.path, preset.mb, c.name);
+                            }}
+                          >
+                            <Share2 size={13} />
+                            <span>Discord {preset.mb} MB</span>
+                            <span className="menu-pill-tag" style={{ marginLeft: "auto" }}>
+                              {preset.tag}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
                 <button
                   type="button"
                   className="context-item"
@@ -1098,7 +1225,10 @@ export const ClipsView = memo(function ClipsView({
                 </button>
                 <div
                   className="context-submenu-wrap"
-                  onMouseEnter={() => openFolderSubmenu(true)}
+                  onMouseEnter={() => {
+                    closeDiscordSubmenuImmediate();
+                    openFolderSubmenu(true);
+                  }}
                   onMouseLeave={() => closeFolderSubmenu()}
                 >
                   <button

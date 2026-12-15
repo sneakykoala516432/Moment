@@ -591,15 +591,49 @@ fn write_gpu_sample(
     }
 }
 
-/// Builds a D3D-aware sink writer and pushes one frame through it. Returns None if this
-/// GPU/driver can't do the zero-copy path.
+/// Builds a D3D-aware sink writer and caches the GPU capability result per
+/// `(codec, out_w, out_h, fps, gpu_index)` so starting recordings or restarting clipping
+/// skips the ~150ms disk probe after the first run.
 fn probe_gpu_writer(
     gpu: &Arc<GpuContext>,
     layout: &FrameLayout,
     fps: u32,
     codec: VideoCodec,
     quality: EncodeQuality,
+    gpu_index: Option<u32>,
 ) -> Option<GpuWriterCfg> {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+
+    #[derive(Hash, PartialEq, Eq, Clone, Copy)]
+    struct ProbeKey {
+        codec_id: u8,
+        out_w: u32,
+        out_h: u32,
+        fps: u32,
+        gpu_index: Option<u32>,
+    }
+
+    static PROBE_CACHE: OnceLock<Mutex<HashMap<ProbeKey, bool>>> = OnceLock::new();
+    let cache = PROBE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = ProbeKey {
+        codec_id: match codec {
+            VideoCodec::H264Hw => 1,
+            VideoCodec::HevcHw => 2,
+            VideoCodec::Av1Hw => 3,
+            VideoCodec::H264Sw => 0,
+        },
+        out_w: layout.out_w,
+        out_h: layout.out_h,
+        fps,
+        gpu_index,
+    };
+
+    let cached = cache.lock().ok().and_then(|g| g.get(&key).copied());
+    if cached == Some(false) {
+        return None;
+    }
+
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         if MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).is_err() {
@@ -611,39 +645,46 @@ fn probe_gpu_writer(
         if MFCreateDXGIDeviceManager(&mut token, &mut mgr).is_ok() {
             if let Some(mgr) = mgr {
                 if mgr.ResetDevice(&gpu.device, token).is_ok() {
-                    let out_w = layout.out_w;
-                    let out_h = layout.out_h;
                     let cfg = GpuWriterCfg { mgr: mgr.clone() };
-                    let path = std::env::temp_dir().join("moment_gpu_probe.mp4");
-                    if let Ok(mut conv) = GpuNv12Converter::new(gpu, layout, fps) {
-                        if let Ok(sess) = create_mf_writer(
-                            Some(&cfg),
-                            &path,
-                            out_w,
-                            out_h,
-                            out_w,
-                            out_h,
-                            fps,
-                            codec,
-                            quality,
-                            &[],
-                        ) {
-                            let ok = write_gpu_sample(
-                                &sess.writer,
-                                sess.video_stream,
-                                gpu,
-                                &mut conv,
-                                true,
-                                0,
-                                10_000_000 / fps as i64,
-                            )
-                            .is_ok();
-                            let _ = sess.writer.Finalize();
-                            drop(sess);
-                            let _ = std::fs::remove_file(&path);
-                            if ok {
-                                result = Some(cfg);
+                    if cached == Some(true) {
+                        result = Some(cfg);
+                    } else {
+                        let out_w = layout.out_w;
+                        let out_h = layout.out_h;
+                        let path = std::env::temp_dir().join("moment_gpu_probe.mp4");
+                        if let Ok(mut conv) = GpuNv12Converter::new(gpu, layout, fps) {
+                            if let Ok(sess) = create_mf_writer(
+                                Some(&cfg),
+                                &path,
+                                out_w,
+                                out_h,
+                                out_w,
+                                out_h,
+                                fps,
+                                codec,
+                                quality,
+                                &[],
+                            ) {
+                                let ok = write_gpu_sample(
+                                    &sess.writer,
+                                    sess.video_stream,
+                                    gpu,
+                                    &mut conv,
+                                    true,
+                                    0,
+                                    10_000_000 / fps as i64,
+                                )
+                                .is_ok();
+                                let _ = sess.writer.Finalize();
+                                drop(sess);
+                                let _ = std::fs::remove_file(&path);
+                                if ok {
+                                    result = Some(cfg);
+                                }
                             }
+                        }
+                        if let Ok(mut g) = cache.lock() {
+                            g.insert(key, result.is_some());
                         }
                     }
                 }
@@ -816,6 +857,7 @@ pub struct NativeRecorderHandle {
     pub rotate_now: Arc<AtomicBool>,
     pub active_seg_seq: Arc<AtomicU64>,
     pub current_seg_frames: Arc<AtomicU64>,
+    pub video_time_ms: Arc<AtomicU64>,
     pub completed_segments: Arc<Mutex<VecDeque<CompletedSegment>>>,
     pub audio_rings: Arc<Mutex<Vec<AudioRingTrack>>>,
     worker: Option<JoinHandle<()>>,
@@ -869,7 +911,7 @@ impl NativeRecorderHandle {
         let mut gpu_cfg: Option<GpuWriterCfg> = None;
         if codec.is_hardware() {
             if let Some(g) = gpu_ctx.as_ref() {
-                gpu_cfg = probe_gpu_writer(g, &frame_layout, clamped_fps, codec, quality);
+                gpu_cfg = probe_gpu_writer(g, &frame_layout, clamped_fps, codec, quality, gpu_index);
             }
         }
         if gpu_cfg.is_none() && gpu_ctx.is_some() {
@@ -910,6 +952,8 @@ impl NativeRecorderHandle {
         let seq_worker = Arc::clone(&active_seg_seq);
         let current_seg_frames = Arc::new(AtomicU64::new(0));
         let seg_frames_worker = Arc::clone(&current_seg_frames);
+        let video_time_ms = Arc::new(AtomicU64::new(0));
+        let video_time_worker = Arc::clone(&video_time_ms);
         let completed_segments = Arc::new(Mutex::new(VecDeque::<CompletedSegment>::new()));
         let completed_worker = Arc::clone(&completed_segments);
         let audio_rings = Arc::new(Mutex::new(initial_rings));
@@ -1176,6 +1220,7 @@ impl NativeRecorderHandle {
                 let now_audio = Instant::now();
                 let global_video_secs =
                     cumulative_video_secs + (seg_local_frame as f64) / (clamped_fps as f64);
+                video_time_worker.store((global_video_secs * 1000.0).round() as u64, Ordering::Release);
 
                 if is_ring {
                     if let Ok(mut rings) = rings_worker.lock() {
@@ -1506,6 +1551,7 @@ impl NativeRecorderHandle {
             rotate_now,
             active_seg_seq,
             current_seg_frames,
+            video_time_ms,
             completed_segments,
             audio_rings,
             worker: Some(worker),

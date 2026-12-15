@@ -21,6 +21,8 @@ pub struct LibraryMeta {
     pub folders: Vec<LibraryFolder>,
     #[serde(default)]
     pub folder_items: HashMap<String, String>, // item path -> folder_id
+    #[serde(default)]
+    pub bookmarks: HashMap<String, Vec<f64>>, // clip path -> sorted timestamps (seconds)
 }
 
 fn meta_path() -> PathBuf {
@@ -186,14 +188,60 @@ pub fn assign_items_to_folder(
     Ok(meta)
 }
 
+pub fn get_clip_bookmarks(path: &str) -> Vec<f64> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let meta = load_meta();
+    meta.bookmarks
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(trimmed))
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default()
+}
+
+pub fn set_clip_bookmarks_inner(path: &str, timestamps: Vec<f64>) -> Result<LibraryMeta, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("Clip path cannot be empty.".into());
+    }
+    let mut clean: Vec<f64> = timestamps
+        .into_iter()
+        .filter(|t| t.is_finite() && *t >= 0.0)
+        .map(|t| (t * 100.0).round() / 100.0)
+        .collect();
+    clean.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mut deduped: Vec<f64> = Vec::with_capacity(clean.len());
+    for t in clean {
+        if deduped.last().map(|&prev| (t - prev).abs() >= 0.15).unwrap_or(true) {
+            deduped.push(t);
+        }
+    }
+
+    let mut meta = load_meta();
+    meta.bookmarks
+        .retain(|k, _| !k.eq_ignore_ascii_case(trimmed));
+    if !deduped.is_empty() {
+        meta.bookmarks.insert(trimmed.to_string(), deduped);
+    }
+    save_meta(&meta)?;
+    Ok(meta)
+}
+
+#[tauri::command]
+pub fn set_clip_bookmarks(path: String, timestamps: Vec<f64>) -> Result<LibraryMeta, String> {
+    set_clip_bookmarks_inner(&path, timestamps)
+}
+
 /// Remove a deleted clip/screenshot path from favorites and folder assignments
 /// so deleted filenames do not linger in metadata on disk.
 pub fn prune_deleted_path(path: &str) {
     prune_deleted_paths(&[path.to_string()]);
 }
 
-/// Batch-remove multiple deleted clip/screenshot paths from favorites and folder
-/// assignments in a single atomic load/save of `library_meta.json`.
+/// Batch-remove multiple deleted clip/screenshot paths from favorites, folder
+/// assignments, and bookmarks in a single atomic load/save of `library_meta.json`.
 pub fn prune_deleted_paths(paths: &[String]) {
     let targets: Vec<&str> = paths
         .iter()
@@ -206,13 +254,19 @@ pub fn prune_deleted_paths(paths: &[String]) {
     let mut meta = load_meta();
     let before_fav = meta.favorites.len();
     let before_folders = meta.folder_items.len();
+    let before_bookmarks = meta.bookmarks.len();
 
     meta.favorites
         .retain(|x| !targets.iter().any(|t| x.eq_ignore_ascii_case(t)));
     meta.folder_items
         .retain(|k, _| !targets.iter().any(|t| k.eq_ignore_ascii_case(t)));
+    meta.bookmarks
+        .retain(|k, _| !targets.iter().any(|t| k.eq_ignore_ascii_case(t)));
 
-    if meta.favorites.len() != before_fav || meta.folder_items.len() != before_folders {
+    if meta.favorites.len() != before_fav
+        || meta.folder_items.len() != before_folders
+        || meta.bookmarks.len() != before_bookmarks
+    {
         let _ = save_meta(&meta);
     }
 }

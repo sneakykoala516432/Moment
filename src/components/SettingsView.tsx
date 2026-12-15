@@ -109,13 +109,15 @@ interface SettingsViewProps {
   recordShortcut: string;
   screenshotShortcut: string;
   colorPickerShortcut: string;
+  bookmarkShortcut: string;
   colorCopyFormat: string;
   onChangeColorCopyFormat: (format: string) => void;
   onChangeKeybinds: (
     clip: string,
     record: string,
     screenshot: string,
-    colorPicker: string
+    colorPicker: string,
+    bookmark: string
   ) => Promise<void>;
   notificationsEnabled: boolean;
   onToggleNotifications: (enabled: boolean) => void;
@@ -273,6 +275,7 @@ export const SettingsView = memo(function SettingsView({
   recordShortcut,
   screenshotShortcut,
   colorPickerShortcut,
+  bookmarkShortcut,
   colorCopyFormat,
   onChangeColorCopyFormat,
   onChangeKeybinds,
@@ -325,7 +328,7 @@ export const SettingsView = memo(function SettingsView({
   const [durationMenuOpen, setDurationMenuOpen] = useState(false);
   const durationMenuRef = useRef<HTMLDivElement>(null);
   const [listeningFor, setListeningFor] = useState<
-    "clip" | "record" | "screenshot" | "color_picker" | null
+    "clip" | "record" | "screenshot" | "color_picker" | "bookmark" | null
   >(null);
   const [keybindError, setKeybindError] = useState<string | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
@@ -474,7 +477,14 @@ export const SettingsView = memo(function SettingsView({
       const nextRecord = target === "record" ? combo : recordShortcut;
       const nextScreenshot = target === "screenshot" ? combo : screenshotShortcut;
       const nextColorPicker = target === "color_picker" ? combo : colorPickerShortcut;
-      onChangeKeybinds(nextClip, nextRecord, nextScreenshot, nextColorPicker).catch((err) => {
+      const nextBookmark = target === "bookmark" ? combo : bookmarkShortcut;
+      onChangeKeybinds(
+        nextClip,
+        nextRecord,
+        nextScreenshot,
+        nextColorPicker,
+        nextBookmark
+      ).catch((err) => {
         setKeybindError(String(err));
       });
     };
@@ -486,6 +496,7 @@ export const SettingsView = memo(function SettingsView({
     recordShortcut,
     screenshotShortcut,
     colorPickerShortcut,
+    bookmarkShortcut,
     onChangeKeybinds,
   ]);
 
@@ -1781,6 +1792,24 @@ export const SettingsView = memo(function SettingsView({
               }}
             >
               {listeningFor === "color_picker" ? "Press keys..." : colorPickerShortcut}
+            </button>
+          </div>
+          <div className="keybind-row">
+            <div>
+              <div className="keybind-name">Add Timeline Bookmark</div>
+              <div className="keybind-desc">
+                Drop a marker during recording or clipping to jump right to key moments in the editor
+              </div>
+            </div>
+            <button
+              type="button"
+              className={`keybind-btn ${listeningFor === "bookmark" ? "is-listening" : ""}`}
+              onClick={() => {
+                setKeybindError(null);
+                setListeningFor((v) => (v === "bookmark" ? null : "bookmark"));
+              }}
+            >
+              {listeningFor === "bookmark" ? "Press keys..." : bookmarkShortcut}
             </button>
           </div>
         </div>

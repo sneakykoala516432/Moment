@@ -4,6 +4,16 @@ import { listen } from "@tauri-apps/api/event";
 
 type OverlayMode = "capture" | "picker";
 
+interface LoupePatchPayload {
+  r: number;
+  g: number;
+  b: number;
+  hex: string;
+  px: number;
+  py: number;
+  rgba: number[];
+}
+
 interface ScreenshotReadyPayload {
   seq: number;
   mode?: OverlayMode;
@@ -13,6 +23,7 @@ interface ScreenshotReadyPayload {
   highlight_style?: string;
   cursor_rx?: number;
   cursor_ry?: number;
+  initial_loupe?: LoupePatchPayload | null;
 }
 
 interface PickedColorPreview {
@@ -47,49 +58,118 @@ export function ScreenshotOverlay() {
   const ctrlHeldRef = useRef(false);
   const bgImgRef = useRef<HTMLImageElement | null>(null);
   const sampleCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const patchCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const loupeCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const ipcSamplingRef = useRef<boolean>(false);
   const [imgReadySeq, setImgReadySeq] = useState<number>(0);
 
-  const revealOverlayWhenPainted = useCallback(
-    (seq: number, img: HTMLImageElement | null) => {
-      if (shownSeqRef.current === seq) return;
-      shownSeqRef.current = seq;
-      const signalReady = () => {
-        invoke("show_screenshot_overlay_ready", { seq }).catch(() => {});
-      };
-      const afterDecode = () => {
-        let done = false;
-        const finish = () => {
-          if (done) return;
-          done = true;
-          signalReady();
-        };
-        const timer = window.setTimeout(finish, 20);
-        requestAnimationFrame(() => {
-          window.clearTimeout(timer);
-          finish();
-        });
-      };
-      if (img && typeof img.decode === "function") {
-        img.decode().then(afterDecode, afterDecode);
-      } else {
-        afterDecode();
+  const revealOverlayImmediate = useCallback((seq: number) => {
+    if (shownSeqRef.current === seq) return;
+    shownSeqRef.current = seq;
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      invoke("show_screenshot_overlay_ready", { seq }).catch(() => {});
+    };
+    const timer = window.setTimeout(finish, 12);
+    requestAnimationFrame(() => {
+      window.clearTimeout(timer);
+      finish();
+    });
+  }, []);
+
+  const drawLoupeOverlayDecorations = useCallback((lCtx: CanvasRenderingContext2D) => {
+    const half = Math.floor(GRID_CELLS / 2);
+    // Pixel grid lines
+    lCtx.strokeStyle = "rgba(255, 255, 255, 0.14)";
+    lCtx.lineWidth = 1;
+    lCtx.beginPath();
+    for (let i = 1; i < GRID_CELLS; i++) {
+      const pos = i * CELL_PX + 0.5;
+      lCtx.moveTo(pos, 0);
+      lCtx.lineTo(pos, LOUPE_SIZE);
+      lCtx.moveTo(0, pos);
+      lCtx.lineTo(LOUPE_SIZE, pos);
+    }
+    lCtx.stroke();
+
+    // Highlight center target pixel (ShareX-style double outline)
+    const cPos = half * CELL_PX;
+    lCtx.strokeStyle = "#000000";
+    lCtx.lineWidth = 2;
+    lCtx.strokeRect(cPos + 0.5, cPos + 0.5, CELL_PX - 1, CELL_PX - 1);
+    lCtx.strokeStyle = "#ffffff";
+    lCtx.lineWidth = 1;
+    lCtx.strokeRect(cPos + 1.5, cPos + 1.5, CELL_PX - 3, CELL_PX - 3);
+  }, []);
+
+  const drawLoupeFromPatch = useCallback(
+    (patch: LoupePatchPayload) => {
+      const loupe = loupeCanvasRef.current;
+      if (loupe && patch.rgba.length === GRID_CELLS * GRID_CELLS * 4) {
+        const lCtx = loupe.getContext("2d");
+        if (lCtx) {
+          if (!patchCanvasRef.current) {
+            const pc = document.createElement("canvas");
+            pc.width = GRID_CELLS;
+            pc.height = GRID_CELLS;
+            patchCanvasRef.current = pc;
+          }
+          const pCtx = patchCanvasRef.current.getContext("2d");
+          if (pCtx) {
+            const imgData = new ImageData(
+              new Uint8ClampedArray(patch.rgba),
+              GRID_CELLS,
+              GRID_CELLS
+            );
+            pCtx.putImageData(imgData, 0, 0);
+            lCtx.imageSmoothingEnabled = false;
+            lCtx.drawImage(patchCanvasRef.current, 0, 0, LOUPE_SIZE, LOUPE_SIZE);
+            drawLoupeOverlayDecorations(lCtx);
+          }
+        }
       }
+      setColorPreview((prev) =>
+        prev && prev.x === patch.px && prev.y === patch.py && prev.hex === patch.hex
+          ? prev
+          : { hex: patch.hex, r: patch.r, g: patch.g, b: patch.b, x: patch.px, y: patch.py }
+      );
     },
-    []
+    [drawLoupeOverlayDecorations]
   );
 
   const updateLoupeAt = useCallback(
     (clientX: number, clientY: number) => {
       const img = bgImgRef.current;
       const loupe = loupeCanvasRef.current;
-      if (!img || !img.complete || img.naturalWidth === 0 || !loupe || !shot) return;
+      if (!loupe || !shot) return;
+
+      const vw = Math.max(1, window.innerWidth);
+      const vh = Math.max(1, window.innerHeight);
+
+      // Fast fallback before background full-screen <img> finishes decoding: sample 900-byte patch via IPC (<0.3ms).
+      if (!img || !img.complete || img.naturalWidth === 0) {
+        if (!ipcSamplingRef.current) {
+          ipcSamplingRef.current = true;
+          invoke<LoupePatchPayload | null>("sample_frozen_loupe", {
+            rx: clientX / vw,
+            ry: clientY / vh,
+          })
+            .then((patch) => {
+              if (patch) drawLoupeFromPatch(patch);
+            })
+            .catch(() => {})
+            .finally(() => {
+              ipcSamplingRef.current = false;
+            });
+        }
+        return;
+      }
 
       const lCtx = loupe.getContext("2d");
       if (!lCtx) return;
 
-      const vw = Math.max(1, window.innerWidth);
-      const vh = Math.max(1, window.innerHeight);
       const imgW = img.naturalWidth;
       const imgH = img.naturalHeight;
       const px = Math.max(
@@ -106,7 +186,6 @@ export function ScreenshotOverlay() {
       lCtx.fillStyle = "#09090b";
       lCtx.fillRect(0, 0, LOUPE_SIZE, LOUPE_SIZE);
 
-      // Draw sampled 15x15 patch directly from the loaded frozen <img> (instant, zero 16MB canvas copy!)
       const sx0 = px - half;
       const sy0 = py - half;
       const dx0 = sx0 < 0 ? -sx0 * CELL_PX : 0;
@@ -130,29 +209,8 @@ export function ScreenshotOverlay() {
         );
       }
 
-      // Draw pixel grid lines
-      lCtx.strokeStyle = "rgba(255, 255, 255, 0.14)";
-      lCtx.lineWidth = 1;
-      lCtx.beginPath();
-      for (let i = 1; i < GRID_CELLS; i++) {
-        const pos = i * CELL_PX + 0.5;
-        lCtx.moveTo(pos, 0);
-        lCtx.lineTo(pos, LOUPE_SIZE);
-        lCtx.moveTo(0, pos);
-        lCtx.lineTo(LOUPE_SIZE, pos);
-      }
-      lCtx.stroke();
+      drawLoupeOverlayDecorations(lCtx);
 
-      // Highlight center target pixel (ShareX-style double outline)
-      const cPos = half * CELL_PX;
-      lCtx.strokeStyle = "#000000";
-      lCtx.lineWidth = 2;
-      lCtx.strokeRect(cPos + 0.5, cPos + 0.5, CELL_PX - 1, CELL_PX - 1);
-      lCtx.strokeStyle = "#ffffff";
-      lCtx.lineWidth = 1;
-      lCtx.strokeRect(cPos + 1.5, cPos + 1.5, CELL_PX - 3, CELL_PX - 3);
-
-      // Sample just the single 1x1 target pixel via a tiny reusable scratch canvas
       try {
         if (!sampleCanvasRef.current) {
           const c = document.createElement("canvas");
@@ -180,18 +238,43 @@ export function ScreenshotOverlay() {
         // Ignore if image isn't readable yet
       }
     },
-    [shot]
+    [shot, drawLoupeFromPatch, drawLoupeOverlayDecorations]
   );
 
+  // Native Win32 backdrop freezes the desktop in <1ms, so reveal the lightweight transparent UI immediately!
   useEffect(() => {
     if (!shot) {
       setColorPreview(null);
       return;
     }
-    if (mode === "picker" && cursor) {
-      updateLoupeAt(cursor.x, cursor.y);
+    if (
+      !userMovedMouseRef.current &&
+      shot.cursor_rx != null &&
+      shot.cursor_ry != null &&
+      window.innerWidth > 10 &&
+      window.innerHeight > 10
+    ) {
+      const cx = Math.round(shot.cursor_rx * window.innerWidth);
+      const cy = Math.round(shot.cursor_ry * window.innerHeight);
+      lastMouseRef.current = { x: cx, y: cy };
+      setCursor((prev) => (prev && prev.x === cx && prev.y === cy ? prev : { x: cx, y: cy }));
     }
-  }, [shot, mode, cursor, imgReadySeq, updateLoupeAt]);
+    if (shot.mode === "picker" && shot.initial_loupe && !userMovedMouseRef.current) {
+      drawLoupeFromPatch(shot.initial_loupe);
+    }
+    revealOverlayImmediate(shot.seq);
+  }, [shot, drawLoupeFromPatch, revealOverlayImmediate]);
+
+  useEffect(() => {
+    if (!shot) return;
+    if (mode === "picker" && cursor) {
+      if (!userMovedMouseRef.current && shot.initial_loupe && imgReadySeq !== shot.seq) {
+        drawLoupeFromPatch(shot.initial_loupe);
+      } else {
+        updateLoupeAt(cursor.x, cursor.y);
+      }
+    }
+  }, [shot, mode, cursor, imgReadySeq, drawLoupeFromPatch, updateLoupeAt]);
 
   const applyDragUpdate = (clientX: number, clientY: number, shift: boolean, ctrl: boolean) => {
     const prevX = lastMouseRef.current.x;
@@ -496,38 +579,30 @@ export function ScreenshotOverlay() {
         }
       }}
     >
-      {shot && (
+      {/* Native Win32 backdrop renders the frozen desktop in <1ms; in picker mode we load the
+          frozen BMP invisibly in the background only for zero-IPC 144Hz loupe tracking. */}
+      {shot && mode === "picker" && (
         <img
           key={shot.seq}
           ref={bgImgRef}
           crossOrigin="anonymous"
-          decoding="sync"
+          decoding="async"
           loading="eager"
           src={convertFileSrc(shot.path, "frozen")}
           alt=""
-          className="screenshot-frozen-img"
-          draggable={false}
-          onLoad={(e) => {
-            if (
-              !userMovedMouseRef.current &&
-              shot.cursor_rx != null &&
-              shot.cursor_ry != null &&
-              window.innerWidth > 10 &&
-              window.innerHeight > 10
-            ) {
-              const cx = Math.round(shot.cursor_rx * window.innerWidth);
-              const cy = Math.round(shot.cursor_ry * window.innerHeight);
-              lastMouseRef.current = { x: cx, y: cy };
-              setCursor({ x: cx, y: cy });
-            }
-            setImgReadySeq(shot.seq);
-            if (mode === "picker") {
-              updateLoupeAt(lastMouseRef.current.x, lastMouseRef.current.y);
-            }
-            revealOverlayWhenPainted(shot.seq, e.currentTarget);
+          style={{
+            position: "fixed",
+            left: -9999,
+            top: -9999,
+            width: 1,
+            height: 1,
+            opacity: 0,
+            pointerEvents: "none",
           }}
-          onError={() => {
-            revealOverlayWhenPainted(shot.seq, null);
+          draggable={false}
+          onLoad={() => {
+            setImgReadySeq(shot.seq);
+            updateLoupeAt(lastMouseRef.current.x, lastMouseRef.current.y);
           }}
         />
       )}

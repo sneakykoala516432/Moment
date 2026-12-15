@@ -53,6 +53,7 @@ pub struct RecorderInner {
     pub active_buffer_params: Option<(String, u32, Option<u32>, u32, Vec<AudioTrackInput>)>,
     pub paused_buffer: Option<(String, u32, Option<u32>, u32, Vec<AudioTrackInput>)>,
     pub paused_for_lock: Option<(String, u32, Option<u32>, u32, Vec<AudioTrackInput>)>,
+    pub bookmarks: Vec<f64>,
 }
 
 pub struct RecorderState {
@@ -78,6 +79,7 @@ impl Default for RecorderState {
                 active_buffer_params: None,
                 paused_buffer: None,
                 paused_for_lock: None,
+                bookmarks: Vec::new(),
             }),
             clip_save_lock: Mutex::new(()),
         }
@@ -288,6 +290,7 @@ pub fn start_recording_inner(
     inner.started_at = Some(now_epoch());
     inner.last_error = None;
     inner.paused_buffer = paused_buffer_cfg;
+    inner.bookmarks.clear();
 
     Ok(build_status(&inner))
 }
@@ -395,10 +398,61 @@ pub fn resume_clipping_from_lock(state: &RecorderState) -> Result<bool, String> 
     Ok(false)
 }
 
-pub fn stop_recording_inner(state: &RecorderState) -> Result<RecorderStatus, String> {
-    let resume_cfg = {
+pub fn add_bookmark_inner(state: &RecorderState) -> Result<f64, String> {
+    let mut inner = state.inner.lock().unwrap();
+    if inner.mode == RecorderMode::Idle {
+        return Err("Start clipping or recording first to drop a bookmark.".into());
+    }
+    let Some(native) = inner.native.as_ref() else {
+        return Err("No active capture session.".into());
+    };
+    let secs = (native.video_time_ms.load(Ordering::Acquire) as f64) / 1000.0;
+    let rounded = (secs * 100.0).round() / 100.0;
+    if inner
+        .bookmarks
+        .last()
+        .map(|&prev| (rounded - prev).abs() >= 0.25)
+        .unwrap_or(true)
+    {
+        inner.bookmarks.push(rounded);
+        if inner.mode == RecorderMode::Buffering {
+            let cutoff = (rounded - 600.0).max(0.0);
+            inner.bookmarks.retain(|&t| t >= cutoff);
+        }
+        if inner.bookmarks.len() > 500 {
+            let drop_n = inner.bookmarks.len() - 500;
+            inner.bookmarks.drain(..drop_n);
+        }
+    }
+    Ok(rounded)
+}
+
+#[tauri::command]
+pub fn add_bookmark(state: tauri::State<RecorderState>) -> Result<f64, String> {
+    add_bookmark_inner(&state)
+}
+
+pub type PendingBufferResume = (String, u32, Option<u32>, u32, Vec<AudioTrackInput>);
+
+/// Stops an active recording and returns any paused replay-buffer parameters so callers can
+/// immediately notify the user before resuming the replay buffer asynchronously.
+pub fn stop_recording_detach_resume(
+    state: &RecorderState,
+) -> Result<(RecorderStatus, Option<PendingBufferResume>), String> {
+    let (resume_cfg, saved_rec_bookmarks) = {
         let mut inner = state.inner.lock().unwrap();
         let was_recording = inner.mode == RecorderMode::Recording;
+        let saved_out = if was_recording {
+            inner.current_output.clone()
+        } else {
+            None
+        };
+        let saved_bms = if was_recording {
+            std::mem::take(&mut inner.bookmarks)
+        } else {
+            inner.bookmarks.clear();
+            Vec::new()
+        };
         if let Some(mut handle) = inner.native.take() {
             handle.stop();
             if let Ok(guard) = handle.last_error.lock() {
@@ -410,21 +464,32 @@ pub fn stop_recording_inner(state: &RecorderState) -> Result<RecorderStatus, Str
         inner.mode = RecorderMode::Idle;
         inner.started_at = None;
         inner.last_clipped_seq = 0;
-        if was_recording {
+        let resume = if was_recording {
             inner.paused_buffer.take()
         } else {
             inner.active_buffer_params = None;
             inner.paused_buffer = None;
             None
-        }
+        };
+        (resume, saved_out.map(|p| (p, saved_bms)))
     };
 
-    if let Some((enc, fps, res, buf_secs, tracks)) = resume_cfg {
-        return start_replay_buffer_inner(state, enc, fps, res, buf_secs, tracks);
+    if let Some((path, bms)) = saved_rec_bookmarks {
+        if !bms.is_empty() && path.is_file() {
+            let _ = crate::library::set_clip_bookmarks_inner(&path.to_string_lossy(), bms);
+        }
     }
 
     let inner = state.inner.lock().unwrap();
-    Ok(build_status(&inner))
+    Ok((build_status(&inner), resume_cfg))
+}
+
+pub fn stop_recording_inner(state: &RecorderState) -> Result<RecorderStatus, String> {
+    let (st, resume_cfg) = stop_recording_detach_resume(state)?;
+    if let Some((enc, fps, res, buf_secs, tracks)) = resume_cfg {
+        return start_replay_buffer_inner(state, enc, fps, res, buf_secs, tracks);
+    }
+    Ok(st)
 }
 
 #[tauri::command]
@@ -510,6 +575,7 @@ pub fn start_replay_buffer_inner(
     inner.active_buffer_params = Some((encoder, fps, resolution, clamped_secs, audio_tracks));
     inner.paused_buffer = None;
     inner.paused_for_lock = None;
+    inner.bookmarks.clear();
 
     Ok(build_status(&inner))
 }
@@ -558,7 +624,6 @@ pub fn save_replay_clip_inner(
 
     crate::config::check_clips_storage_limit()?;
 
-    let ffmpeg = resolve_ffmpeg()?;
     let (buf_dir, track_labels, last_clipped_seq, buffer_seconds, _fps, handles) = {
         let mut inner = state.inner.lock().unwrap();
         refresh_native_state(&mut inner);
@@ -592,7 +657,7 @@ pub fn save_replay_clip_inner(
 
     // Wait briefly until the recorder has advanced past `last_clipped_seq` and
     // captured at least 2 frames into the active segment (exits immediately in
-    // normal use, or in ~33ms on rapid back-to-back clips) so Finalize() never
+    // normal use, or in ~16-33ms on rapid back-to-back clips) so Finalize() never
     // runs on an empty segment.
     let frame_deadline = Instant::now() + Duration::from_millis(600);
     while Instant::now() < frame_deadline {
@@ -601,15 +666,31 @@ pub fn save_replay_clip_inner(
         if cur_seq > last_clipped_seq && cur_frames >= 2 {
             break;
         }
-        std::thread::sleep(Duration::from_millis(4));
+        std::thread::sleep(Duration::from_millis(1));
     }
 
-    // Trigger rotation and wait briefly for IMFSinkWriter::Finalize() to seal the tail segment.
+    // Trigger rotation IMMEDIATELY, fire instant audio/visual feedback, and resolve FFmpeg in
+    // parallel while IMFSinkWriter::Finalize() seals the tail segment.
     let target_seq = active_seg_seq.load(Ordering::Acquire);
-    let has_new_active = target_seq > last_clipped_seq && current_seg_frames.load(Ordering::Acquire) >= 1;
+    let has_new_active =
+        target_seq > last_clipped_seq && current_seg_frames.load(Ordering::Acquire) >= 1;
     if has_new_active {
         rotate_now.store(true, Ordering::Release);
+    }
 
+    crate::sound::play_configured_clip_sound();
+    if let Some(app_handle) = app {
+        crate::overlay::show_screen_notification(
+            app_handle,
+            "Saving replay...",
+            Some("Clipping your instant replay"),
+            "default",
+        );
+    }
+
+    let ffmpeg = resolve_ffmpeg()?;
+
+    if has_new_active {
         let fin_deadline = Instant::now() + Duration::from_millis(2500);
         while Instant::now() < fin_deadline {
             let ready = completed_segments
@@ -619,7 +700,7 @@ pub fn save_replay_clip_inner(
             if ready {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(4));
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 
@@ -662,11 +743,20 @@ pub fn save_replay_clip_inner(
 
     // Commit last_clipped_seq immediately BEFORE FFmpeg muxing so a second clip can never
     // overlap this one, and release clip_save_lock so back-to-back clips don't stall on FFmpeg.
-    if let Ok(mut inner) = state.inner.lock() {
+    let clip_bookmarks: Vec<f64> = if let Ok(mut inner) = state.inner.lock() {
         if newest_included_seq > inner.last_clipped_seq {
             inner.last_clipped_seq = newest_included_seq;
         }
-    }
+        inner
+            .bookmarks
+            .iter()
+            .copied()
+            .filter(|&t| t >= clip_start_secs && t <= clip_end_secs)
+            .map(|t| (t - clip_start_secs).max(0.0))
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     let concat_list = buf_dir.join(format!("concat_{target_seq}.txt"));
     let mut content = String::new();
@@ -687,17 +777,8 @@ pub fn save_replay_clip_inner(
         &wav_prefix,
     )?;
 
-    // Tail segment is sealed and audio is extracted — safe to trigger sound + notification and release lock.
+    // Tail segment is sealed and audio is extracted — release lock so back-to-back clips can proceed.
     drop(save_guard);
-    crate::sound::play_configured_clip_sound();
-    if let Some(app_handle) = app {
-        crate::overlay::show_screen_notification(
-            app_handle,
-            "Saving replay...",
-            Some("Clipping your instant replay"),
-            "default",
-        );
-    }
 
     let out_path = unique_replay_path();
 
@@ -815,5 +896,10 @@ pub fn save_replay_clip_inner(
         return Err(format!("Failed to save replay clip: {}", err.trim()));
     }
 
-    Ok(out_path.to_string_lossy().to_string())
+    let out_str = out_path.to_string_lossy().to_string();
+    if !clip_bookmarks.is_empty() {
+        let _ = crate::library::set_clip_bookmarks_inner(&out_str, clip_bookmarks);
+    }
+
+    Ok(out_str)
 }

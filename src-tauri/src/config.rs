@@ -56,6 +56,8 @@ pub struct AppConfig {
     pub screenshot_shortcut: String,
     #[serde(default = "default_color_picker_shortcut")]
     pub color_picker_shortcut: String,
+    #[serde(default = "default_bookmark_shortcut")]
+    pub bookmark_shortcut: String,
     #[serde(default = "default_color_copy_format")]
     pub color_copy_format: String,
     #[serde(default = "default_notifications_enabled")]
@@ -124,6 +126,10 @@ fn default_color_picker_shortcut() -> String {
     "Alt+F12".to_string()
 }
 
+fn default_bookmark_shortcut() -> String {
+    "F8".to_string()
+}
+
 fn default_color_copy_format() -> String {
     "hex".to_string()
 }
@@ -186,6 +192,7 @@ impl Default for AppConfig {
             record_shortcut: default_record_shortcut(),
             screenshot_shortcut: default_screenshot_shortcut(),
             color_picker_shortcut: default_color_picker_shortcut(),
+            bookmark_shortcut: default_bookmark_shortcut(),
             color_copy_format: default_color_copy_format(),
             notifications_enabled: default_notifications_enabled(),
             notification_duration_ms: default_notification_duration_ms(),

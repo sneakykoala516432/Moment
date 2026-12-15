@@ -32,6 +32,18 @@ struct FrozenCapture {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct LoupePatchPayload {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub hex: String,
+    pub px: u32,
+    pub py: u32,
+    /// 15x15 RGBA patch (900 bytes) for instant Frame-1 picker loupe without waiting for full-screen BMP decode.
+    pub rgba: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct ScreenshotReadyPayload {
     pub seq: u64,
     pub mode: String,
@@ -41,6 +53,7 @@ pub struct ScreenshotReadyPayload {
     pub height: u32,
     pub cursor_rx: f64,
     pub cursor_ry: f64,
+    pub initial_loupe: Option<LoupePatchPayload>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -130,7 +143,364 @@ pub fn screenshots_dir() -> PathBuf {
 }
 
 #[cfg(target_os = "windows")]
-fn capture_region_gdi_bmp(x: i32, y: i32, w: u32, h: u32) -> Result<Vec<u8>, String> {
+mod freeze_backdrop {
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+    use std::sync::{Mutex, Once};
+    use windows::core::w;
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED};
+    use windows::Win32::Graphics::Gdi::{
+        BeginPaint, BitBlt, CreateCompatibleDC, DeleteDC, DeleteObject, EndPaint, GetDC,
+        RedrawWindow, ReleaseDC, SelectObject, HBITMAP, HDC, HGDIOBJ, PAINTSTRUCT,
+        RDW_INVALIDATE, RDW_UPDATENOW, SRCCOPY,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, LoadCursorW, PostMessageW,
+        RegisterClassW, SetWindowPos, ShowWindow, TranslateMessage, CS_OWNDC, HWND_TOPMOST,
+        IDC_CROSS, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, WM_APP,
+        WM_ERASEBKGND, WM_PAINT, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_POPUP,
+    };
+
+    const WM_BACKDROP_SHOW: u32 = WM_APP + 101;
+    const WM_BACKDROP_HIDE: u32 = WM_APP + 102;
+
+    struct BackdropData {
+        hbitmap: isize,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+    }
+
+    static INIT: Once = Once::new();
+    static BACKDROP_HWND: AtomicIsize = AtomicIsize::new(0);
+    static BACKDROP_VISIBLE: AtomicBool = AtomicBool::new(false);
+    static OVERLAY_HWND: AtomicIsize = AtomicIsize::new(0);
+    static OVERLAY_VISIBLE: AtomicBool = AtomicBool::new(false);
+    static PENDING_SHOW: Mutex<Option<BackdropData>> = Mutex::new(None);
+    static CURRENT_BMP: Mutex<Option<(isize, i32, i32)>> = Mutex::new(None);
+    static MEM_DC: AtomicIsize = AtomicIsize::new(0);
+
+    unsafe extern "system" fn wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        unsafe {
+            match msg {
+                WM_ERASEBKGND => LRESULT(1),
+                WM_PAINT => {
+                    let mut ps = PAINTSTRUCT::default();
+                    let hdc = BeginPaint(hwnd, &mut ps);
+                    if let Ok(guard) = CURRENT_BMP.lock() {
+                        if let Some((hb_raw, w, h)) = *guard {
+                            let mem_raw = MEM_DC.load(Ordering::Acquire);
+                            if hb_raw != 0 && mem_raw != 0 {
+                                let hdc_mem = HDC(mem_raw as *mut std::ffi::c_void);
+                                let hbmp = HBITMAP(hb_raw as *mut std::ffi::c_void);
+                                let old = SelectObject(hdc_mem, hbmp.into());
+                                let _ = BitBlt(hdc, 0, 0, w, h, Some(hdc_mem), 0, 0, SRCCOPY);
+                                let _ = SelectObject(hdc_mem, old);
+                            }
+                        }
+                    }
+                    let _ = EndPaint(hwnd, &ps);
+                    LRESULT(0)
+                }
+                WM_BACKDROP_SHOW => {
+                    if let Ok(mut pending) = PENDING_SHOW.lock() {
+                        if let Some(data) = pending.take() {
+                            if let Ok(mut cur) = CURRENT_BMP.lock() {
+                                if let Some((old_hb, _, _)) =
+                                    cur.replace((data.hbitmap, data.w, data.h))
+                                {
+                                    if old_hb != 0 {
+                                        let _ =
+                                            DeleteObject(HGDIOBJ(old_hb as *mut std::ffi::c_void));
+                                    }
+                                }
+                            }
+                            // Never jump above an already-visible screenshot-overlay window.
+                            let insert_after = if OVERLAY_VISIBLE.load(Ordering::Acquire) {
+                                let ov = OVERLAY_HWND.load(Ordering::Acquire);
+                                if ov != 0 {
+                                    HWND(ov as *mut std::ffi::c_void)
+                                } else {
+                                    HWND_TOPMOST
+                                }
+                            } else {
+                                HWND_TOPMOST
+                            };
+                            let _ = SetWindowPos(
+                                hwnd,
+                                Some(insert_after),
+                                data.x,
+                                data.y,
+                                data.w,
+                                data.h,
+                                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                            );
+                            let _ =
+                                RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_UPDATENOW);
+                            BACKDROP_VISIBLE.store(true, Ordering::Release);
+                        }
+                    }
+                    LRESULT(0)
+                }
+                WM_BACKDROP_HIDE => {
+                    BACKDROP_VISIBLE.store(false, Ordering::Release);
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                    if let Ok(mut cur) = CURRENT_BMP.lock() {
+                        if let Some((old_hb, _, _)) = cur.take() {
+                            if old_hb != 0 {
+                                let _ = DeleteObject(HGDIOBJ(old_hb as *mut std::ffi::c_void));
+                            }
+                        }
+                    }
+                    LRESULT(0)
+                }
+                _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+            }
+        }
+    }
+
+    pub fn ensure_started() {
+        INIT.call_once(|| {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+            std::thread::spawn(move || unsafe {
+                let class_name = w!("MomentFreezeBackdrop");
+                let wc = WNDCLASSW {
+                    style: CS_OWNDC,
+                    lpfnWndProc: Some(wnd_proc),
+                    hCursor: LoadCursorW(None, IDC_CROSS).unwrap_or_default(),
+                    lpszClassName: class_name,
+                    ..Default::default()
+                };
+                RegisterClassW(&wc);
+
+                let hdc_screen = GetDC(None);
+                let mem = CreateCompatibleDC(Some(hdc_screen));
+                ReleaseDC(None, hdc_screen);
+                if !mem.is_invalid() {
+                    MEM_DC.store(mem.0 as isize, Ordering::Release);
+                }
+
+                let Ok(hwnd) = CreateWindowExW(
+                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                    class_name,
+                    w!("Moment Freeze"),
+                    WS_POPUP,
+                    0,
+                    0,
+                    1,
+                    1,
+                    None,
+                    None,
+                    None,
+                    None,
+                ) else {
+                    let _ = tx.send(());
+                    return;
+                };
+
+                let disable_anim: i32 = 1;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_TRANSITIONS_FORCEDISABLED,
+                    &disable_anim as *const i32 as *const std::ffi::c_void,
+                    std::mem::size_of::<i32>() as u32,
+                );
+
+                BACKDROP_HWND.store(hwnd.0 as isize, Ordering::Release);
+                let _ = tx.send(());
+
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+
+                let m = MEM_DC.swap(0, Ordering::AcqRel);
+                if m != 0 {
+                    let _ = DeleteDC(HDC(m as *mut std::ffi::c_void));
+                }
+            });
+            let _ = rx.recv_timeout(std::time::Duration::from_millis(500));
+        });
+    }
+
+    pub fn set_overlay_state(overlay_hwnd: HWND, visible: bool) {
+        OVERLAY_HWND.store(overlay_hwnd.0 as isize, Ordering::Release);
+        OVERLAY_VISIBLE.store(visible, Ordering::Release);
+        if visible {
+            place_behind(overlay_hwnd);
+        }
+    }
+
+    pub fn show(hbitmap: HBITMAP, x: i32, y: i32, w: u32, h: u32) {
+        ensure_started();
+        let raw_hwnd = BACKDROP_HWND.load(Ordering::Acquire);
+        if raw_hwnd == 0 {
+            unsafe {
+                let _ = DeleteObject(hbitmap.into());
+            }
+            return;
+        }
+        if let Ok(mut pending) = PENDING_SHOW.lock() {
+            if let Some(old) = pending.replace(BackdropData {
+                hbitmap: hbitmap.0 as isize,
+                x,
+                y,
+                w: w as i32,
+                h: h as i32,
+            }) {
+                if old.hbitmap != 0 {
+                    unsafe {
+                        let _ = DeleteObject(HGDIOBJ(old.hbitmap as *mut std::ffi::c_void));
+                    }
+                }
+            }
+        }
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(raw_hwnd as *mut std::ffi::c_void)),
+                WM_BACKDROP_SHOW,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+
+    pub fn hide() {
+        OVERLAY_VISIBLE.store(false, Ordering::Release);
+        let raw_hwnd = BACKDROP_HWND.load(Ordering::Acquire);
+        if raw_hwnd == 0 {
+            return;
+        }
+        if let Ok(mut pending) = PENDING_SHOW.lock() {
+            if let Some(old) = pending.take() {
+                if old.hbitmap != 0 {
+                    unsafe {
+                        let _ = DeleteObject(HGDIOBJ(old.hbitmap as *mut std::ffi::c_void));
+                    }
+                }
+            }
+        }
+        if !BACKDROP_VISIBLE.load(Ordering::Acquire) {
+            return;
+        }
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(raw_hwnd as *mut std::ffi::c_void)),
+                WM_BACKDROP_HIDE,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+
+    pub fn ensure_hidden_before_capture() {
+        if !BACKDROP_VISIBLE.load(Ordering::Acquire) {
+            return;
+        }
+        hide();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(80);
+        while BACKDROP_VISIBLE.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    pub fn place_behind(overlay_hwnd: HWND) {
+        let raw_hwnd = BACKDROP_HWND.load(Ordering::Acquire);
+        if raw_hwnd == 0 || !BACKDROP_VISIBLE.load(Ordering::Acquire) {
+            return;
+        }
+        unsafe {
+            let _ = SetWindowPos(
+                HWND(raw_hwnd as *mut std::ffi::c_void),
+                Some(overlay_hwnd),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
+fn extract_loupe_patch_rgba(
+    bgra: &[u8],
+    full_w: u32,
+    full_h: u32,
+    rx: f64,
+    ry: f64,
+) -> LoupePatchPayload {
+    const GRID: i32 = 15;
+    const HALF: i32 = 7;
+    let w = full_w.max(1) as i32;
+    let h = full_h.max(1) as i32;
+    let px = ((rx.clamp(0.0, 1.0)) * (w - 1) as f64).round() as i32;
+    let py = ((ry.clamp(0.0, 1.0)) * (h - 1) as f64).round() as i32;
+
+    let mut rgba = vec![0u8; (GRID * GRID * 4) as usize];
+    for dy in -HALF..=HALF {
+        let sy = py + dy;
+        for dx in -HALF..=HALF {
+            let sx = px + dx;
+            let out_idx = (((dy + HALF) * GRID + (dx + HALF)) * 4) as usize;
+            if sx >= 0 && sx < w && sy >= 0 && sy < h {
+                let src_idx = ((sy as usize) * (w as usize) + (sx as usize)) * 4;
+                if src_idx + 2 < bgra.len() {
+                    rgba[out_idx] = bgra[src_idx + 2];
+                    rgba[out_idx + 1] = bgra[src_idx + 1];
+                    rgba[out_idx + 2] = bgra[src_idx];
+                    rgba[out_idx + 3] = 255;
+                    continue;
+                }
+            }
+            rgba[out_idx] = 9;
+            rgba[out_idx + 1] = 9;
+            rgba[out_idx + 2] = 11;
+            rgba[out_idx + 3] = 255;
+        }
+    }
+
+    let c_off = ((HALF * GRID + HALF) * 4) as usize;
+    let r = rgba[c_off];
+    let g = rgba[c_off + 1];
+    let b = rgba[c_off + 2];
+    let hex = format!("#{r:02X}{g:02X}{b:02X}");
+    LoupePatchPayload {
+        r,
+        g,
+        b,
+        hex,
+        px: px.max(0) as u32,
+        py: py.max(0) as u32,
+        rgba,
+    }
+}
+
+#[tauri::command]
+pub fn sample_frozen_loupe(rx: f64, ry: f64) -> Option<LoupePatchPayload> {
+    FROZEN_CAPTURE.lock().ok().and_then(|g| {
+        g.as_ref().and_then(|c| {
+            let bgra = c.bmp.get(BMP_HEADER_LEN..)?;
+            Some(extract_loupe_patch_rgba(bgra, c.width, c.height, rx, ry))
+        })
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn capture_region_gdi_bmp_and_hbitmap(
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+) -> Result<(Vec<u8>, windows::Win32::Graphics::Gdi::HBITMAP), String> {
     use windows::Win32::Graphics::Gdi::{
         BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
         SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, SRCCOPY,
@@ -205,15 +575,19 @@ fn capture_region_gdi_bmp(x: i32, y: i32, w: u32, h: u32) -> Result<Vec<u8>, Str
         }
 
         SelectObject(hdc_mem, old_obj);
-        let _ = DeleteObject(hbitmap.into());
         let _ = DeleteDC(hdc_mem);
         ReleaseDC(None, hdc_screen);
 
-        blt_ok.map_err(|e| format!("BitBlt failed: {e}"))?;
+        if let Err(e) = blt_ok {
+            let _ = DeleteObject(hbitmap.into());
+            return Err(format!("BitBlt failed: {e}"));
+        }
         if bmp.len() != total_len {
+            let _ = DeleteObject(hbitmap.into());
             return Err("Capture buffer was empty.".into());
         }
-        Ok(bmp)
+        // Transfer hbitmap ownership directly to the native Win32 freeze backdrop for <1ms display!
+        Ok((bmp, hbitmap))
     }
 }
 
@@ -308,6 +682,9 @@ fn disable_window_animations(win: &tauri::WebviewWindow) {
 }
 
 pub fn prewarm_screenshot_overlay(app: &AppHandle) {
+    #[cfg(target_os = "windows")]
+    freeze_backdrop::ensure_started();
+
     let app_main = app.clone();
     let _ = app.run_on_main_thread(move || {
         if app_main.get_webview_window("screenshot-overlay").is_none() {
@@ -353,7 +730,7 @@ pub fn prewarm_screenshot_overlay(app: &AppHandle) {
 
 pub fn begin_screenshot_overlay(app: &AppHandle) -> Result<(), String> {
     let cfg = load_config();
-    if cfg.screenshot_save_to_storage {
+    if cfg.screenshot_save_to_storage && cfg.storage_sense_screenshots_enabled {
         if let Err(err) = crate::config::check_screenshots_storage_limit() {
             let detail = err
                 .strip_prefix(crate::config::STORAGE_LIMIT_ERR_PREFIX)
@@ -368,11 +745,11 @@ pub fn begin_screenshot_overlay(app: &AppHandle) -> Result<(), String> {
             return Err(err);
         }
     }
-    begin_screenshot_overlay_with_mode(app, "capture")
+    begin_screenshot_overlay_with_mode(app, "capture", cfg.screenshot_highlight_style)
 }
 
 pub fn begin_color_picker_overlay(app: &AppHandle) -> Result<(), String> {
-    begin_screenshot_overlay_with_mode(app, "picker")
+    begin_screenshot_overlay_with_mode(app, "picker", String::new())
 }
 
 #[cfg(target_os = "windows")]
@@ -436,6 +813,13 @@ fn show_screenshot_overlay_ready_inner(app: &AppHandle, seq: u64) {
         if let Some(win) = app_main.get_webview_window("screenshot-overlay") {
             let _ = win.show();
             let _ = win.set_focus();
+            #[cfg(target_os = "windows")]
+            if let Ok(raw) = win.hwnd() {
+                freeze_backdrop::set_overlay_state(
+                    windows::Win32::Foundation::HWND(raw.0),
+                    true,
+                );
+            }
         }
     });
 }
@@ -445,20 +829,26 @@ pub fn show_screenshot_overlay_ready(app: AppHandle, seq: u64) {
     show_screenshot_overlay_ready_inner(&app, seq);
 }
 
-fn begin_screenshot_overlay_with_mode(app: &AppHandle, mode: &str) -> Result<(), String> {
+fn begin_screenshot_overlay_with_mode(
+    app: &AppHandle,
+    mode: &str,
+    highlight_style: String,
+) -> Result<(), String> {
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (app, mode);
+        let _ = (app, mode, highlight_style);
         return Err("Screenshots are currently only implemented on Windows.".into());
     }
 
     #[cfg(target_os = "windows")]
     {
+        // If a previous backdrop was still visible, hide it before BitBlt so we capture live desktop.
+        freeze_backdrop::ensure_hidden_before_capture();
+
         let (phys_x, phys_y, phys_w, phys_h) = virtual_screen_bounds(app)?;
         let (cursor_rx, cursor_ry) = cursor_ratio_in_bounds(phys_x, phys_y, phys_w, phys_h);
 
-        // Kick off overlay wake-up & full-screen swapchain resize on the main thread IN PARALLEL
-        // with GDI screen capture while the window is still hidden (invisible to BitBlt).
+        // Kick off transparent WebView2 overlay wake-up & resize IN PARALLEL with GDI screen capture.
         let app_prep = app.clone();
         let _ = app.run_on_main_thread(move || {
             let win = if let Some(existing) = app_prep.get_webview_window("screenshot-overlay") {
@@ -489,12 +879,26 @@ fn begin_screenshot_overlay_with_mode(app: &AppHandle, mode: &str) -> Result<(),
             position_overlay_hidden(&win, phys_x, phys_y, phys_w, phys_h);
         });
 
-        // Capture full virtual desktop straight into an in-memory BMP (zero disk I/O).
-        let bmp = capture_region_gdi_bmp(phys_x, phys_y, phys_w, phys_h)?;
+        // Capture full virtual desktop into an HBITMAP + in-memory BMP (zero disk I/O).
+        let (bmp, hbitmap) = capture_region_gdi_bmp_and_hbitmap(phys_x, phys_y, phys_w, phys_h)?;
+
+        // INSTANTLY freeze the desktop via native Win32 GDI BitBlt (<1ms, zero WebView2 decode wait!).
+        freeze_backdrop::show(hbitmap, phys_x, phys_y, phys_w, phys_h);
+
         let seq = SCREENSHOT_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
 
         let mode_str = mode.to_string();
-        let highlight_style = load_config().screenshot_highlight_style;
+        let highlight_style = if highlight_style.is_empty() {
+            "accent_rounded".to_string()
+        } else {
+            highlight_style
+        };
+        let initial_loupe = if mode_str == "picker" {
+            bmp.get(BMP_HEADER_LEN..)
+                .map(|bgra| extract_loupe_patch_rgba(bgra, phys_w, phys_h, cursor_rx, cursor_ry))
+        } else {
+            None
+        };
         let payload = ScreenshotReadyPayload {
             seq,
             mode: mode_str.clone(),
@@ -504,6 +908,7 @@ fn begin_screenshot_overlay_with_mode(app: &AppHandle, mode: &str) -> Result<(),
             height: phys_h,
             cursor_rx,
             cursor_ry,
+            initial_loupe,
         };
 
         if let Ok(mut guard) = FROZEN_CAPTURE.lock() {
@@ -519,18 +924,16 @@ fn begin_screenshot_overlay_with_mode(app: &AppHandle, mode: &str) -> Result<(),
             });
         }
 
-        // Deliver the frozen frame URL to the already-warm, still-hidden overlay.
-        // The window is revealed by `show_screenshot_overlay_ready` right after <img> decodes
-        // and paints so there is zero transparent/dim flash or visual jolt.
+        // Emit lightweight payload to the already-warm transparent overlay (NO 33MB image needed to show!).
         let app_emit = app.clone();
         let _ = app.run_on_main_thread(move || {
             let _ = app_emit.emit_to("screenshot-overlay", "screenshot-ready", payload);
         });
 
-        // Safety fallback: ensure the overlay can never stay stuck hidden if JS misses a paint.
+        // Fast safety fallback (80ms) in case JS hasn't already called show_screenshot_overlay_ready.
         let app_fallback = app.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(220));
+            std::thread::sleep(std::time::Duration::from_millis(80));
             show_screenshot_overlay_ready_inner(&app_fallback, seq);
         });
 
@@ -564,6 +967,13 @@ pub fn get_frozen_screenshot() -> Option<ScreenshotReadyPayload> {
             height: c.height,
             cursor_rx: c.cursor_rx,
             cursor_ry: c.cursor_ry,
+            initial_loupe: if c.mode == "picker" {
+                c.bmp
+                    .get(BMP_HEADER_LEN..)
+                    .map(|bgra| extract_loupe_patch_rgba(bgra, c.width, c.height, c.cursor_rx, c.cursor_ry))
+            } else {
+                None
+            },
         })
     })
 }
@@ -899,6 +1309,8 @@ fn validate_screenshot_path(path: &str) -> Result<PathBuf, String> {
 fn hide_and_suspend_screenshot_overlay(app: &AppHandle) {
     // Invalidate any in-flight show-ready callback or safety timer for the closed capture.
     SCREENSHOT_SEQ.fetch_add(1, Ordering::AcqRel);
+    #[cfg(target_os = "windows")]
+    freeze_backdrop::hide();
     let app_main = app.clone();
     let _ = app.run_on_main_thread(move || {
         if let Some(w) = app_main.get_webview_window("screenshot-overlay") {

@@ -20,7 +20,13 @@ import {
   AlertCircle,
   Download,
   Sparkles,
+  Heart,
+  ExternalLink,
+  Check,
+  Coins,
+  Star,
 } from "lucide-react";
+import { DONATION_LINKS, CRYPTO_WALLETS, isPlaceholderValue } from "./donations";
 import { SetupScreen } from "./components/SetupScreen";
 import { useAnimatedMenu } from "./hooks/useAnimatedMenu";
 import { ClipsView } from "./components/ClipsView";
@@ -155,6 +161,7 @@ export function App() {
     favorites: [],
     folders: [],
     folder_items: {},
+    bookmarks: {},
   });
   const [actionError, setActionError] = useState<string | null>(null);
 
@@ -179,6 +186,7 @@ export function App() {
   const [recordShortcut, setRecordShortcut] = useState<string>("F10");
   const [screenshotShortcut, setScreenshotShortcut] = useState<string>("F11");
   const [colorPickerShortcut, setColorPickerShortcut] = useState<string>("Alt+F12");
+  const [bookmarkShortcut, setBookmarkShortcut] = useState<string>("F8");
   const [colorCopyFormat, setColorCopyFormat] = useState<string>("hex");
   const [notificationsEnabled, setNotificationsEnabled] = useState<boolean>(true);
   const [notificationDurationMs, setNotificationDurationMs] = useState<number>(3000);
@@ -205,6 +213,8 @@ export function App() {
   const [whatsNew, setWhatsNew] = useState<PendingWhatsNew | null>(null);
   const autoCheckedUpdatesRef = useRef<boolean>(false);
   const [confirmExitOpen, setConfirmExitOpen] = useState<boolean>(false);
+  const [donateModalOpen, setDonateModalOpen] = useState<boolean>(false);
+  const [copiedWalletId, setCopiedWalletId] = useState<string | null>(null);
   const [clipSound, setClipSound] = useState<string>("chime");
   const [clipSoundEnabled, setClipSoundEnabled] = useState<boolean>(true);
   const [screenshotCopyToClipboard, setScreenshotCopyToClipboard] = useState<boolean>(true);
@@ -736,12 +746,14 @@ export function App() {
       record_shortcut: string;
       screenshot_shortcut: string;
       color_picker_shortcut: string;
+      bookmark_shortcut?: string;
     }>("get_keybinds")
       .then((kb) => {
         setClipShortcut(kb.clip_shortcut);
         setRecordShortcut(kb.record_shortcut);
         setScreenshotShortcut(kb.screenshot_shortcut);
         if (kb.color_picker_shortcut) setColorPickerShortcut(kb.color_picker_shortcut);
+        if (kb.bookmark_shortcut) setBookmarkShortcut(kb.bookmark_shortcut);
       })
       .catch(() => {});
     invoke<string>("get_color_copy_format")
@@ -997,6 +1009,7 @@ export function App() {
       refreshStatus();
       if (p.action === "replay_saved") {
         refreshClips();
+        invoke<LibraryMeta>("get_library_meta").then(setLibraryMeta).catch(() => {});
         const fileName = p.detail?.split(/[\\/]/).pop() ?? "Replay saved";
         pushToast(`Replay clip saved (${clipShortcut})`, fileName, "success", undefined, "film");
       } else if (p.action === "recording_started") {
@@ -1009,6 +1022,7 @@ export function App() {
         );
       } else if (p.action === "recording_stopped") {
         refreshClips();
+        invoke<LibraryMeta>("get_library_meta").then(setLibraryMeta).catch(() => {});
         pushToast(
           `Recording stopped (${recordShortcut})`,
           p.detail ?? "Saved to your clips library.",
@@ -1016,6 +1030,8 @@ export function App() {
           undefined,
           "film"
         );
+      } else if (p.action === "bookmark_added") {
+        pushToast("Bookmark added", p.detail ?? "Marker dropped on timeline.", "success", 2500, "check");
       } else if (p.action === "buffer_started") {
         pushToast("Clipping started", "Listening in the background.", "default", undefined, "record");
       } else if (p.action === "buffer_stopped") {
@@ -1404,6 +1420,89 @@ export function App() {
     [pushToast]
   );
 
+  const handleSetClipBookmarks = useCallback(
+    async (path: string, timestamps: number[]) => {
+      try {
+        const updated = await invoke<LibraryMeta>("set_clip_bookmarks", { path, timestamps });
+        setLibraryMeta(updated);
+      } catch (err) {
+        pushToast("Bookmark update failed", String(err), "error");
+      }
+    },
+    [pushToast]
+  );
+
+  const handleCopyClipToClipboard = useCallback(
+    async (path: string, name: string) => {
+      try {
+        await invoke("copy_clip_to_clipboard", { path });
+        pushToast(
+          "Video copied to clipboard",
+          `${name} — press Ctrl+V in Discord to share`,
+          "success",
+          3600,
+          "check"
+        );
+      } catch (err) {
+        pushToast("Copy failed", String(err), "error");
+      }
+    },
+    [pushToast]
+  );
+
+  const handleExportClipForDiscord = useCallback(
+    async (path: string, maxMb: number, clipName?: string) => {
+      const toastId = `discord_export_${Date.now()}`;
+      upsertToast({
+        id: toastId,
+        title: `Compressing for Discord (${maxMb} MB)...`,
+        description: clipName || path.split(/[\\/]/).pop() || "Encoding clip",
+        variant: "progress",
+        icon: "progress",
+        persistent: true,
+      });
+      try {
+        const res = await invoke<{
+          path: string;
+          size_bytes: number;
+          copied_to_clipboard: boolean;
+        }>("export_clip_for_discord", {
+          path,
+          maxMb,
+          copyToClipboard: true,
+        });
+        await refreshClips();
+        const mb = (res.size_bytes / (1024 * 1024)).toFixed(1);
+        const fileName = res.path.split(/[\\/]/).pop() ?? res.path;
+        upsertToast({
+          id: toastId,
+          title: res.copied_to_clipboard ? `Ready for Discord (${mb} MB)` : `Exported (${mb} MB)`,
+          description: res.copied_to_clipboard
+            ? `${fileName} — copied to clipboard, press Ctrl+V in Discord`
+            : fileName,
+          variant: "success",
+          icon: "check",
+          persistent: false,
+          durationMs: 5000,
+        });
+      } catch (err) {
+        const msg = String(err);
+        upsertToast({
+          id: toastId,
+          title: msg.startsWith("Storage limit reached: ")
+            ? "Storage limit reached"
+            : "Discord export failed",
+          description: msg.replace(/^Storage limit reached:\s*/, ""),
+          variant: "error",
+          icon: "alert",
+          persistent: false,
+          durationMs: 5000,
+        });
+      }
+    },
+    [upsertToast, refreshClips]
+  );
+
   const handleAssignToFolder = useCallback(
     async (paths: string[], folderId: string | null, folderName?: string) => {
       try {
@@ -1681,6 +1780,149 @@ export function App() {
         </button>
       </div>
     );
+
+  const renderDonateModal = () =>
+    donateModalOpen ? (
+      <div
+        className="modal-backdrop"
+        onClick={() => setDonateModalOpen(false)}
+      >
+        <div
+          className="modal-card donate-modal-card"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="modal-header">
+            <h3 style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <Heart size={16} className="donate-heart-icon" />
+              <span>Support Moment</span>
+            </h3>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => setDonateModalOpen(false)}
+              aria-label="Close"
+            >
+              <X size={14} />
+            </button>
+          </div>
+          <div className="modal-body donate-modal-body">
+            <p className="donate-intro">
+              Moment is free, fast, and privacy-first with zero ads or accounts. If it saves your best clips, any support helps keep updates coming.
+            </p>
+
+            <div className="donate-section">
+              <div className="donate-section-title">
+                <Star size={13} />
+                <span>Help Spread the Word</span>
+              </div>
+              <div className="donate-links-grid">
+                {DONATION_LINKS.map((item) => {
+                  const placeholder = isPlaceholderValue(item.url);
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      className="donate-link-card"
+                      onClick={() => {
+                        if (placeholder) {
+                          pushToast(
+                            `${item.name} link not set`,
+                            "Add your link in src/donations.ts",
+                            "default",
+                            3500
+                          );
+                          return;
+                        }
+                        invoke("open_external_url", { url: item.url }).catch((err) =>
+                          pushToast("Could not open link", String(err), "error")
+                        );
+                      }}
+                    >
+                      <div className="donate-link-top">
+                        <strong>{item.name}</strong>
+                        {item.badge && <span className="menu-pill-tag">{item.badge}</span>}
+                        <ExternalLink size={13} className="donate-link-ext" />
+                      </div>
+                      <span className="donate-link-sub">{item.subtitle}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="donate-section">
+              <div className="donate-section-title">
+                <Coins size={13} />
+                <span>Crypto</span>
+              </div>
+              <div className="donate-crypto-list">
+                {CRYPTO_WALLETS.map((w) => {
+                  const placeholder = isPlaceholderValue(w.address);
+                  const isCopied = copiedWalletId === w.id;
+                  return (
+                    <div key={w.id} className="donate-crypto-row">
+                      <span
+                        className="donate-crypto-badge"
+                        style={{
+                          borderColor: `${w.color}55`,
+                          color: w.color,
+                          background: `${w.color}18`,
+                        }}
+                      >
+                        {w.symbol}
+                      </span>
+                      <div className="donate-crypto-info">
+                        <div className="donate-crypto-name">
+                          <strong>{w.name}</strong>
+                          <span>{w.network}</span>
+                        </div>
+                        <code className="donate-crypto-addr" title={w.address}>
+                          {placeholder ? "Not configured yet (src/donations.ts)" : w.address}
+                        </code>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={() => {
+                          if (placeholder) {
+                            pushToast(
+                              `${w.symbol} address not set`,
+                              "Add your wallet address in src/donations.ts",
+                              "default",
+                              3500
+                            );
+                            return;
+                          }
+                          navigator.clipboard
+                            .writeText(w.address)
+                            .then(() => {
+                              setCopiedWalletId(w.id);
+                              window.setTimeout(() => {
+                                setCopiedWalletId((cur) => (cur === w.id ? null : cur));
+                              }, 2000);
+                              pushToast(
+                                `${w.symbol} address copied`,
+                                w.address,
+                                "success",
+                                3000,
+                                "check"
+                              );
+                            })
+                            .catch(() => {});
+                        }}
+                      >
+                        {isCopied ? <Check size={13} /> : <Copy size={13} />}
+                        <span>{isCopied ? "Copied" : "Copy"}</span>
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    ) : null;
 
   const renderConfirmExitModal = () =>
     confirmExitOpen && (
@@ -2050,6 +2292,7 @@ export function App() {
         record_shortcut: string;
         screenshot_shortcut: string;
         color_picker_shortcut: string;
+        bookmark_shortcut?: string;
         color_copy_format: string;
         notifications_enabled: boolean;
         notification_duration_ms: number;
@@ -2091,6 +2334,7 @@ export function App() {
       setRecordShortcut(res.record_shortcut);
       setScreenshotShortcut(res.screenshot_shortcut);
       setColorPickerShortcut(res.color_picker_shortcut);
+      setBookmarkShortcut(res.bookmark_shortcut || "F8");
       setColorCopyFormat(res.color_copy_format);
       setNotificationsEnabled(res.notifications_enabled);
       setNotificationDurationMs(res.notification_duration_ms);
@@ -2146,26 +2390,30 @@ export function App() {
     nextClip: string,
     nextRecord: string,
     nextScreenshot: string,
-    nextColorPicker: string
+    nextColorPicker: string,
+    nextBookmark: string
   ): Promise<void> => {
     const res = await invoke<{
       clip_shortcut: string;
       record_shortcut: string;
       screenshot_shortcut: string;
       color_picker_shortcut: string;
+      bookmark_shortcut: string;
     }>("set_keybinds", {
       clipShortcut: nextClip,
       recordShortcut: nextRecord,
       screenshotShortcut: nextScreenshot,
       colorPickerShortcut: nextColorPicker,
+      bookmarkShortcut: nextBookmark,
     });
     setClipShortcut(res.clip_shortcut);
     setRecordShortcut(res.record_shortcut);
     setScreenshotShortcut(res.screenshot_shortcut);
     setColorPickerShortcut(res.color_picker_shortcut);
+    setBookmarkShortcut(res.bookmark_shortcut);
     pushToast(
       "Keybinds updated",
-      `Clip: ${res.clip_shortcut} • Record: ${res.record_shortcut} • Screenshot: ${res.screenshot_shortcut} • Color: ${res.color_picker_shortcut}`,
+      `Clip: ${res.clip_shortcut} • Record: ${res.record_shortcut} • Bookmark: ${res.bookmark_shortcut} • Screenshot: ${res.screenshot_shortcut}`,
       "success"
     );
   };
@@ -2235,6 +2483,7 @@ export function App() {
           {renderConfirmExitModal()}
           {renderUpdateAvailableModal()}
           {renderWhatsNewModal()}
+          {renderDonateModal()}
           <SetupScreen
             report={report}
             checking={checking}
@@ -2261,6 +2510,7 @@ export function App() {
         {renderConfirmExitModal()}
         {renderUpdateAvailableModal()}
         {renderWhatsNewModal()}
+        {renderDonateModal()}
       <aside
         className={`sidebar ${sidebarCollapsed ? "is-collapsed" : ""}`}
         onDoubleClick={(e) => {
@@ -2325,6 +2575,15 @@ export function App() {
 
         <div className="sidebar-footer">
           <button
+            type="button"
+            className="nav-item nav-item-donate"
+            onClick={() => setDonateModalOpen(true)}
+            title="Donate / Support Moment"
+          >
+            <Heart size={15} />
+            {!sidebarCollapsed && <span>Donate</span>}
+          </button>
+          <button
             className={`nav-item ${activeTab === "settings" ? "active" : ""}`}
             onClick={() => setActiveTab("settings")}
             title="Settings"
@@ -2381,8 +2640,28 @@ export function App() {
               onRenameFolder={handleRenameFolder}
               onDeleteFolder={handleDeleteFolder}
               onAssignToFolder={handleAssignToFolder}
+              onSetClipBookmarks={handleSetClipBookmarks}
+              onCopyClipToClipboard={handleCopyClipToClipboard}
+              onExportClipForDiscord={handleExportClipForDiscord}
+              onClipExported={(res, kind) => {
+                refreshClips();
+                const mb = (res.size_bytes / (1024 * 1024)).toFixed(1);
+                const fileName = res.path.split(/[\\/]/).pop() ?? res.path;
+                pushToast(
+                  kind === "gif"
+                    ? `GIF exported (${mb} MB)`
+                    : `Ready for Discord (${mb} MB)`,
+                  res.copied_to_clipboard
+                    ? `${fileName} — copied to clipboard, press Ctrl+V to paste`
+                    : fileName,
+                  "success",
+                  5000,
+                  "check"
+                );
+              }}
               clipShortcut={clipShortcut}
               recordShortcut={recordShortcut}
+              bookmarkShortcut={bookmarkShortcut}
               onRefreshClips={refreshClips}
               onStartRecording={handleStartRecording}
               onStopRecording={handleStopRecording}
@@ -2393,6 +2672,7 @@ export function App() {
               onOpenFolder={handleOpenFolder}
               onClipTrimmed={(newPath, replaced) => {
                 refreshClips();
+                invoke<LibraryMeta>("get_library_meta").then(setLibraryMeta).catch(() => {});
                 const fileName = newPath.split(/[\\/]/).pop() ?? newPath;
                 pushToast(
                   replaced ? "Clip replaced" : "Saved new clip",
@@ -2508,6 +2788,7 @@ export function App() {
             recordShortcut={recordShortcut}
             screenshotShortcut={screenshotShortcut}
             colorPickerShortcut={colorPickerShortcut}
+            bookmarkShortcut={bookmarkShortcut}
             colorCopyFormat={colorCopyFormat}
             onChangeColorCopyFormat={handleChangeColorCopyFormat}
             onChangeKeybinds={handleUpdateKeybinds}

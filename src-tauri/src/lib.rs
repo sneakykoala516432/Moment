@@ -44,6 +44,7 @@ struct KeybindsConfig {
     record_shortcut: String,
     screenshot_shortcut: String,
     color_picker_shortcut: String,
+    bookmark_shortcut: String,
 }
 
 fn toggle_record_background(app: &AppHandle) {
@@ -106,14 +107,16 @@ fn toggle_record_background(app: &AppHandle) {
             }
         }
         RecorderMode::Recording => {
-            let resumed_buffer = stop_recording_inner(&state)
-                .map(|st| st.mode == RecorderMode::Buffering)
-                .unwrap_or(false);
-            let detail = if resumed_buffer {
-                "Saved to your clips library • Clipping restarted"
+            let pending_resume = recorder::stop_recording_detach_resume(&state)
+                .ok()
+                .and_then(|(_, r)| r);
+            let will_resume = pending_resume.is_some();
+            let detail = if will_resume {
+                "Saved to your clips library • Clipping restarting"
             } else {
                 "Saved to your clips library"
             };
+            // Notify immediately without waiting for replay buffer restart.
             overlay::show_screen_notification(app, "Recording stopped", Some(detail), "success");
             let _ = app.emit(
                 "shortcut-action",
@@ -123,6 +126,13 @@ fn toggle_record_background(app: &AppHandle) {
                     error: None,
                 },
             );
+            if let Some((enc, rec_fps, res, buf_secs, tracks)) = pending_resume {
+                let app_resume = app.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let st = app_resume.state::<RecorderState>();
+                    let _ = start_replay_buffer_inner(&st, enc, rec_fps, res, buf_secs, tracks);
+                });
+            }
         }
     }
 }
@@ -145,7 +155,8 @@ fn register_shortcuts_inner(
     record_str: &str,
     screenshot_str: &str,
     color_picker_str: &str,
-    strict_mask: [bool; 4],
+    bookmark_str: &str,
+    strict_mask: [bool; 5],
 ) -> Result<(), String> {
     let clip_sc =
         Shortcut::from_str(clip_str).map_err(|_| format!("Invalid clip keybind: '{clip_str}'"))?;
@@ -155,22 +166,24 @@ fn register_shortcuts_inner(
         .map_err(|_| format!("Invalid screenshot keybind: '{screenshot_str}'"))?;
     let color_picker_sc = Shortcut::from_str(color_picker_str)
         .map_err(|_| format!("Invalid color picker keybind: '{color_picker_str}'"))?;
+    let bookmark_sc = Shortcut::from_str(bookmark_str)
+        .map_err(|_| format!("Invalid bookmark keybind: '{bookmark_str}'"))?;
 
-    if clip_sc == record_sc
-        || clip_sc == screenshot_sc
-        || clip_sc == color_picker_sc
-        || record_sc == screenshot_sc
-        || record_sc == color_picker_sc
-        || screenshot_sc == color_picker_sc
-    {
-        return Err(
-            "Clip, Record, Screenshot, and Color Picker keybinds must all be different.".into(),
-        );
+    let all_sc = [clip_sc, record_sc, screenshot_sc, color_picker_sc, bookmark_sc];
+    for i in 0..all_sc.len() {
+        for j in (i + 1)..all_sc.len() {
+            if all_sc[i] == all_sc[j] {
+                return Err(
+                    "Clip, Record, Screenshot, Color Picker, and Bookmark keybinds must all be different."
+                        .into(),
+                );
+            }
+        }
     }
 
     let gs = app.global_shortcut();
     let _ = gs.unregister_all();
-    for sc in [clip_sc, record_sc, screenshot_sc, color_picker_sc] {
+    for sc in all_sc {
         if gs.is_registered(sc) {
             let _ = gs.unregister(sc);
         }
@@ -198,7 +211,7 @@ fn register_shortcuts_inner(
                 return;
             }
             let is_buffering = mode == RecorderMode::Buffering;
-            std::thread::spawn(move || {
+            tauri::async_runtime::spawn_blocking(move || {
                 let state = app_bg.state::<RecorderState>();
                 match save_replay_clip_inner(&state, Some(&app_bg)) {
                     Ok(path) => {
@@ -259,7 +272,7 @@ fn register_shortcuts_inner(
     let rec_res = gs.on_shortcut(record_sc, move |_app, _shortcut, event| {
         if event.state == ShortcutState::Pressed {
             let app_bg = handle_rec.clone();
-            std::thread::spawn(move || {
+            tauri::async_runtime::spawn_blocking(move || {
                 toggle_record_background(&app_bg);
             });
         }
@@ -274,7 +287,7 @@ fn register_shortcuts_inner(
     let shot_res = gs.on_shortcut(screenshot_sc, move |_app, _shortcut, event| {
         if event.state == ShortcutState::Pressed {
             let app_bg = handle_shot.clone();
-            std::thread::spawn(move || {
+            tauri::async_runtime::spawn_blocking(move || {
                 let _ = screenshots::begin_screenshot_overlay(&app_bg);
             });
         }
@@ -289,7 +302,7 @@ fn register_shortcuts_inner(
     let picker_res = gs.on_shortcut(color_picker_sc, move |_app, _shortcut, event| {
         if event.state == ShortcutState::Pressed {
             let app_bg = handle_picker.clone();
-            std::thread::spawn(move || {
+            tauri::async_runtime::spawn_blocking(move || {
                 let _ = screenshots::begin_color_picker_overlay(&app_bg);
             });
         }
@@ -297,6 +310,49 @@ fn register_shortcuts_inner(
     if let Err(e) = picker_res {
         if strict_mask[3] {
             return Err(format_shortcut_error(color_picker_str, e));
+        }
+    }
+
+    let handle_bookmark = app.clone();
+    let bm_res = gs.on_shortcut(bookmark_sc, move |_app, _shortcut, event| {
+        if event.state == ShortcutState::Pressed {
+            // Execute inline (<0.05ms, zero thread spawn delay) for exact frame-accurate markers.
+            let state = handle_bookmark.state::<RecorderState>();
+            match recorder::add_bookmark_inner(&state) {
+                Ok(secs) => {
+                    let total = secs.floor() as u64;
+                    let m = total / 60;
+                    let s = total % 60;
+                    let label = format!("Marked at {m:02}:{s:02}");
+                    overlay::show_screen_notification(
+                        &handle_bookmark,
+                        "Bookmark added",
+                        Some(&label),
+                        "success",
+                    );
+                    let _ = handle_bookmark.emit(
+                        "shortcut-action",
+                        ShortcutEventPayload {
+                            action: "bookmark_added".into(),
+                            detail: Some(label),
+                            error: None,
+                        },
+                    );
+                }
+                Err(err) => {
+                    overlay::show_screen_notification(
+                        &handle_bookmark,
+                        "No active session",
+                        Some(&err),
+                        "error",
+                    );
+                }
+            }
+        }
+    });
+    if let Err(e) = bm_res {
+        if strict_mask[4] {
+            return Err(format_shortcut_error(bookmark_str, e));
         }
     }
 
@@ -309,6 +365,7 @@ fn register_shortcuts(
     record_str: &str,
     screenshot_str: &str,
     color_picker_str: &str,
+    bookmark_str: &str,
 ) -> Result<(), String> {
     // Best-effort on startup / reset so one OS-reserved key never breaks the other shortcuts
     register_shortcuts_inner(
@@ -317,7 +374,8 @@ fn register_shortcuts(
         record_str,
         screenshot_str,
         color_picker_str,
-        [false, false, false, false],
+        bookmark_str,
+        [false, false, false, false, false],
     )
 }
 
@@ -329,6 +387,7 @@ fn get_keybinds() -> KeybindsConfig {
         record_shortcut: cfg.record_shortcut,
         screenshot_shortcut: cfg.screenshot_shortcut,
         color_picker_shortcut: cfg.color_picker_shortcut,
+        bookmark_shortcut: cfg.bookmark_shortcut,
     }
 }
 
@@ -339,18 +398,24 @@ fn set_keybinds(
     record_shortcut: String,
     screenshot_shortcut: String,
     color_picker_shortcut: String,
+    bookmark_shortcut: Option<String>,
 ) -> Result<KeybindsConfig, String> {
+    let prev = load_config();
     let clip_clean = clip_shortcut.trim().to_string();
     let rec_clean = record_shortcut.trim().to_string();
     let shot_clean = screenshot_shortcut.trim().to_string();
     let picker_clean = color_picker_shortcut.trim().to_string();
+    let bm_clean = bookmark_shortcut
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| prev.bookmark_shortcut.clone());
 
-    let prev = load_config();
     let strict_mask = [
         !clip_clean.eq_ignore_ascii_case(&prev.clip_shortcut),
         !rec_clean.eq_ignore_ascii_case(&prev.record_shortcut),
         !shot_clean.eq_ignore_ascii_case(&prev.screenshot_shortcut),
         !picker_clean.eq_ignore_ascii_case(&prev.color_picker_shortcut),
+        !bm_clean.eq_ignore_ascii_case(&prev.bookmark_shortcut),
     ];
 
     if let Err(err) = register_shortcuts_inner(
@@ -359,6 +424,7 @@ fn set_keybinds(
         &rec_clean,
         &shot_clean,
         &picker_clean,
+        &bm_clean,
         strict_mask,
     ) {
         // Roll back to previous working shortcuts on failure
@@ -368,6 +434,7 @@ fn set_keybinds(
             &prev.record_shortcut,
             &prev.screenshot_shortcut,
             &prev.color_picker_shortcut,
+            &prev.bookmark_shortcut,
         );
         return Err(err);
     }
@@ -377,6 +444,7 @@ fn set_keybinds(
     cfg.record_shortcut = rec_clean.clone();
     cfg.screenshot_shortcut = shot_clean.clone();
     cfg.color_picker_shortcut = picker_clean.clone();
+    cfg.bookmark_shortcut = bm_clean.clone();
     save_config(&cfg)?;
 
     Ok(KeybindsConfig {
@@ -384,6 +452,7 @@ fn set_keybinds(
         record_shortcut: rec_clean,
         screenshot_shortcut: shot_clean,
         color_picker_shortcut: picker_clean,
+        bookmark_shortcut: bm_clean,
     })
 }
 
@@ -728,6 +797,7 @@ struct FactoryResetResult {
     record_shortcut: String,
     screenshot_shortcut: String,
     color_picker_shortcut: String,
+    bookmark_shortcut: String,
     color_copy_format: String,
     notifications_enabled: bool,
     notification_duration_ms: u32,
@@ -972,6 +1042,7 @@ fn reset_factory_settings(app: AppHandle) -> Result<FactoryResetResult, String> 
         &cfg.record_shortcut,
         &cfg.screenshot_shortcut,
         &cfg.color_picker_shortcut,
+        &cfg.bookmark_shortcut,
     );
 
     Ok(FactoryResetResult {
@@ -979,6 +1050,7 @@ fn reset_factory_settings(app: AppHandle) -> Result<FactoryResetResult, String> 
         record_shortcut: cfg.record_shortcut,
         screenshot_shortcut: cfg.screenshot_shortcut,
         color_picker_shortcut: cfg.color_picker_shortcut,
+        bookmark_shortcut: cfg.bookmark_shortcut,
         color_copy_format: cfg.color_copy_format,
         notifications_enabled: cfg.notifications_enabled,
         notification_duration_ms: cfg.notification_duration_ms,
@@ -2177,6 +2249,7 @@ pub fn run() {
                 &cfg.record_shortcut,
                 &cfg.screenshot_shortcut,
                 &cfg.color_picker_shortcut,
+                &cfg.bookmark_shortcut,
             );
 
             let save_clip_item =
@@ -2551,6 +2624,7 @@ pub fn run() {
             recorder::restart_recorder,
             recorder::start_replay_buffer,
             recorder::save_replay_clip,
+            recorder::add_bookmark,
             clips::list_clips,
             clips::prepare_clip_preview,
             clips::delete_clip,
@@ -2561,12 +2635,16 @@ pub fn run() {
             clips::get_clip_details,
             clips::prepare_clip_audio_tracks,
             clips::trim_clip,
+            clips::copy_clip_to_clipboard,
+            clips::export_clip_for_discord,
+            clips::export_clip_as_gif,
             library::get_library_meta,
             library::toggle_favorite,
             library::create_library_folder,
             library::rename_library_folder,
             library::delete_library_folder,
             library::assign_items_to_folder,
+            library::set_clip_bookmarks,
             desktop_audio::list_audio_apps,
             desktop_audio::get_detected_game_audio,
             overlay::notify_screen,
@@ -2575,6 +2653,7 @@ pub fn run() {
             screenshots::trigger_screenshot,
             screenshots::trigger_color_picker,
             screenshots::get_frozen_screenshot,
+            screenshots::sample_frozen_loupe,
             screenshots::show_screenshot_overlay_ready,
             screenshots::cancel_screenshot_overlay,
             screenshots::pick_color_from_frozen,

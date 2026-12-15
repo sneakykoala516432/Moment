@@ -681,7 +681,10 @@ fn play_wav_async(path: PathBuf) {
 }
 
 pub fn play_sound_by_id(sound_id: &str, custom_path: Option<&str>) {
-    ensure_builtin_sounds();
+    static SOUNDS_READY: std::sync::Once = std::sync::Once::new();
+    SOUNDS_READY.call_once(|| {
+        ensure_builtin_sounds();
+    });
     let dir = sounds_dir();
     let wav_path = match sound_id {
         "off" => return,

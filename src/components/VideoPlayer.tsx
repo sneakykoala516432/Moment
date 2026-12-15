@@ -20,7 +20,25 @@ import {
   Redo2,
   Save,
   Ratio,
+  Bookmark,
+  ChevronLeft,
+  ChevronRight,
+  Share2,
+  Copy,
+  Film,
+  Type,
+  Gauge,
 } from "lucide-react";
+
+const SPEED_OPTIONS = [0.25, 0.5, 0.75, 1, 1.5, 2, 4] as const;
+const FADE_OPTIONS = [0, 0.5, 1, 1.5] as const;
+const CAPTION_COLORS = ["#FFFFFF", "#FDE047", "#38BDF8", "#F43F5E", "#4ADE80"] as const;
+const CAPTION_SIZES: { label: string; value: number }[] = [
+  { label: "S", value: 32 },
+  { label: "M", value: 44 },
+  { label: "L", value: 58 },
+  { label: "XL", value: 72 },
+];
 
 type AspectMode =
   | "original"
@@ -44,10 +62,14 @@ const ASPECT_MODES: { id: AspectMode; short: string; label: string; desc: string
   { id: "16:9_stretch", short: "16:9 Stretch", label: "16:9 Stretch", desc: "Stretch to widescreen 16:9" },
   { id: "21:9_crop", short: "21:9 Crop", label: "21:9 Cinema (Crop)", desc: "Ultrawide cinematic crop" },
 ];
-import type { ClipAudioTrack, ClipItem } from "../types";
+import type { ClipAudioTrack, ClipItem, ExportClipResult } from "../types";
 
 interface VideoPlayerProps {
   clip: ClipItem;
+  bookmarks?: number[];
+  onUpdateBookmarks?: (timestamps: number[]) => void;
+  onCopyClip?: () => void;
+  onExported?: (result: ExportClipResult, kind: "discord" | "gif") => void;
   onClose: () => void;
   onTrimmed?: (newPath: string, replaced: boolean) => void;
 }
@@ -155,12 +177,23 @@ function WaveformCanvas({ peaks }: { peaks: number[] }) {
   );
 }
 
-export function VideoPlayer({ clip, onClose, onTrimmed }: VideoPlayerProps) {
+export function VideoPlayer({
+  clip,
+  bookmarks = [],
+  onUpdateBookmarks,
+  onCopyClip,
+  onExported,
+  onClose,
+  onTrimmed,
+}: VideoPlayerProps) {
   const editorRootRef = useRef<HTMLElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const bgVideoRef = useRef<HTMLVideoElement>(null);
   const audioRefs = useRef<(HTMLAudioElement | null)[]>([]);
   const aspectMenuRef = useRef<HTMLDivElement>(null);
+  const speedMenuRef = useRef<HTMLDivElement>(null);
+  const fxMenuRef = useRef<HTMLDivElement>(null);
+  const shareMenuRef = useRef<HTMLDivElement>(null);
   const timelineRef = useRef<HTMLDivElement>(null);
   const playheadRef = useRef<HTMLDivElement>(null);
   const scrubberFillRef = useRef<HTMLDivElement>(null);
@@ -171,6 +204,12 @@ export function VideoPlayer({ clip, onClose, onTrimmed }: VideoPlayerProps) {
   const [displayTime, setDisplayTime] = useState(0);
   const [duration, setDuration] = useState(clip.duration_seconds ?? 0);
   const [rate, setRate] = useState(1);
+  const [fadeIn, setFadeIn] = useState(0);
+  const [fadeOut, setFadeOut] = useState(0);
+  const [captionText, setCaptionText] = useState("");
+  const [captionPosition, setCaptionPosition] = useState<"top" | "center" | "bottom">("bottom");
+  const [captionColor, setCaptionColor] = useState<string>("#FFFFFF");
+  const [captionSize, setCaptionSize] = useState<number>(44);
   const [tracks, setTracks] = useState<ClipAudioTrack[]>([]);
   const [loadingTracks, setLoadingTracks] = useState(true);
   const [mix, setMix] = useState<Record<number, TrackMix>>({});
@@ -183,21 +222,32 @@ export function VideoPlayer({ clip, onClose, onTrimmed }: VideoPlayerProps) {
   const [trimStart, setTrimStart] = useState(0);
   const [trimEnd, setTrimEnd] = useState(clip.duration_seconds ?? 0);
   const [savingSnip, setSavingSnip] = useState(false);
+  const [exportingLabel, setExportingLabel] = useState<string | null>(null);
   const [snipError, setSnipError] = useState<string | null>(null);
   const [reloadVersion, setReloadVersion] = useState(0);
   const [loopEnabled, setLoopEnabled] = useState(true);
   const [motionBlur, setMotionBlur] = useState<"off" | "light" | "strong">("off");
   const [aspectMode, setAspectMode] = useState<AspectMode>("original");
   const [aspectMenuOpen, setAspectMenuOpen] = useState(false);
+  const [speedMenuOpen, setSpeedMenuOpen] = useState(false);
+  const [fxMenuOpen, setFxMenuOpen] = useState(false);
+  const [shareMenuOpen, setShareMenuOpen] = useState(false);
   const [audioCollapsed, setAudioCollapsed] = useState(false);
   const [hoverTime, setHoverTime] = useState<{ pct: number; time: number } | null>(null);
 
-  // Undo / Redo history for video edits (trim, motion blur, aspect framing, audio mix)
+  // Undo / Redo history for video edits
   type VideoEditSnapshot = {
     trimStart: number;
     trimEnd: number;
     motionBlur: "off" | "light" | "strong";
     aspectMode: AspectMode;
+    rate: number;
+    fadeIn: number;
+    fadeOut: number;
+    captionText: string;
+    captionPosition: "top" | "center" | "bottom";
+    captionColor: string;
+    captionSize: number;
     mix: Record<number, TrackMix>;
   };
   const [editHistory, setEditHistory] = useState<VideoEditSnapshot[]>([]);
@@ -222,6 +272,13 @@ export function VideoPlayer({ clip, onClose, onTrimmed }: VideoPlayerProps) {
         trimEnd,
         motionBlur,
         aspectMode,
+        rate,
+        fadeIn,
+        fadeOut,
+        captionText,
+        captionPosition,
+        captionColor,
+        captionSize,
         mix: cloneMix(mix),
       };
       setEditHistory((prev) => {
@@ -237,46 +294,76 @@ export function VideoPlayer({ clip, onClose, onTrimmed }: VideoPlayerProps) {
       });
     }, 120);
     return () => window.clearTimeout(timer);
-  }, [loadingTracks, dragMode, duration, trimStart, trimEnd, motionBlur, aspectMode, mix, editHistoryIdx]);
+  }, [
+    loadingTracks,
+    dragMode,
+    duration,
+    trimStart,
+    trimEnd,
+    motionBlur,
+    aspectMode,
+    rate,
+    fadeIn,
+    fadeOut,
+    captionText,
+    captionPosition,
+    captionColor,
+    captionSize,
+    mix,
+    editHistoryIdx,
+  ]);
 
   useEffect(() => {
-    if (!aspectMenuOpen) return;
+    if (!aspectMenuOpen && !speedMenuOpen && !fxMenuOpen && !shareMenuOpen) return;
     const onDown = (e: MouseEvent) => {
-      if (aspectMenuRef.current && !aspectMenuRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      if (aspectMenuOpen && aspectMenuRef.current && !aspectMenuRef.current.contains(target)) {
         setAspectMenuOpen(false);
+      }
+      if (speedMenuOpen && speedMenuRef.current && !speedMenuRef.current.contains(target)) {
+        setSpeedMenuOpen(false);
+      }
+      if (fxMenuOpen && fxMenuRef.current && !fxMenuRef.current.contains(target)) {
+        setFxMenuOpen(false);
+      }
+      if (shareMenuOpen && shareMenuRef.current && !shareMenuRef.current.contains(target)) {
+        setShareMenuOpen(false);
       }
     };
     window.addEventListener("mousedown", onDown);
     return () => window.removeEventListener("mousedown", onDown);
-  }, [aspectMenuOpen]);
+  }, [aspectMenuOpen, speedMenuOpen, fxMenuOpen, shareMenuOpen]);
 
   const canUndo = editHistoryIdx > 0;
   const canRedo = editHistoryIdx >= 0 && editHistoryIdx < editHistory.length - 1;
 
+  const applySnapshot = (snap: VideoEditSnapshot, nextIdx: number) => {
+    applyingHistoryRef.current = true;
+    setEditHistoryIdx(nextIdx);
+    setTrimStart(snap.trimStart);
+    setTrimEnd(snap.trimEnd);
+    setMotionBlur(snap.motionBlur);
+    setAspectMode(snap.aspectMode);
+    setRate(snap.rate);
+    setFadeIn(snap.fadeIn);
+    setFadeOut(snap.fadeOut);
+    setCaptionText(snap.captionText);
+    setCaptionPosition(snap.captionPosition);
+    setCaptionColor(snap.captionColor);
+    setCaptionSize(snap.captionSize);
+    setMix(cloneMix(snap.mix));
+  };
+
   const handleUndo = () => {
     if (!canUndo) return;
     const prevSnap = editHistory[editHistoryIdx - 1];
-    if (!prevSnap) return;
-    applyingHistoryRef.current = true;
-    setEditHistoryIdx(editHistoryIdx - 1);
-    setTrimStart(prevSnap.trimStart);
-    setTrimEnd(prevSnap.trimEnd);
-    setMotionBlur(prevSnap.motionBlur);
-    setAspectMode(prevSnap.aspectMode);
-    setMix(cloneMix(prevSnap.mix));
+    if (prevSnap) applySnapshot(prevSnap, editHistoryIdx - 1);
   };
 
   const handleRedo = () => {
     if (!canRedo) return;
     const nextSnap = editHistory[editHistoryIdx + 1];
-    if (!nextSnap) return;
-    applyingHistoryRef.current = true;
-    setEditHistoryIdx(editHistoryIdx + 1);
-    setTrimStart(nextSnap.trimStart);
-    setTrimEnd(nextSnap.trimEnd);
-    setMotionBlur(nextSnap.motionBlur);
-    setAspectMode(nextSnap.aspectMode);
-    setMix(cloneMix(nextSnap.mix));
+    if (nextSnap) applySnapshot(nextSnap, editHistoryIdx + 1);
   };
 
   useEffect(() => {
@@ -288,6 +375,13 @@ export function VideoPlayer({ clip, onClose, onTrimmed }: VideoPlayerProps) {
     setTrimEnd(clip.duration_seconds ?? 0);
     setMotionBlur("off");
     setAspectMode("original");
+    setRate(1);
+    setFadeIn(0);
+    setFadeOut(0);
+    setCaptionText("");
+    setCaptionPosition("bottom");
+    setCaptionColor("#FFFFFF");
+    setCaptionSize(44);
     setEditHistory([]);
     setEditHistoryIdx(-1);
     setSnipError(null);
@@ -578,9 +672,40 @@ export function VideoPlayer({ clip, onClose, onTrimmed }: VideoPlayerProps) {
     setTrimEnd(Math.min(duration, Math.max(trimStart + minGap, t)));
   };
 
+  const sortedBookmarks = [...bookmarks]
+    .filter((t) => Number.isFinite(t) && t >= 0 && (duration <= 0 || t <= duration + 0.5))
+    .sort((a, b) => a - b);
+
+  const addBookmarkAtPlayhead = () => {
+    if (!onUpdateBookmarks) return;
+    const t = Math.max(0, Math.min(duration || 99999, videoRef.current?.currentTime ?? displayTime));
+    const rounded = Math.round(t * 100) / 100;
+    if (sortedBookmarks.some((b) => Math.abs(b - rounded) < 0.2)) return;
+    onUpdateBookmarks([...sortedBookmarks, rounded].sort((a, b) => a - b));
+  };
+
+  const removeBookmarkAt = (target: number) => {
+    if (!onUpdateBookmarks) return;
+    onUpdateBookmarks(sortedBookmarks.filter((b) => Math.abs(b - target) > 0.05));
+  };
+
+  const jumpToBookmark = (dir: -1 | 1) => {
+    if (sortedBookmarks.length === 0) return;
+    const cur = videoRef.current?.currentTime ?? displayTime;
+    if (dir > 0) {
+      const next = sortedBookmarks.find((b) => b > cur + 0.15) ?? sortedBookmarks[0];
+      seekToTime(next);
+    } else {
+      const prev =
+        [...sortedBookmarks].reverse().find((b) => b < cur - 0.25) ??
+        sortedBookmarks[sortedBookmarks.length - 1];
+      seekToTime(prev);
+    }
+  };
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement) return;
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
         e.preventDefault();
         if (e.shiftKey) handleRedo();
@@ -609,6 +734,15 @@ export function VideoPlayer({ clip, onClose, onTrimmed }: VideoPlayerProps) {
       } else if (e.key === "o" || e.key === "O") {
         e.preventDefault();
         markOutAtPlayhead();
+      } else if (e.key === "m" || e.key === "M") {
+        e.preventDefault();
+        addBookmarkAtPlayhead();
+      } else if (e.key === "[") {
+        e.preventDefault();
+        jumpToBookmark(-1);
+      } else if (e.key === "]") {
+        e.preventDefault();
+        jumpToBookmark(1);
       } else if (e.key === "l" || e.key === "L") {
         e.preventDefault();
         setLoopEnabled((v) => !v);
@@ -623,6 +757,16 @@ export function VideoPlayer({ clip, onClose, onTrimmed }: VideoPlayerProps) {
     return () => window.removeEventListener("keydown", onKeyDown);
   });
 
+  const buildCurrentAudioMix = () =>
+    tracks.map((t) => {
+      const state = mix[t.index] ?? { volume: 1, muted: false, solo: false };
+      const audible = !state.muted && (!anySolo || state.solo);
+      return {
+        index: t.index,
+        volume: audible ? state.volume : 0,
+      };
+    });
+
   const handleSaveSnip = async (replace: boolean) => {
     setSavingSnip(true);
     setSnipError(null);
@@ -635,33 +779,94 @@ export function VideoPlayer({ clip, onClose, onTrimmed }: VideoPlayerProps) {
       }
     }
     try {
-      const audioMix = tracks.map((t) => {
-        const state = mix[t.index] ?? { volume: 1, muted: false, solo: false };
-        const audible = !state.muted && (!anySolo || state.solo);
-        return {
-          index: t.index,
-          volume: audible ? state.volume : 0,
-        };
-      });
-
       const newPath = await invoke<string>("trim_clip", {
         path: clip.path,
         startSeconds: trimStart,
         endSeconds: trimEnd,
         replace,
-        audioMix,
+        audioMix: buildCurrentAudioMix(),
         motionBlur: motionBlur === "off" ? null : motionBlur,
         aspectMode: aspectMode === "original" ? null : aspectMode,
+        speed: Math.abs(rate - 1) > 0.01 ? rate : null,
+        fadeIn: fadeIn > 0 ? fadeIn : null,
+        fadeOut: fadeOut > 0 ? fadeOut : null,
+        captionText: captionText.trim() ? captionText.trim() : null,
+        captionPosition: captionText.trim() ? captionPosition : null,
+        captionColor: captionText.trim() ? captionColor : null,
+        captionSize: captionText.trim() ? captionSize : null,
       });
       onTrimmed?.(newPath, replace);
       if (replace) {
         setTrimStart(0);
+        setRate(1);
+        setFadeIn(0);
+        setFadeOut(0);
+        setCaptionText("");
+        setMotionBlur("off");
+        setAspectMode("original");
         setReloadVersion((v) => v + 1);
       }
     } catch (err) {
-      setSnipError(String(err));
+      setSnipError(String(err).replace(/^Storage limit reached:\s*/, ""));
     } finally {
       setSavingSnip(false);
+    }
+  };
+
+  const handleExportDiscord = async (maxMb: number) => {
+    setShareMenuOpen(false);
+    setExportingLabel(`Discord ${maxMb}MB...`);
+    setSnipError(null);
+    try {
+      const res = await invoke<ExportClipResult>("export_clip_for_discord", {
+        path: clip.path,
+        maxMb,
+        startSeconds: trimStart,
+        endSeconds: trimEnd,
+        audioMix: buildCurrentAudioMix(),
+        motionBlur: motionBlur === "off" ? null : motionBlur,
+        aspectMode: aspectMode === "original" ? null : aspectMode,
+        speed: Math.abs(rate - 1) > 0.01 ? rate : null,
+        fadeIn: fadeIn > 0 ? fadeIn : null,
+        fadeOut: fadeOut > 0 ? fadeOut : null,
+        captionText: captionText.trim() ? captionText.trim() : null,
+        captionPosition: captionText.trim() ? captionPosition : null,
+        captionColor: captionText.trim() ? captionColor : null,
+        captionSize: captionText.trim() ? captionSize : null,
+        copyToClipboard: true,
+      });
+      onExported?.(res, "discord");
+    } catch (err) {
+      setSnipError(String(err).replace(/^Storage limit reached:\s*/, ""));
+    } finally {
+      setExportingLabel(null);
+    }
+  };
+
+  const handleExportGif = async (width: number, fps: number) => {
+    setShareMenuOpen(false);
+    setExportingLabel("Exporting GIF...");
+    setSnipError(null);
+    try {
+      const res = await invoke<ExportClipResult>("export_clip_as_gif", {
+        path: clip.path,
+        startSeconds: trimStart,
+        endSeconds: trimEnd,
+        fps,
+        width,
+        speed: Math.abs(rate - 1) > 0.01 ? rate : null,
+        aspectMode: aspectMode === "original" ? null : aspectMode,
+        captionText: captionText.trim() ? captionText.trim() : null,
+        captionPosition: captionText.trim() ? captionPosition : null,
+        captionColor: captionText.trim() ? captionColor : null,
+        captionSize: captionText.trim() ? captionSize : null,
+        copyToClipboard: true,
+      });
+      onExported?.(res, "gif");
+    } catch (err) {
+      setSnipError(String(err).replace(/^Storage limit reached:\s*/, ""));
+    } finally {
+      setExportingLabel(null);
     }
   };
 
@@ -674,8 +879,30 @@ export function VideoPlayer({ clip, onClose, onTrimmed }: VideoPlayerProps) {
     const audible = !state.muted && (!anySolo || state.solo);
     return !audible || Math.abs(state.volume - 1) > 0.01;
   });
+  const hasSpeed = Math.abs(rate - 1) > 0.01;
+  const hasFade = fadeIn > 0 || fadeOut > 0;
+  const hasCaption = captionText.trim().length > 0;
+  const hasFx = hasFade || hasCaption || motionBlur !== "off";
   const hasEdits =
-    hasTrim || hasAudioEdits || motionBlur !== "off" || aspectMode !== "original";
+    hasTrim || hasAudioEdits || hasFx || aspectMode !== "original" || hasSpeed;
+
+  // Live fade-in / fade-out opacity preview during playback
+  const liveFadeOpacity = (() => {
+    if (!hasFade || duration <= 0) return 1;
+    const clipLen = Math.max(0.1, (trimEnd - trimStart) / rate);
+    const relOut = Math.max(0, (displayTime - trimStart) / rate);
+    let op = 1;
+    if (fadeIn > 0) {
+      const d = Math.min(fadeIn, clipLen * 0.45);
+      if (relOut < d) op = Math.min(op, Math.max(0, relOut / d));
+    }
+    if (fadeOut > 0) {
+      const d = Math.min(fadeOut, clipLen * 0.45);
+      const rem = clipLen - relOut;
+      if (rem < d) op = Math.min(op, Math.max(0, rem / d));
+    }
+    return op;
+  })();
 
   // Start playback smoothly once audio tracks finish preparing (prevents opening stutter)
   useEffect(() => {
@@ -741,27 +968,138 @@ export function VideoPlayer({ clip, onClose, onTrimmed }: VideoPlayerProps) {
             <button
               type="button"
               className="btn btn-ghost btn-sm"
-              disabled={savingSnip}
+              disabled={savingSnip || Boolean(exportingLabel)}
               onClick={() => {
                 setTrimStart(0);
                 setTrimEnd(duration);
                 setMotionBlur("off");
                 setAspectMode("original");
+                setRate(1);
+                setFadeIn(0);
+                setFadeOut(0);
+                setCaptionText("");
                 const resetMix: Record<number, TrackMix> = {};
                 tracks.forEach((t) => {
                   resetMix[t.index] = { volume: 1, muted: false, solo: false };
                 });
                 setMix(resetMix);
               }}
-              title="Reset trim, blur & audio edits"
+              title="Reset trim, speed, effects, caption & audio edits"
             >
               <RotateCcw size={13} /> Reset
             </button>
           )}
+          <div className="aspect-picker-wrap" ref={shareMenuRef}>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              disabled={savingSnip || Boolean(exportingLabel)}
+              onClick={(e) => {
+                e.stopPropagation();
+                setShareMenuOpen((v) => !v);
+                setAspectMenuOpen(false);
+                setSpeedMenuOpen(false);
+                setFxMenuOpen(false);
+              }}
+              title="Compress for Discord, export GIF, or copy file to clipboard"
+            >
+              <Share2 size={13} />
+              <span>{exportingLabel ?? "Share / Export"}</span>
+              <ChevronDown size={11} />
+            </button>
+            {shareMenuOpen && (
+              <div
+                className="aspect-picker-menu editor-share-menu"
+                onClick={(e) => e.stopPropagation()}
+              >
+                {onCopyClip && (
+                  <button
+                    type="button"
+                    className="aspect-picker-option"
+                    onClick={() => {
+                      setShareMenuOpen(false);
+                      onCopyClip();
+                    }}
+                  >
+                    <div className="aspect-opt-top">
+                      <strong>
+                        <Copy size={12} style={{ marginRight: 5, verticalAlign: -1 }} />
+                        Copy Video File
+                      </strong>
+                    </div>
+                    <span>Paste straight into Discord with Ctrl+V</span>
+                  </button>
+                )}
+                <div className="editor-menu-section-label">Compress for Discord (+ Copy)</div>
+                <button
+                  type="button"
+                  className="aspect-picker-option"
+                  onClick={() => handleExportDiscord(10)}
+                >
+                  <div className="aspect-opt-top">
+                    <strong>Discord 10 MB</strong>
+                    <span className="menu-pill-tag">Free</span>
+                  </div>
+                  <span>Auto bitrate &amp; resolution to fit under 10 MB</span>
+                </button>
+                <button
+                  type="button"
+                  className="aspect-picker-option"
+                  onClick={() => handleExportDiscord(25)}
+                >
+                  <div className="aspect-opt-top">
+                    <strong>Discord 25 MB</strong>
+                    <span className="menu-pill-tag">Basic</span>
+                  </div>
+                  <span>Crisp high-bitrate export under 25 MB</span>
+                </button>
+                <button
+                  type="button"
+                  className="aspect-picker-option"
+                  onClick={() => handleExportDiscord(50)}
+                >
+                  <div className="aspect-opt-top">
+                    <strong>Discord 50 MB</strong>
+                    <span className="menu-pill-tag">Nitro</span>
+                  </div>
+                  <span>Full-quality export under 50 MB</span>
+                </button>
+                <div className="editor-menu-section-label">Animated GIF (+ Copy)</div>
+                <button
+                  type="button"
+                  className="aspect-picker-option"
+                  onClick={() => handleExportGif(480, 15)}
+                >
+                  <div className="aspect-opt-top">
+                    <strong>
+                      <Film size={12} style={{ marginRight: 5, verticalAlign: -1 }} />
+                      Export GIF (Compact)
+                    </strong>
+                    <span className="menu-pill-tag">480p • 15fps</span>
+                  </div>
+                  <span>Small loopable GIF (up to 20s) for Discord</span>
+                </button>
+                <button
+                  type="button"
+                  className="aspect-picker-option"
+                  onClick={() => handleExportGif(640, 20)}
+                >
+                  <div className="aspect-opt-top">
+                    <strong>
+                      <Film size={12} style={{ marginRight: 5, verticalAlign: -1 }} />
+                      Export GIF (High Quality)
+                    </strong>
+                    <span className="menu-pill-tag">640p • 20fps</span>
+                  </div>
+                  <span>Smoother, sharper loopable GIF (up to 20s)</span>
+                </button>
+              </div>
+            )}
+          </div>
           <button
             type="button"
             className="btn btn-secondary btn-sm"
-            disabled={savingSnip || !hasEdits}
+            disabled={savingSnip || Boolean(exportingLabel) || !hasEdits}
             onClick={() => handleSaveSnip(true)}
             title="Overwrite the original video"
           >
@@ -770,9 +1108,9 @@ export function VideoPlayer({ clip, onClose, onTrimmed }: VideoPlayerProps) {
           <button
             type="button"
             className="btn btn-primary btn-sm"
-            disabled={savingSnip || !hasEdits}
+            disabled={savingSnip || Boolean(exportingLabel) || !hasEdits}
             onClick={() => handleSaveSnip(false)}
-            title="Save as a new file in /Clips"
+            title="Save as a new file in /Edits"
           >
             <Save size={13} /> {savingSnip ? "Saving..." : "Save as New Video"}
           </button>
@@ -787,6 +1125,7 @@ export function VideoPlayer({ clip, onClose, onTrimmed }: VideoPlayerProps) {
       >
         <div
           className={`player-aspect-frame mode-${aspectMode.replace(":", "_")}`}
+          style={{ opacity: liveFadeOpacity }}
         >
           {isBlurBgMode && (
             <video
@@ -871,6 +1210,17 @@ export function VideoPlayer({ clip, onClose, onTrimmed }: VideoPlayerProps) {
               }
             }}
           />
+          {hasCaption && (
+            <div
+              className={`editor-caption-preview pos-${captionPosition}`}
+              style={{
+                color: captionColor,
+                fontSize: `${Math.round(captionSize * 0.56)}px`,
+              }}
+            >
+              {captionText}
+            </div>
+          )}
         </div>
         {useSeparatedAudio &&
           tracks.map((t, i) => (
@@ -940,6 +1290,41 @@ export function VideoPlayer({ clip, onClose, onTrimmed }: VideoPlayerProps) {
             >
               <Repeat size={13} />
             </button>
+            {onUpdateBookmarks && (
+              <>
+                <button
+                  type="button"
+                  className={`transport-btn ${sortedBookmarks.length > 0 ? "is-bookmark-btn" : ""}`}
+                  onClick={addBookmarkAtPlayhead}
+                  title="Drop bookmark at playhead (M)"
+                >
+                  <Bookmark size={13} />
+                </button>
+                {sortedBookmarks.length > 0 && (
+                  <div className="bookmark-nav-group">
+                    <button
+                      type="button"
+                      className="transport-btn"
+                      onClick={() => jumpToBookmark(-1)}
+                      title="Previous bookmark ([)"
+                    >
+                      <ChevronLeft size={13} />
+                    </button>
+                    <span className="bookmark-count-pill" title="Timeline bookmarks (right-click pin to delete)">
+                      {sortedBookmarks.length}
+                    </span>
+                    <button
+                      type="button"
+                      className="transport-btn"
+                      onClick={() => jumpToBookmark(1)}
+                      title="Next bookmark (])"
+                    >
+                      <ChevronRight size={13} />
+                    </button>
+                  </div>
+                )}
+              </>
+            )}
           </div>
         </div>
 
@@ -951,6 +1336,9 @@ export function VideoPlayer({ clip, onClose, onTrimmed }: VideoPlayerProps) {
               onClick={(e) => {
                 e.stopPropagation();
                 setAspectMenuOpen((v) => !v);
+                setSpeedMenuOpen(false);
+                setFxMenuOpen(false);
+                setShareMenuOpen(false);
               }}
               title="Change clipping aspect ratio / framing (9:16 vertical, 1:1 square, 4:3 stretched, etc.)"
             >
@@ -985,31 +1373,197 @@ export function VideoPlayer({ clip, onClose, onTrimmed }: VideoPlayerProps) {
               </div>
             )}
           </div>
-          <button
-            type="button"
-            className={`blur-pill ${motionBlur !== "off" ? "active" : ""}`}
-            onClick={() =>
-              setMotionBlur((m) =>
-                m === "off" ? "light" : m === "light" ? "strong" : "off"
-              )
-            }
-            title="Bake motion blur into exported clip (click to cycle)"
-          >
-            <Sparkles size={12} />
-            <span>
-              Blur: {motionBlur === "off" ? "Off" : motionBlur === "light" ? "Light" : "Strong"}
-            </span>
-          </button>
-          {[0.5, 1, 1.5, 2].map((r) => (
+
+          <div className="aspect-picker-wrap" ref={fxMenuRef}>
             <button
-              key={r}
               type="button"
-              className={`speed-pill ${rate === r ? "active" : ""}`}
-              onClick={() => setRate(r)}
+              className={`blur-pill ${hasFx ? "active" : ""}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                setFxMenuOpen((v) => !v);
+                setAspectMenuOpen(false);
+                setSpeedMenuOpen(false);
+                setShareMenuOpen(false);
+              }}
+              title="Add fades, motion blur, or text caption overlay"
             >
-              {r}x
+              {hasCaption ? <Type size={12} /> : <Sparkles size={12} />}
+              <span>
+                {hasFx
+                  ? [
+                      hasCaption ? "Text" : null,
+                      hasFade ? "Fade" : null,
+                      motionBlur !== "off" ? `Blur` : null,
+                    ]
+                      .filter(Boolean)
+                      .join(" • ")
+                  : "Effects & Text"}
+              </span>
+              <ChevronDown size={11} />
             </button>
-          ))}
+            {fxMenuOpen && (
+              <div
+                className="aspect-picker-menu editor-fx-popover"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="fx-group">
+                  <label className="fx-label">Text Caption</label>
+                  <input
+                    type="text"
+                    className="fx-text-input"
+                    value={captionText}
+                    maxLength={140}
+                    placeholder="Add overlay text..."
+                    onChange={(e) => setCaptionText(e.target.value)}
+                  />
+                  <div className="fx-row-controls">
+                    <div className="fx-seg-group">
+                      {(["top", "center", "bottom"] as const).map((pos) => (
+                        <button
+                          key={pos}
+                          type="button"
+                          className={`fx-seg-btn ${captionPosition === pos ? "is-active" : ""}`}
+                          onClick={() => setCaptionPosition(pos)}
+                        >
+                          {pos[0].toUpperCase() + pos.slice(1)}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="fx-seg-group">
+                      {CAPTION_SIZES.map((sz) => (
+                        <button
+                          key={sz.value}
+                          type="button"
+                          className={`fx-seg-btn ${captionSize === sz.value ? "is-active" : ""}`}
+                          onClick={() => setCaptionSize(sz.value)}
+                        >
+                          {sz.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="fx-color-row">
+                    {CAPTION_COLORS.map((c) => (
+                      <button
+                        key={c}
+                        type="button"
+                        className={`fx-color-dot ${captionColor === c ? "is-active" : ""}`}
+                        style={{ backgroundColor: c }}
+                        onClick={() => setCaptionColor(c)}
+                        aria-label={`Caption color ${c}`}
+                      />
+                    ))}
+                    {captionText && (
+                      <button
+                        type="button"
+                        className="fx-clear-link"
+                        onClick={() => setCaptionText("")}
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="fx-group">
+                  <label className="fx-label">Fade In / Fade Out</label>
+                  <div className="fx-fade-grid">
+                    <div className="fx-fade-col">
+                      <span>In</span>
+                      <div className="fx-seg-group">
+                        {FADE_OPTIONS.map((sec) => (
+                          <button
+                            key={`in-${sec}`}
+                            type="button"
+                            className={`fx-seg-btn ${fadeIn === sec ? "is-active" : ""}`}
+                            onClick={() => setFadeIn(sec)}
+                          >
+                            {sec === 0 ? "Off" : `${sec}s`}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="fx-fade-col">
+                      <span>Out</span>
+                      <div className="fx-seg-group">
+                        {FADE_OPTIONS.map((sec) => (
+                          <button
+                            key={`out-${sec}`}
+                            type="button"
+                            className={`fx-seg-btn ${fadeOut === sec ? "is-active" : ""}`}
+                            onClick={() => setFadeOut(sec)}
+                          >
+                            {sec === 0 ? "Off" : `${sec}s`}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="fx-group">
+                  <label className="fx-label">Motion Blur</label>
+                  <div className="fx-seg-group">
+                    {(["off", "light", "strong"] as const).map((mb) => (
+                      <button
+                        key={mb}
+                        type="button"
+                        className={`fx-seg-btn ${motionBlur === mb ? "is-active" : ""}`}
+                        onClick={() => setMotionBlur(mb)}
+                      >
+                        {mb[0].toUpperCase() + mb.slice(1)}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="aspect-picker-wrap" ref={speedMenuRef}>
+            <button
+              type="button"
+              className={`blur-pill ${hasSpeed ? "active" : ""}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                setSpeedMenuOpen((v) => !v);
+                setAspectMenuOpen(false);
+                setFxMenuOpen(false);
+                setShareMenuOpen(false);
+              }}
+              title="Playback & export speed (0.25x slow-mo to 4x fast-forward)"
+            >
+              <Gauge size={12} />
+              <span>{rate}x</span>
+              <ChevronDown size={11} />
+            </button>
+            {speedMenuOpen && (
+              <div
+                className="aspect-picker-menu editor-speed-menu"
+                onClick={(e) => e.stopPropagation()}
+              >
+                {SPEED_OPTIONS.map((r) => (
+                  <button
+                    key={r}
+                    type="button"
+                    className={`aspect-picker-option ${rate === r ? "is-selected" : ""}`}
+                    onClick={() => {
+                      setRate(r);
+                      setSpeedMenuOpen(false);
+                    }}
+                  >
+                    <div className="aspect-opt-top">
+                      <strong>{r}x</strong>
+                      {rate === r && <Check size={12} />}
+                    </div>
+                    <span>
+                      {r < 1 ? "Slow motion (baked on save)" : r === 1 ? "Normal speed" : "Fast-forward (baked on save)"}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
           <button
             type="button"
             className="transport-btn"
@@ -1163,6 +1717,28 @@ export function VideoPlayer({ clip, onClose, onTrimmed }: VideoPlayerProps) {
                   })()}
                 </div>
               )}
+              {duration > 0 &&
+                sortedBookmarks.map((bm) => (
+                  <button
+                    key={bm}
+                    type="button"
+                    className="timeline-bookmark-pin"
+                    style={{ left: `${Math.min(100, Math.max(0, (bm / duration) * 100))}%` }}
+                    title={`Bookmark at ${formatTime(bm, true)} — Click to jump, right-click to delete`}
+                    onMouseDown={(e) => {
+                      e.stopPropagation();
+                    }}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      seekToTime(bm);
+                    }}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      removeBookmarkAt(bm);
+                    }}
+                  />
+                ))}
               {hoverTime && (
                 <div
                   className="timeline-hover-tip"

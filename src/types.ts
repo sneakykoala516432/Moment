@@ -175,6 +175,13 @@ export interface LibraryMeta {
   favorites: string[];
   folders: LibraryFolder[];
   folder_items: Record<string, string>;
+  bookmarks?: Record<string, number[]>;
+}
+
+export interface ExportClipResult {
+  path: string;
+  size_bytes: number;
+  copied_to_clipboard: boolean;
 }
 
 export interface AvailableUpdateInfo {
