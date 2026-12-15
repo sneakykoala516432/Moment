@@ -1151,21 +1151,23 @@ impl NativeRecorderHandle {
                         last_copied_seq = guard.seq;
                     }
                     // Convert only when a new frame arrived; duplicated frames reuse the last NV12.
-                    if cpu_custom_framing {
-                        crate::color_convert::bgra_to_nv12_bt709_framed(
-                            &local_video_frame[..expected_bytes],
-                            src_stride,
-                            &frame_layout,
-                            &mut nv12_frame,
-                        );
-                    } else {
-                        crate::color_convert::bgra_to_nv12_bt709(
-                            &local_video_frame[..expected_bytes],
-                            src_stride,
-                            src_w as usize,
-                            src_h as usize,
-                            &mut nv12_frame,
-                        );
+                    if local_video_frame.len() >= expected_bytes {
+                        if cpu_custom_framing {
+                            crate::color_convert::bgra_to_nv12_bt709_framed(
+                                &local_video_frame[..expected_bytes],
+                                src_stride,
+                                &frame_layout,
+                                &mut nv12_frame,
+                            );
+                        } else {
+                            crate::color_convert::bgra_to_nv12_bt709(
+                                &local_video_frame[..expected_bytes],
+                                src_stride,
+                                src_w as usize,
+                                src_h as usize,
+                                &mut nv12_frame,
+                            );
+                        }
                     }
                 }
 

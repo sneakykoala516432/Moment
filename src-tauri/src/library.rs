@@ -3,7 +3,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static META_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LibraryFolder {
@@ -36,9 +39,15 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn load_meta() -> LibraryMeta {
+fn load_meta_unlocked() -> LibraryMeta {
     let path = meta_path();
     if let Ok(raw) = fs::read_to_string(&path) {
+        if let Ok(meta) = serde_json::from_str::<LibraryMeta>(&raw) {
+            return meta;
+        }
+    }
+    let bak = path.with_file_name("library_meta.json.bak");
+    if let Ok(raw) = fs::read_to_string(&bak) {
         if let Ok(meta) = serde_json::from_str::<LibraryMeta>(&raw) {
             return meta;
         }
@@ -46,24 +55,36 @@ fn load_meta() -> LibraryMeta {
     LibraryMeta::default()
 }
 
-fn save_meta(meta: &LibraryMeta) -> Result<(), String> {
+fn save_meta_unlocked(meta: &LibraryMeta) -> Result<(), String> {
     let path = meta_path();
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Failed to create metadata dir: {e}"))?;
     }
     let json = serde_json::to_string_pretty(meta)
         .map_err(|e| format!("Failed to serialize library metadata: {e}"))?;
-    fs::write(&path, json).map_err(|e| format!("Failed to write library metadata: {e}"))
+    let tmp = path.with_file_name("library_meta.json.tmp");
+    let bak = path.with_file_name("library_meta.json.bak");
+    fs::write(&tmp, &json).map_err(|e| format!("Failed to write library metadata temp: {e}"))?;
+    if path.is_file() {
+        let _ = fs::copy(&path, &bak);
+    }
+    if fs::rename(&tmp, &path).is_err() {
+        fs::write(&path, &json).map_err(|e| format!("Failed to write library metadata: {e}"))?;
+        let _ = fs::remove_file(&tmp);
+    }
+    Ok(())
 }
 
 #[tauri::command]
 pub fn get_library_meta() -> LibraryMeta {
-    load_meta()
+    let _guard = META_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    load_meta_unlocked()
 }
 
 #[tauri::command]
 pub fn toggle_favorite(paths: Vec<String>, favorite: bool) -> Result<LibraryMeta, String> {
-    let mut meta = load_meta();
+    let _guard = META_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut meta = load_meta_unlocked();
     for p in paths {
         let trimmed = p.trim();
         if trimmed.is_empty() {
@@ -77,7 +98,7 @@ pub fn toggle_favorite(paths: Vec<String>, favorite: bool) -> Result<LibraryMeta
             meta.favorites.retain(|x| x != trimmed);
         }
     }
-    save_meta(&meta)?;
+    save_meta_unlocked(&meta)?;
     Ok(meta)
 }
 
@@ -97,7 +118,8 @@ pub fn create_library_folder(kind: String, name: String) -> Result<LibraryMeta, 
         _ => return Err("Invalid folder kind.".into()),
     };
 
-    let mut meta = load_meta();
+    let _guard = META_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut meta = load_meta_unlocked();
     if meta
         .folders
         .iter()
@@ -114,7 +136,7 @@ pub fn create_library_folder(kind: String, name: String) -> Result<LibraryMeta, 
         kind: clean_kind,
         created_at: ts,
     });
-    save_meta(&meta)?;
+    save_meta_unlocked(&meta)?;
     Ok(meta)
 }
 
@@ -130,7 +152,8 @@ pub fn rename_library_folder(folder_id: String, name: String) -> Result<LibraryM
         return Err("Folder name cannot be empty.".into());
     }
 
-    let mut meta = load_meta();
+    let _guard = META_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut meta = load_meta_unlocked();
     let target_kind = meta
         .folders
         .iter()
@@ -149,16 +172,17 @@ pub fn rename_library_folder(folder_id: String, name: String) -> Result<LibraryM
     if let Some(folder) = meta.folders.iter_mut().find(|f| f.id == folder_id) {
         folder.name = clean_name;
     }
-    save_meta(&meta)?;
+    save_meta_unlocked(&meta)?;
     Ok(meta)
 }
 
 #[tauri::command]
 pub fn delete_library_folder(folder_id: String) -> Result<LibraryMeta, String> {
-    let mut meta = load_meta();
+    let _guard = META_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut meta = load_meta_unlocked();
     meta.folders.retain(|f| f.id != folder_id);
     meta.folder_items.retain(|_, fid| fid != &folder_id);
-    save_meta(&meta)?;
+    save_meta_unlocked(&meta)?;
     Ok(meta)
 }
 
@@ -167,7 +191,8 @@ pub fn assign_items_to_folder(
     paths: Vec<String>,
     folder_id: Option<String>,
 ) -> Result<LibraryMeta, String> {
-    let mut meta = load_meta();
+    let _guard = META_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut meta = load_meta_unlocked();
     if let Some(ref fid) = folder_id {
         if !meta.folders.iter().any(|f| &f.id == fid) {
             return Err("Target folder not found.".into());
@@ -184,7 +209,7 @@ pub fn assign_items_to_folder(
             meta.folder_items.remove(trimmed);
         }
     }
-    save_meta(&meta)?;
+    save_meta_unlocked(&meta)?;
     Ok(meta)
 }
 
@@ -193,7 +218,8 @@ pub fn get_clip_bookmarks(path: &str) -> Vec<f64> {
     if trimmed.is_empty() {
         return Vec::new();
     }
-    let meta = load_meta();
+    let _guard = META_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let meta = load_meta_unlocked();
     meta.bookmarks
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case(trimmed))
@@ -219,13 +245,14 @@ pub fn set_clip_bookmarks_inner(path: &str, timestamps: Vec<f64>) -> Result<Libr
         }
     }
 
-    let mut meta = load_meta();
+    let _guard = META_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut meta = load_meta_unlocked();
     meta.bookmarks
         .retain(|k, _| !k.eq_ignore_ascii_case(trimmed));
     if !deduped.is_empty() {
         meta.bookmarks.insert(trimmed.to_string(), deduped);
     }
-    save_meta(&meta)?;
+    save_meta_unlocked(&meta)?;
     Ok(meta)
 }
 
@@ -251,7 +278,8 @@ pub fn prune_deleted_paths(paths: &[String]) {
     if targets.is_empty() {
         return;
     }
-    let mut meta = load_meta();
+    let _guard = META_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut meta = load_meta_unlocked();
     let before_fav = meta.favorites.len();
     let before_folders = meta.folder_items.len();
     let before_bookmarks = meta.bookmarks.len();
@@ -267,6 +295,6 @@ pub fn prune_deleted_paths(paths: &[String]) {
         || meta.folder_items.len() != before_folders
         || meta.bookmarks.len() != before_bookmarks
     {
-        let _ = save_meta(&meta);
+        let _ = save_meta_unlocked(&meta);
     }
 }

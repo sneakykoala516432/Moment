@@ -269,52 +269,116 @@ impl PcmAudioStream {
         let channels = supported.channels();
         let config: cpal::StreamConfig = supported.into();
 
+        let target_name = device_name.map(String::from);
         let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(256);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = Arc::clone(&stop);
 
         let handle = thread::spawn(move || {
-            // Silent render stream keeps Windows WASAPI loopback clocking smoothly during silence
-            let keepalive_stream = device
-                .build_output_stream(
-                    &config,
-                    move |out: &mut [f32], _| {
-                        out.fill(0.0);
-                    },
-                    |_err| {},
-                    None,
-                )
-                .ok();
-            if let Some(ref ks) = keepalive_stream {
-                let _ = ks.play();
-            }
-
-            let stream = match device.build_input_stream(
-                &config,
-                move |data: &[f32], _| {
-                    // Direct byte slice copy (no per-sample Vec extension inside audio callback)
-                    let bytes = unsafe {
-                        std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4)
-                    }
-                    .to_vec();
-                    let _ = tx.try_send(bytes);
-                },
-                |_err| {},
-                None,
-            ) {
-                Ok(s) => s,
-                Err(_) => return,
-            };
-
-            if stream.play().is_err() {
-                return;
-            }
+            let mut active_device = Some(device);
+            let mut active_config = config;
 
             while !stop_thread.load(Ordering::Relaxed) {
-                thread::sleep(Duration::from_millis(10));
+                let dev = match active_device.take() {
+                    Some(d) => d,
+                    None => {
+                        let host = cpal::default_host();
+                        let found = target_name
+                            .as_deref()
+                            .and_then(|target| {
+                                host.output_devices()
+                                    .ok()
+                                    .and_then(|mut devs| {
+                                        devs.find(|d| d.name().ok().as_deref() == Some(target))
+                                    })
+                            })
+                            .or_else(|| host.default_output_device());
+                        let Some(d) = found else {
+                            thread::sleep(Duration::from_millis(500));
+                            continue;
+                        };
+                        let Ok(sup) = d.default_output_config() else {
+                            thread::sleep(Duration::from_millis(500));
+                            continue;
+                        };
+                        if sup.sample_rate().0 != sample_rate || sup.channels() != channels {
+                            thread::sleep(Duration::from_millis(500));
+                            continue;
+                        }
+                        active_config = sup.into();
+                        d
+                    }
+                };
+
+                let needs_reconnect = Arc::new(AtomicBool::new(false));
+                let recon_keep = Arc::clone(&needs_reconnect);
+                let recon_in = Arc::clone(&needs_reconnect);
+
+                // Silent render stream keeps Windows WASAPI loopback clocking smoothly during silence
+                let keepalive_stream = dev
+                    .build_output_stream(
+                        &active_config,
+                        move |out: &mut [f32], _| {
+                            out.fill(0.0);
+                        },
+                        move |_err| {
+                            recon_keep.store(true, Ordering::Release);
+                        },
+                        None,
+                    )
+                    .ok();
+                if let Some(ref ks) = keepalive_stream {
+                    let _ = ks.play();
+                }
+
+                let tx_cb = tx.clone();
+                let stream = match dev.build_input_stream(
+                    &active_config,
+                    move |data: &[f32], _| {
+                        // Direct byte slice copy (no per-sample Vec extension inside audio callback)
+                        let bytes = unsafe {
+                            std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4)
+                        }
+                        .to_vec();
+                        let _ = tx_cb.try_send(bytes);
+                    },
+                    move |_err| {
+                        recon_in.store(true, Ordering::Release);
+                    },
+                    None,
+                ) {
+                    Ok(s) => s,
+                    Err(_) => {
+                        drop(keepalive_stream);
+                        thread::sleep(Duration::from_millis(500));
+                        continue;
+                    }
+                };
+
+                if stream.play().is_err() {
+                    drop(stream);
+                    drop(keepalive_stream);
+                    thread::sleep(Duration::from_millis(500));
+                    continue;
+                }
+
+                while !stop_thread.load(Ordering::Relaxed)
+                    && !needs_reconnect.load(Ordering::Acquire)
+                {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                drop(stream);
+                drop(keepalive_stream);
+                if !stop_thread.load(Ordering::Relaxed) {
+                    // Wait briefly for Windows audio endpoint routing to settle after unplug/switch.
+                    for _ in 0..40 {
+                        if stop_thread.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
             }
-            drop(stream);
-            drop(keepalive_stream);
         });
 
         Ok(Self {
@@ -347,61 +411,128 @@ impl PcmAudioStream {
         let sample_format = supported.sample_format();
         let config: cpal::StreamConfig = supported.into();
 
+        let target_name = device_name.map(String::from);
         let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(256);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = Arc::clone(&stop);
 
         let handle = thread::spawn(move || {
-            let stream = match sample_format {
-                cpal::SampleFormat::F32 => device.build_input_stream(
-                    &config,
-                    move |data: &[f32], _| {
-                        let bytes = unsafe {
-                            std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4)
-                        }
-                        .to_vec();
-                        let _ = tx.try_send(bytes);
-                    },
-                    |_| {},
-                    None,
-                ),
-                cpal::SampleFormat::I16 => device.build_input_stream(
-                    &config,
-                    move |data: &[i16], _| {
-                        let mut bytes = Vec::with_capacity(data.len() * 4);
-                        for &s in data {
-                            let f = (s as f32) / 32768.0;
-                            bytes.extend_from_slice(&f.to_le_bytes());
-                        }
-                        let _ = tx.try_send(bytes);
-                    },
-                    |_| {},
-                    None,
-                ),
-                cpal::SampleFormat::U16 => device.build_input_stream(
-                    &config,
-                    move |data: &[u16], _| {
-                        let mut bytes = Vec::with_capacity(data.len() * 4);
-                        for &s in data {
-                            let f = ((s as f32) / 32768.0) - 1.0;
-                            bytes.extend_from_slice(&f.to_le_bytes());
-                        }
-                        let _ = tx.try_send(bytes);
-                    },
-                    |_| {},
-                    None,
-                ),
-                _ => return,
-            };
+            let mut active_device = Some(device);
+            let mut active_config = config;
+            let mut active_format = sample_format;
 
-            let Ok(stream) = stream else { return };
-            if stream.play().is_err() {
-                return;
-            }
             while !stop_thread.load(Ordering::Relaxed) {
-                thread::sleep(Duration::from_millis(10));
+                let dev = match active_device.take() {
+                    Some(d) => d,
+                    None => {
+                        let host = cpal::default_host();
+                        let found = target_name
+                            .as_deref()
+                            .and_then(|target| {
+                                host.input_devices()
+                                    .ok()
+                                    .and_then(|mut devs| {
+                                        devs.find(|d| d.name().ok().as_deref() == Some(target))
+                                    })
+                            })
+                            .or_else(|| host.default_input_device());
+                        let Some(d) = found else {
+                            thread::sleep(Duration::from_millis(500));
+                            continue;
+                        };
+                        let Ok(sup) = d.default_input_config() else {
+                            thread::sleep(Duration::from_millis(500));
+                            continue;
+                        };
+                        if sup.sample_rate().0 != sample_rate || sup.channels() != channels {
+                            thread::sleep(Duration::from_millis(500));
+                            continue;
+                        }
+                        active_format = sup.sample_format();
+                        active_config = sup.into();
+                        d
+                    }
+                };
+
+                let needs_reconnect = Arc::new(AtomicBool::new(false));
+                let recon_cb = Arc::clone(&needs_reconnect);
+                let tx_cb = tx.clone();
+
+                let stream = match active_format {
+                    cpal::SampleFormat::F32 => dev.build_input_stream(
+                        &active_config,
+                        move |data: &[f32], _| {
+                            let bytes = unsafe {
+                                std::slice::from_raw_parts(
+                                    data.as_ptr() as *const u8,
+                                    data.len() * 4,
+                                )
+                            }
+                            .to_vec();
+                            let _ = tx_cb.try_send(bytes);
+                        },
+                        move |_| {
+                            recon_cb.store(true, Ordering::Release);
+                        },
+                        None,
+                    ),
+                    cpal::SampleFormat::I16 => dev.build_input_stream(
+                        &active_config,
+                        move |data: &[i16], _| {
+                            let mut bytes = Vec::with_capacity(data.len() * 4);
+                            for &s in data {
+                                let f = (s as f32) / 32768.0;
+                                bytes.extend_from_slice(&f.to_le_bytes());
+                            }
+                            let _ = tx_cb.try_send(bytes);
+                        },
+                        move |_| {
+                            recon_cb.store(true, Ordering::Release);
+                        },
+                        None,
+                    ),
+                    cpal::SampleFormat::U16 => dev.build_input_stream(
+                        &active_config,
+                        move |data: &[u16], _| {
+                            let mut bytes = Vec::with_capacity(data.len() * 4);
+                            for &s in data {
+                                let f = ((s as f32) / 32768.0) - 1.0;
+                                bytes.extend_from_slice(&f.to_le_bytes());
+                            }
+                            let _ = tx_cb.try_send(bytes);
+                        },
+                        move |_| {
+                            recon_cb.store(true, Ordering::Release);
+                        },
+                        None,
+                    ),
+                    _ => return,
+                };
+
+                let Ok(stream) = stream else {
+                    thread::sleep(Duration::from_millis(500));
+                    continue;
+                };
+                if stream.play().is_err() {
+                    drop(stream);
+                    thread::sleep(Duration::from_millis(500));
+                    continue;
+                }
+                while !stop_thread.load(Ordering::Relaxed)
+                    && !needs_reconnect.load(Ordering::Acquire)
+                {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                drop(stream);
+                if !stop_thread.load(Ordering::Relaxed) {
+                    for _ in 0..40 {
+                        if stop_thread.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
             }
-            drop(stream);
         });
 
         Ok(Self {
@@ -502,6 +633,10 @@ impl PcmAudioStream {
                 let now = std::time::Instant::now();
                 if next_tick > now {
                     thread::sleep(next_tick - now);
+                } else if now - next_tick > Duration::from_millis(500) {
+                    // Resync after OS sleep/hibernate so the mixer never tight-spins catching up.
+                    let elapsed_ticks = (now.duration_since(start_time).as_millis() as u64) / 10;
+                    tick_idx = tick_idx.max(elapsed_ticks);
                 }
             }
         });

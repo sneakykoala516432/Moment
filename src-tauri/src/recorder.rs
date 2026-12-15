@@ -196,7 +196,7 @@ fn build_status(inner: &RecorderInner) -> RecorderStatus {
 
 #[tauri::command]
 pub fn get_recorder_status(state: tauri::State<RecorderState>) -> RecorderStatus {
-    let mut inner = state.inner.lock().unwrap();
+    let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
     refresh_native_state(&mut inner);
     build_status(&inner)
 }
@@ -219,7 +219,7 @@ pub fn start_recording_inner(
     resolution: Option<u32>,
     audio_tracks: Vec<AudioTrackInput>,
 ) -> Result<RecorderStatus, String> {
-    let mut inner = state.inner.lock().unwrap();
+    let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
     refresh_native_state(&mut inner);
 
     if inner.mode == RecorderMode::Recording {
@@ -305,7 +305,7 @@ pub async fn restart_recorder(app: tauri::AppHandle) -> Result<RecorderStatus, S
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<RecorderState>();
         let (prev_mode, prev_paused) = {
-            let mut inner = state.inner.lock().unwrap();
+            let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
             let mode = inner.mode;
             let paused = inner.paused_buffer.take();
             if let Some(mut handle) = inner.native.take() {
@@ -337,7 +337,7 @@ pub async fn restart_recorder(app: tauri::AppHandle) -> Result<RecorderStatus, S
                     cap.audio_tracks,
                 )?;
                 if let Some(paused) = prev_paused {
-                    let mut inner = state.inner.lock().unwrap();
+                    let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
                     inner.paused_buffer = Some(paused);
                     return Ok(build_status(&inner));
                 }
@@ -358,7 +358,7 @@ pub async fn restart_recorder(app: tauri::AppHandle) -> Result<RecorderStatus, S
 }
 
 pub fn pause_clipping_for_lock(state: &RecorderState) -> bool {
-    let mut inner = state.inner.lock().unwrap();
+    let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
     if inner.mode != RecorderMode::Buffering {
         return false;
     }
@@ -384,7 +384,7 @@ pub fn pause_clipping_for_lock(state: &RecorderState) -> bool {
 
 pub fn resume_clipping_from_lock(state: &RecorderState) -> Result<bool, String> {
     let resume_cfg = {
-        let mut inner = state.inner.lock().unwrap();
+        let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.mode != RecorderMode::Idle {
             inner.paused_for_lock = None;
             return Ok(false);
@@ -399,7 +399,7 @@ pub fn resume_clipping_from_lock(state: &RecorderState) -> Result<bool, String> 
 }
 
 pub fn add_bookmark_inner(state: &RecorderState) -> Result<f64, String> {
-    let mut inner = state.inner.lock().unwrap();
+    let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
     if inner.mode == RecorderMode::Idle {
         return Err("Start clipping or recording first to drop a bookmark.".into());
     }
@@ -440,7 +440,7 @@ pub fn stop_recording_detach_resume(
     state: &RecorderState,
 ) -> Result<(RecorderStatus, Option<PendingBufferResume>), String> {
     let (resume_cfg, saved_rec_bookmarks) = {
-        let mut inner = state.inner.lock().unwrap();
+        let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
         let was_recording = inner.mode == RecorderMode::Recording;
         let saved_out = if was_recording {
             inner.current_output.clone()
@@ -483,7 +483,7 @@ pub fn stop_recording_detach_resume(
         }
     }
 
-    let inner = state.inner.lock().unwrap();
+    let inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
     Ok((build_status(&inner), resume_cfg))
 }
 
@@ -515,7 +515,7 @@ pub fn start_replay_buffer_inner(
     buffer_seconds: u32,
     audio_tracks: Vec<AudioTrackInput>,
 ) -> Result<RecorderStatus, String> {
-    let mut inner = state.inner.lock().unwrap();
+    let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
     refresh_native_state(&mut inner);
 
     if inner.mode != RecorderMode::Idle {
@@ -628,7 +628,7 @@ pub fn save_replay_clip_inner(
     crate::config::check_clips_storage_limit()?;
 
     let (buf_dir, track_labels, last_clipped_seq, buffer_seconds, _fps, handles) = {
-        let mut inner = state.inner.lock().unwrap();
+        let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
         refresh_native_state(&mut inner);
         if inner.mode != RecorderMode::Buffering {
             return Err("Clipping is not active.".into());

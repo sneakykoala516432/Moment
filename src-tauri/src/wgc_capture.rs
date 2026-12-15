@@ -241,6 +241,17 @@ impl GraphicsCaptureApiHandler for WgcHandler {
             }
             if let Some((ctx, shared, keyed)) = self.gpu_state.as_ref() {
                 let src = unsafe { frame.as_raw_texture() };
+                let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+                let mut dst_desc = D3D11_TEXTURE2D_DESC::default();
+                unsafe {
+                    src.GetDesc(&mut src_desc);
+                    shared.GetDesc(&mut dst_desc);
+                }
+                if src_desc.Width != dst_desc.Width || src_desc.Height != dst_desc.Height {
+                    // Display resolution changed mid-capture (e.g. stretched fullscreen game);
+                    // skip CopyResource to avoid D3D11 undefined behavior / device-removed fault.
+                    return Ok(());
+                }
                 unsafe {
                     if keyed.AcquireSync(0, 20).is_ok() {
                         ctx.CopyResource(shared, src);
@@ -264,6 +275,9 @@ impl GraphicsCaptureApiHandler for WgcHandler {
         let raw = frame_buf.as_raw_buffer();
 
         // Copy into our pre-allocated scratch buffer (ZERO heap allocations per frame!)
+        if self.scratch.len() < self.expected_bytes {
+            return Ok(());
+        }
         if !has_padding && raw.len() >= self.expected_bytes {
             self.scratch[..self.expected_bytes].copy_from_slice(&raw[..self.expected_bytes]);
         } else if self.height > 0 {
@@ -272,6 +286,11 @@ impl GraphicsCaptureApiHandler for WgcHandler {
                 for y in 0..self.height {
                     let src_off = y * stride;
                     let dst_off = y * self.row_bytes;
+                    if src_off + self.row_bytes > raw.len()
+                        || dst_off + self.row_bytes > self.scratch.len()
+                    {
+                        return Ok(());
+                    }
                     self.scratch[dst_off..dst_off + self.row_bytes]
                         .copy_from_slice(&raw[src_off..src_off + self.row_bytes]);
                 }
@@ -302,6 +321,7 @@ impl GraphicsCaptureApiHandler for WgcHandler {
 
     fn on_closed(&mut self) -> Result<(), Self::Error> {
         self.stop.store(true, Ordering::Relaxed);
+        self.frame_ready.1.notify_all();
         Ok(())
     }
 }
@@ -416,6 +436,7 @@ impl WgcFrameSource {
 
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.frame_ready.1.notify_all();
         if let Some(h) = self.capture_thread.take() {
             let _ = h.join();
         }

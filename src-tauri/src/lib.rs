@@ -51,7 +51,7 @@ struct KeybindsConfig {
 fn toggle_record_background(app: &AppHandle) {
     let state = app.state::<RecorderState>();
     let (mode, encoder, fps) = {
-        let inner = state.inner.lock().unwrap();
+        let inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
         (inner.mode, inner.encoder.clone(), inner.fps)
     };
     match mode {
@@ -2349,7 +2349,16 @@ fn spawn_session_lock_watcher(app: AppHandle) {
                     std::thread::spawn(move || {
                         std::thread::sleep(std::time::Duration::from_millis(450));
                         let state = app_bg.state::<RecorderState>();
-                        if let Ok(true) = recorder::resume_clipping_from_lock(&state) {
+                        let resumed = match recorder::resume_clipping_from_lock(&state) {
+                            Ok(true) => true,
+                            Ok(false) => false,
+                            Err(_) => {
+                                // DisplayPort / HDR monitors can take ~1s to finish mode re-init after wake.
+                                std::thread::sleep(std::time::Duration::from_millis(1200));
+                                matches!(recorder::resume_clipping_from_lock(&state), Ok(true))
+                            }
+                        };
+                        if resumed {
                             let _ = app_bg.emit(
                                 "shortcut-action",
                                 ShortcutEventPayload {
@@ -2591,7 +2600,7 @@ pub fn run() {
                     .header("Access-Control-Allow-Origin", "*")
                     .header("Access-Control-Allow-Methods", "GET, OPTIONS")
                     .body(Vec::new())
-                    .unwrap();
+                    .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()));
             }
             let path = req.uri().path().trim_start_matches('/');
             let seq = path
@@ -2606,13 +2615,13 @@ pub fn run() {
                     .header("Access-Control-Allow-Origin", "*")
                     .header("Cache-Control", "no-store")
                     .body(bytes)
-                    .unwrap()
+                    .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
             } else {
                 tauri::http::Response::builder()
                     .status(404)
                     .header("Access-Control-Allow-Origin", "*")
                     .body(Vec::new())
-                    .unwrap()
+                    .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
             }
         })
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {

@@ -4,6 +4,47 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Mutex;
+
+static CONFIG_IO_LOCK: Mutex<()> = Mutex::new(());
+
+fn atomic_write_json(path: &std::path::Path, json: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Failed to create directory: {e}"))?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("data.json");
+    let tmp = path.with_file_name(format!("{file_name}.tmp"));
+    let bak = path.with_file_name(format!("{file_name}.bak"));
+
+    fs::write(&tmp, json).map_err(|e| format!("Failed to write temp file: {e}"))?;
+    if path.is_file() {
+        let _ = fs::copy(path, &bak);
+    }
+    if fs::rename(&tmp, path).is_err() {
+        fs::write(path, json).map_err(|e| format!("Failed to write {}: {e}", file_name))?;
+        let _ = fs::remove_file(&tmp);
+    }
+    Ok(())
+}
+
+fn read_json_with_backup<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> Option<T> {
+    if let Ok(raw) = fs::read_to_string(path) {
+        if let Ok(parsed) = serde_json::from_str::<T>(&raw) {
+            return Some(parsed);
+        }
+    }
+    let file_name = path.file_name().and_then(|n| n.to_str())?;
+    let bak = path.with_file_name(format!("{file_name}.bak"));
+    if let Ok(raw) = fs::read_to_string(&bak) {
+        if let Ok(parsed) = serde_json::from_str::<T>(&raw) {
+            return Some(parsed);
+        }
+    }
+    None
+}
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -461,23 +502,17 @@ pub fn config_path() -> PathBuf {
 }
 
 pub fn load_config() -> AppConfig {
+    let _guard = CONFIG_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = config_path();
-    if let Ok(raw) = fs::read_to_string(&path) {
-        if let Ok(cfg) = serde_json::from_str::<AppConfig>(&raw) {
-            return cfg;
-        }
-    }
-    AppConfig::default()
+    read_json_with_backup(&path).unwrap_or_default()
 }
 
 pub fn save_config(cfg: &AppConfig) -> Result<(), String> {
+    let _guard = CONFIG_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = config_path();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("Failed to create config dir: {e}"))?;
-    }
     let json = serde_json::to_string_pretty(cfg)
         .map_err(|e| format!("Failed to serialize config: {e}"))?;
-    fs::write(&path, json).map_err(|e| format!("Failed to write config: {e}"))
+    atomic_write_json(&path, &json)
 }
 
 fn default_video_quality() -> String {
@@ -555,23 +590,17 @@ pub fn settings_path() -> PathBuf {
 }
 
 pub fn load_capture_settings() -> CaptureSettings {
+    let _guard = CONFIG_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = settings_path();
-    if let Ok(raw) = fs::read_to_string(&path) {
-        if let Ok(s) = serde_json::from_str::<CaptureSettings>(&raw) {
-            return s;
-        }
-    }
-    CaptureSettings::default()
+    read_json_with_backup(&path).unwrap_or_default()
 }
 
 pub fn save_capture_settings_to_disk(settings: &CaptureSettings) -> Result<(), String> {
+    let _guard = CONFIG_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = settings_path();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("Failed to create settings dir: {e}"))?;
-    }
     let json = serde_json::to_string_pretty(settings)
         .map_err(|e| format!("Failed to serialize settings: {e}"))?;
-    fs::write(&path, json).map_err(|e| format!("Failed to write .settings.json: {e}"))?;
+    atomic_write_json(&path, &json)?;
 
     #[cfg(target_os = "windows")]
     {
