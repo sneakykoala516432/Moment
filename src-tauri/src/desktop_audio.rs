@@ -921,6 +921,387 @@ pub fn find_game_audio_process() -> Option<(String, String, u32)> {
     None
 }
 
+/// Detect the currently active game process, prioritizing the foreground window's
+/// process if multiple known games are open, otherwise falling back to candidate order.
+pub fn detect_active_game() -> Option<(String, String, u32)> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, GetWindowThreadProcessId,
+        };
+
+        let running = snapshot_processes();
+        let hwnd = unsafe { GetForegroundWindow() };
+        if !hwnd.0.is_null() {
+            let mut fg_pid = 0u32;
+            unsafe {
+                GetWindowThreadProcessId(hwnd, Some(&mut fg_pid));
+            }
+            if fg_pid != 0 {
+                if let Some((proc_name, _, _)) = running.iter().find(|(_, pid, _)| *pid == fg_pid) {
+                    if let Some(&(cand, friendly)) = GAME_PROCESS_CANDIDATES
+                        .iter()
+                        .find(|&&(cand, _)| proc_name.eq_ignore_ascii_case(cand))
+                    {
+                        return Some((cand.to_string(), friendly.to_string(), fg_pid));
+                    }
+                }
+            }
+        }
+
+        for &(proc_name, friendly) in GAME_PROCESS_CANDIDATES {
+            if let Some((_, pid, _)) = running
+                .iter()
+                .find(|(r, _, _)| r.eq_ignore_ascii_case(proc_name))
+            {
+                return Some((proc_name.to_string(), friendly.to_string(), *pid));
+            }
+        }
+    }
+    None
+}
+
+pub fn game_icons_dir() -> std::path::PathBuf {
+    crate::config::app_data_dir().join("game_icons")
+}
+
+pub fn game_icon_slug(game_name: &str) -> String {
+    let mut slug = String::with_capacity(game_name.len());
+    let mut last_us = true;
+    for ch in game_name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            last_us = false;
+        } else if !last_us {
+            slug.push('_');
+            last_us = true;
+        }
+    }
+    let trimmed = slug.trim_matches('_');
+    if trimmed.is_empty() {
+        "game".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn cached_game_icon_path(game_name: &str) -> Option<String> {
+    let trimmed = game_name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = game_icons_dir().join(format!("{}.png", game_icon_slug(trimmed)));
+    if path.is_file()
+        && std::fs::metadata(&path)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false)
+    {
+        Some(path.to_string_lossy().to_string())
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn get_process_exe_path(pid: u32) -> Option<String> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::core::PWSTR;
+
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        let res = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        );
+        let _ = CloseHandle(handle);
+        res.ok()?;
+        if len == 0 {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&buf[..len as usize]))
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn extract_exe_icon_rgba(exe_path: &str) -> Option<(u32, u32, Vec<u8>)> {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use windows::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC,
+        GetDIBits, GetObjectW, HGDIOBJ, ReleaseDC,
+    };
+    use windows::Win32::UI::Shell::ExtractIconExW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DestroyIcon, GetIconInfo, HICON, ICONINFO, LR_DEFAULTCOLOR, PrivateExtractIconsW,
+    };
+    use windows::core::PCWSTR;
+
+    let mut wide: Vec<u16> = exe_path.encode_utf16().collect();
+    wide.push(0);
+
+    unsafe {
+        let mut hicon = HICON::default();
+        if wide.len() <= 260 {
+            let mut fixed = [0u16; 260];
+            fixed[..wide.len()].copy_from_slice(&wide);
+            let mut icons = [HICON::default()];
+            let count = PrivateExtractIconsW(
+                &fixed,
+                0,
+                48,
+                48,
+                Some(&mut icons[..]),
+                None,
+                LR_DEFAULTCOLOR.0,
+            );
+            if count > 0 && !icons[0].is_invalid() {
+                hicon = icons[0];
+            }
+        }
+        if hicon.is_invalid() {
+            let _ = ExtractIconExW(PCWSTR(wide.as_ptr()), 0, Some(&mut hicon), None, 1);
+        }
+        if hicon.is_invalid() {
+            return None;
+        }
+
+        let mut info = ICONINFO::default();
+        if GetIconInfo(hicon, &mut info).is_err() {
+            let _ = DestroyIcon(hicon);
+            return None;
+        }
+
+        let result = (|| -> Option<(u32, u32, Vec<u8>)> {
+            if info.hbmColor.is_invalid() {
+                return None;
+            }
+            let mut bmp = BITMAP::default();
+            let got = GetObjectW(
+                HGDIOBJ(info.hbmColor.0),
+                size_of::<BITMAP>() as i32,
+                Some(&mut bmp as *mut BITMAP as *mut c_void),
+            );
+            if got == 0 || bmp.bmWidth <= 0 || bmp.bmHeight <= 0 || bmp.bmWidth > 512 || bmp.bmHeight > 512 {
+                return None;
+            }
+            let w = bmp.bmWidth as usize;
+            let h = bmp.bmHeight as usize;
+
+            let hdc = GetDC(None);
+            if hdc.is_invalid() {
+                return None;
+            }
+
+            let mut bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: bmp.bmWidth,
+                    biHeight: -bmp.bmHeight,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+
+            let mut bgra = vec![0u8; w * h * 4];
+            let lines = GetDIBits(
+                hdc,
+                info.hbmColor,
+                0,
+                h as u32,
+                Some(bgra.as_mut_ptr() as *mut c_void),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            );
+            if lines == 0 {
+                let _ = ReleaseDC(None, hdc);
+                return None;
+            }
+
+            let has_alpha = bgra.chunks_exact(4).any(|px| px[3] != 0);
+            if !has_alpha {
+                if !info.hbmMask.is_invalid() {
+                    let mut mask_bmi = BITMAPINFO {
+                        bmiHeader: BITMAPINFOHEADER {
+                            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                            biWidth: bmp.bmWidth,
+                            biHeight: -bmp.bmHeight,
+                            biPlanes: 1,
+                            biBitCount: 32,
+                            biCompression: BI_RGB.0,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    };
+                    let mut mask = vec![0u8; w * h * 4];
+                    let mlines = GetDIBits(
+                        hdc,
+                        info.hbmMask,
+                        0,
+                        h as u32,
+                        Some(mask.as_mut_ptr() as *mut c_void),
+                        &mut mask_bmi,
+                        DIB_RGB_COLORS,
+                    );
+                    if mlines > 0 {
+                        for (px, mpx) in bgra.chunks_exact_mut(4).zip(mask.chunks_exact(4)) {
+                            px[3] = if mpx[0] == 0 { 255 } else { 0 };
+                        }
+                    } else {
+                        for px in bgra.chunks_exact_mut(4) {
+                            px[3] = 255;
+                        }
+                    }
+                } else {
+                    for px in bgra.chunks_exact_mut(4) {
+                        px[3] = 255;
+                    }
+                }
+            }
+
+            let _ = ReleaseDC(None, hdc);
+
+            // Convert BGRA -> RGBA
+            for px in bgra.chunks_exact_mut(4) {
+                px.swap(0, 2);
+            }
+            Some((w as u32, h as u32, bgra))
+        })();
+
+        if !info.hbmColor.is_invalid() {
+            let _ = DeleteObject(HGDIOBJ(info.hbmColor.0));
+        }
+        if !info.hbmMask.is_invalid() {
+            let _ = DeleteObject(HGDIOBJ(info.hbmMask.0));
+        }
+        let _ = DestroyIcon(hicon);
+
+        result
+    }
+}
+
+/// Ensure a local PNG icon is cached for `(game_name, pid)` by extracting the icon
+/// from the running game executable on Windows.
+pub fn ensure_game_icon_for_pid(game_name: &str, pid: u32) -> Option<String> {
+    if let Some(existing) = cached_game_icon_path(game_name) {
+        return Some(existing);
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let exe_path = get_process_exe_path(pid)?;
+        let (w, h, rgba) = extract_exe_icon_rgba(&exe_path)?;
+        let img = image::RgbaImage::from_raw(w, h, rgba)?;
+
+        let dir = game_icons_dir();
+        std::fs::create_dir_all(&dir).ok()?;
+        let slug = game_icon_slug(game_name);
+        let dest = dir.join(format!("{slug}.png"));
+        let tmp = dir.join(format!(".{slug}_{pid}.tmp.png"));
+        img.save_with_format(&tmp, image::ImageFormat::Png).ok()?;
+        if std::fs::rename(&tmp, &dest).is_err() {
+            let _ = std::fs::copy(&tmp, &dest);
+            let _ = std::fs::remove_file(&tmp);
+        }
+        if dest.is_file() {
+            return Some(dest.to_string_lossy().to_string());
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = pid;
+    }
+
+    None
+}
+
+/// Opportunistically cache `.exe` icons for any currently running known games
+/// that do not yet have a local PNG cached.
+pub fn cache_running_game_icons() {
+    #[cfg(target_os = "windows")]
+    {
+        let running = snapshot_processes();
+        let mut cached_games = HashSet::new();
+        for &(proc_name, friendly) in GAME_PROCESS_CANDIDATES {
+            if cached_games.contains(friendly) {
+                continue;
+            }
+            if let Some((_, pid, _)) = running
+                .iter()
+                .find(|(r, _, _)| r.eq_ignore_ascii_case(proc_name))
+            {
+                if cached_game_icon_path(friendly).is_some()
+                    || ensure_game_icon_for_pid(friendly, *pid).is_some()
+                {
+                    cached_games.insert(friendly);
+                }
+            }
+        }
+    }
+}
+
+fn normalize_game_match_tokens(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut last_space = true;
+    for ch in input.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_space = false;
+        } else if !last_space {
+            out.push(' ');
+            last_space = true;
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Fallback detector for older clips whose filename contains a known game name
+/// (e.g. clips created with the `{game}` naming token or manually renamed).
+pub fn detect_game_from_filename(file_name: &str) -> Option<String> {
+    let stem = std::path::Path::new(file_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(file_name);
+    let norm_stem = normalize_game_match_tokens(stem);
+    if norm_stem.is_empty() {
+        return None;
+    }
+
+    let mut candidates: Vec<(&str, String)> = Vec::new();
+    let mut seen = HashSet::new();
+    for &(_, friendly) in GAME_PROCESS_CANDIDATES {
+        if !seen.insert(friendly) {
+            continue;
+        }
+        let norm = normalize_game_match_tokens(friendly);
+        if norm.len() >= 3 {
+            candidates.push((friendly, norm));
+        }
+    }
+    // Prefer longest match first (e.g. "Elden Ring Nightreign" before "Elden Ring").
+    candidates.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
+
+    let padded_stem = format!(" {norm_stem} ");
+    for (friendly, norm) in candidates {
+        let needle = format!(" {norm} ");
+        if padded_stem.contains(&needle) {
+            return Some(friendly.to_string());
+        }
+    }
+    None
+}
+
 pub fn list_cpal_audio_devices() -> (Vec<String>, Vec<String>) {
     let host = cpal::default_host();
     let outputs = host
@@ -937,7 +1318,8 @@ pub fn list_cpal_audio_devices() -> (Vec<String>, Vec<String>) {
 #[tauri::command]
 pub async fn get_detected_game_audio() -> DetectedGameAudio {
     tauri::async_runtime::spawn_blocking(|| {
-        if let Some((proc_name, _, _)) = find_game_audio_process() {
+        if let Some((proc_name, friendly, pid)) = find_game_audio_process() {
+            let _ = ensure_game_icon_for_pid(&friendly, pid);
             DetectedGameAudio {
                 found: true,
                 label: "Game Audio".to_string(),

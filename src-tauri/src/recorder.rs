@@ -1,9 +1,9 @@
 use crate::config::{default_clips_dir, load_config};
-use crate::desktop_audio::{PcmAudioStream, GAME_AUDIO_ID, MIC_AUDIO_ID};
+use crate::desktop_audio::{GAME_AUDIO_ID, MIC_AUDIO_ID, PcmAudioStream};
 use crate::env_check::locate_binary;
 use crate::mf_recorder::{
-    write_audio_wav_tracks, CompletedSegment, EncodeQuality, NativeRecorderHandle, OutputTarget,
-    VideoCodec,
+    CompletedSegment, EncodeQuality, NativeRecorderHandle, OutputTarget, VideoCodec,
+    write_audio_wav_tracks,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -53,6 +53,7 @@ pub struct RecorderInner {
     pub paused_buffer: Option<(String, u32, Option<u32>, u32, Vec<AudioTrackInput>)>,
     pub paused_for_lock: Option<(String, u32, Option<u32>, u32, Vec<AudioTrackInput>)>,
     pub bookmarks: Vec<f64>,
+    pub current_recording_game: Option<String>,
 }
 
 pub struct RecorderState {
@@ -80,6 +81,7 @@ impl Default for RecorderState {
                 paused_buffer: None,
                 paused_for_lock: None,
                 bookmarks: Vec::new(),
+                current_recording_game: None,
             }),
             clip_save_lock: Mutex::new(()),
             lifecycle_lock: Mutex::new(()),
@@ -119,8 +121,9 @@ fn clips_dir() -> PathBuf {
 
 fn resolve_ffmpeg() -> Result<PathBuf, String> {
     let cfg = load_config();
-    locate_binary("ffmpeg", cfg.custom_ffmpeg_dir.as_deref())
-        .ok_or_else(|| "Clip processing tools not found (needed to save instant replay).".to_string())
+    locate_binary("ffmpeg", cfg.custom_ffmpeg_dir.as_deref()).ok_or_else(|| {
+        "Clip processing tools not found (needed to save instant replay).".to_string()
+    })
 }
 
 fn build_audio_streams(
@@ -149,7 +152,10 @@ fn build_audio_streams(
                 streams.push(s);
                 labels.push(track.label.clone());
             }
-        } else if let Some(dev_name) = id.strip_prefix("mic:").or_else(|| id.strip_prefix("dshow:")) {
+        } else if let Some(dev_name) = id
+            .strip_prefix("mic:")
+            .or_else(|| id.strip_prefix("dshow:"))
+        {
             if let Ok(s) = PcmAudioStream::start_mic(Some(dev_name)) {
                 streams.push(s);
                 labels.push(track.label.clone());
@@ -229,6 +235,13 @@ pub fn start_recording_inner(
 
     crate::config::check_clips_storage_limit()?;
 
+    // Snapshot the active game immediately when the clip key is pressed so the
+    // clip gets tagged with the game even if it closes while FFmpeg muxes.
+    let detected_game = crate::desktop_audio::detect_active_game();
+    if let Some((_, ref friendly, pid)) = detected_game {
+        let _ = crate::desktop_audio::ensure_game_icon_for_pid(friendly, pid);
+    }
+
     let paused_buffer_cfg = if inner.mode == RecorderMode::Buffering {
         if let Some(mut handle) = inner.native.take() {
             handle.stop();
@@ -251,8 +264,17 @@ pub fn start_recording_inner(
     };
 
     let cfg = crate::config::load_config();
-    let out_path = crate::config::unique_formatted_path(
+    let detected_game = crate::desktop_audio::detect_active_game();
+    if let Some((_, ref friendly, pid)) = detected_game {
+        let _ = crate::desktop_audio::ensure_game_icon_for_pid(friendly, pid);
+    }
+    let out_dir = crate::config::resolve_clip_output_dir(
         &clips_dir(),
+        detected_game.as_ref().map(|(_, friendly, _)| friendly.as_str()),
+        cfg.organize_clips_by_game,
+    );
+    let out_path = crate::config::unique_formatted_path(
+        &out_dir,
         &cfg.recording_name_format,
         "Recording_{date}_{time}",
         "mp4",
@@ -292,6 +314,7 @@ pub fn start_recording_inner(
     inner.last_error = None;
     inner.paused_buffer = paused_buffer_cfg;
     inner.bookmarks.clear();
+    inner.current_recording_game = detected_game.map(|(_, friendly, _)| friendly);
 
     Ok(build_status(&inner))
 }
@@ -305,7 +328,10 @@ pub fn stop_recording(state: tauri::State<RecorderState>) -> Result<RecorderStat
 pub async fn restart_recorder(app: tauri::AppHandle) -> Result<RecorderStatus, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<RecorderState>();
-        let _life = state.lifecycle_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _life = state
+            .lifecycle_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let (prev_mode, prev_paused) = {
             let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
             let mode = inner.mode;
@@ -332,13 +358,8 @@ pub async fn restart_recorder(app: tauri::AppHandle) -> Result<RecorderStatus, S
 
         match prev_mode {
             RecorderMode::Recording => {
-                let st = start_recording_inner(
-                    &state,
-                    encoder,
-                    fps,
-                    cap.resolution,
-                    cap.audio_tracks,
-                )?;
+                let st =
+                    start_recording_inner(&state, encoder, fps, cap.resolution, cap.audio_tracks)?;
                 if let Some(paused) = prev_paused {
                     let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
                     inner.paused_buffer = Some(paused);
@@ -456,6 +477,12 @@ pub fn stop_recording_detach_resume(
             inner.bookmarks.clear();
             Vec::new()
         };
+        let saved_game = if was_recording {
+            inner.current_recording_game.take()
+        } else {
+            inner.current_recording_game = None;
+            None
+        };
         if let Some(mut handle) = inner.native.take() {
             handle.stop();
             if let Ok(guard) = handle.last_error.lock() {
@@ -474,14 +501,24 @@ pub fn stop_recording_detach_resume(
             inner.paused_buffer = None;
             None
         };
-        (resume, saved_out.map(|p| (p, saved_bms)))
+        (resume, saved_out.map(|p| (p, saved_bms, saved_game)))
     };
 
-    if let Some((path, bms)) = saved_rec_bookmarks {
+    if let Some((path, bms, saved_game)) = saved_rec_bookmarks {
         if path.is_file() {
+            let path_str = path.to_string_lossy().to_string();
             crate::profile::record_clip_captured();
             if !bms.is_empty() {
-                let _ = crate::library::set_clip_bookmarks_inner(&path.to_string_lossy(), bms);
+                let _ = crate::library::set_clip_bookmarks_inner(&path_str, bms);
+            }
+            let game_name = saved_game.or_else(|| {
+                crate::desktop_audio::detect_active_game().map(|(_, friendly, pid)| {
+                    let _ = crate::desktop_audio::ensure_game_icon_for_pid(&friendly, pid);
+                    friendly
+                })
+            });
+            if let Some(game) = game_name {
+                let _ = crate::library::set_clip_game_inner(&path_str, &game);
             }
         }
     }
@@ -507,8 +544,18 @@ pub fn start_replay_buffer(
     buffer_seconds: u32,
     audio_tracks: Vec<AudioTrackInput>,
 ) -> Result<RecorderStatus, String> {
-    let _life = state.lifecycle_lock.lock().unwrap_or_else(|e| e.into_inner());
-    start_replay_buffer_inner(&state, encoder, fps, resolution, buffer_seconds, audio_tracks)
+    let _life = state
+        .lifecycle_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    start_replay_buffer_inner(
+        &state,
+        encoder,
+        fps,
+        resolution,
+        buffer_seconds,
+        audio_tracks,
+    )
 }
 
 /// Idempotently start the replay buffer if idle, returning the active status without error
@@ -521,7 +568,10 @@ pub fn ensure_replay_buffer_inner(
     buffer_seconds: u32,
     audio_tracks: Vec<AudioTrackInput>,
 ) -> Result<RecorderStatus, String> {
-    let _life = state.lifecycle_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let _life = state
+        .lifecycle_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     {
         let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
         refresh_native_state(&mut inner);
@@ -529,7 +579,14 @@ pub fn ensure_replay_buffer_inner(
             return Ok(build_status(&inner));
         }
     }
-    start_replay_buffer_inner(state, encoder, fps, resolution, buffer_seconds, audio_tracks)
+    start_replay_buffer_inner(
+        state,
+        encoder,
+        fps,
+        resolution,
+        buffer_seconds,
+        audio_tracks,
+    )
 }
 
 #[tauri::command]
@@ -543,7 +600,14 @@ pub async fn ensure_replay_buffer(
 ) -> Result<RecorderStatus, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<RecorderState>();
-        ensure_replay_buffer_inner(&state, encoder, fps, resolution, buffer_seconds, audio_tracks)
+        ensure_replay_buffer_inner(
+            &state,
+            encoder,
+            fps,
+            resolution,
+            buffer_seconds,
+            audio_tracks,
+        )
     })
     .await
     .map_err(|e| format!("Auto-start replay buffer task failed: {e}"))?
@@ -555,7 +619,10 @@ pub fn apply_capture_settings_inner(
     state: &RecorderState,
     settings: &crate::config::CaptureSettings,
 ) -> Result<(RecorderStatus, bool, bool), String> {
-    let _life = state.lifecycle_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let _life = state
+        .lifecycle_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     crate::config::save_capture_settings_to_disk(settings)?;
 
     let encoder = settings
@@ -607,7 +674,8 @@ pub fn apply_capture_settings_inner(
     };
 
     debug_assert_eq!(mode, RecorderMode::Buffering);
-    let status = start_replay_buffer_inner(state, encoder, fps, resolution, buf_secs, audio_tracks)?;
+    let status =
+        start_replay_buffer_inner(state, encoder, fps, resolution, buf_secs, audio_tracks)?;
     Ok((status, true, false))
 }
 
@@ -687,15 +755,14 @@ pub fn start_replay_buffer_inner(
     Ok(build_status(&inner))
 }
 
-fn unique_replay_path() -> PathBuf {
-    let dir = clips_dir();
+fn unique_replay_path(detected_game: Option<&str>) -> PathBuf {
     let cfg = crate::config::load_config();
-    crate::config::unique_formatted_path(
-        &dir,
-        &cfg.clip_name_format,
-        "Moment_{date}_{time}",
-        "mp4",
-    )
+    let dir = crate::config::resolve_clip_output_dir(
+        &clips_dir(),
+        detected_game,
+        cfg.organize_clips_by_game,
+    );
+    crate::config::unique_formatted_path(&dir, &cfg.clip_name_format, "Moment_{date}_{time}", "mp4")
 }
 
 #[tauri::command]
@@ -730,6 +797,13 @@ pub fn save_replay_clip_inner(
         .map_err(|_| "Clip save lock poisoned".to_string())?;
 
     crate::config::check_clips_storage_limit()?;
+
+    // Snapshot the active game immediately when the clip key is pressed so the
+    // clip gets tagged with the game even if it closes while FFmpeg muxes.
+    let detected_game = crate::desktop_audio::detect_active_game();
+    if let Some((_, ref friendly, pid)) = detected_game {
+        let _ = crate::desktop_audio::ensure_game_icon_for_pid(friendly, pid);
+    }
 
     let (buf_dir, track_labels, last_clipped_seq, buffer_seconds, _fps, handles) = {
         let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -822,7 +896,9 @@ pub fn save_replay_clip_inner(
     };
 
     if eligible.is_empty() {
-        return Err("No new footage since your last clip yet — wait a second and try again.".into());
+        return Err(
+            "No new footage since your last clip yet — wait a second and try again.".into(),
+        );
     }
 
     // Select trailing segments backwards matching target_secs (rounded cleanly to exact 30s, never 31s!)
@@ -845,7 +921,10 @@ pub fn save_replay_clip_inner(
     chosen_rev.reverse();
 
     let clip_start_secs = chosen_rev.first().map(|s| s.start_secs).unwrap_or(0.0);
-    let clip_end_secs = chosen_rev.last().map(|s| s.end_secs).unwrap_or(clip_start_secs);
+    let clip_end_secs = chosen_rev
+        .last()
+        .map(|s| s.end_secs)
+        .unwrap_or(clip_start_secs);
     let newest_included_seq = chosen_rev.last().map(|s| s.seq).unwrap_or(target_seq);
 
     // Commit last_clipped_seq immediately BEFORE FFmpeg muxing so a second clip can never
@@ -868,11 +947,14 @@ pub fn save_replay_clip_inner(
     let concat_list = buf_dir.join(format!("concat_{target_seq}.txt"));
     let mut content = String::new();
     for seg in &chosen_rev {
-        let escaped = seg.path.to_string_lossy().replace('\\', "/").replace('\'', "'\\''");
+        let escaped = seg
+            .path
+            .to_string_lossy()
+            .replace('\\', "/")
+            .replace('\'', "'\\''");
         content.push_str(&format!("file '{escaped}'\n"));
     }
-    fs::write(&concat_list, content)
-        .map_err(|e| format!("Failed to write concat list: {e}"))?;
+    fs::write(&concat_list, content).map_err(|e| format!("Failed to write concat list: {e}"))?;
 
     // Extract unbroken continuous WAV tracks matching the exact video time span [clip_start_secs, clip_end_secs]
     let wav_prefix = format!("aud_{target_seq}");
@@ -887,7 +969,11 @@ pub fn save_replay_clip_inner(
     // Tail segment is sealed and audio is extracted — release lock so back-to-back clips can proceed.
     drop(save_guard);
 
-    let out_path = unique_replay_path();
+    let out_path = unique_replay_path(
+        detected_game
+            .as_ref()
+            .map(|(_, friendly, _)| friendly.as_str()),
+    );
 
     let mut args = vec![
         "-y".to_string(),
@@ -943,10 +1029,7 @@ pub fn save_replay_clip_inner(
         );
     }
 
-    args.extend([
-        "-c:v".to_string(),
-        "copy".to_string(),
-    ]);
+    args.extend(["-c:v".to_string(), "copy".to_string()]);
     if !out_labels.is_empty() {
         let cap_cfg = crate::config::load_capture_settings();
         let audio_kbps = match cap_cfg.audio_bitrate_kbps {
@@ -1007,6 +1090,9 @@ pub fn save_replay_clip_inner(
     crate::profile::record_clip_captured();
     if !clip_bookmarks.is_empty() {
         let _ = crate::library::set_clip_bookmarks_inner(&out_str, clip_bookmarks);
+    }
+    if let Some((_, friendly, _)) = detected_game {
+        let _ = crate::library::set_clip_game_inner(&out_str, &friendly);
     }
 
     Ok(out_str)

@@ -149,6 +149,12 @@ pub struct AppConfig {
     pub storage_sense_screenshots_enabled: bool,
     #[serde(default = "default_storage_sense_screenshots_max_mb")]
     pub storage_sense_screenshots_max_mb: u32,
+    #[serde(default = "default_true")]
+    pub organize_clips_by_game: bool,
+    #[serde(default)]
+    pub previous_clips_dir: Option<String>,
+    #[serde(default)]
+    pub previous_screenshots_dir: Option<String>,
 }
 
 fn default_clip_shortcut() -> String {
@@ -259,6 +265,9 @@ impl Default for AppConfig {
             storage_sense_clips_max_gb: default_storage_sense_clips_max_gb(),
             storage_sense_screenshots_enabled: false,
             storage_sense_screenshots_max_mb: default_storage_sense_screenshots_max_mb(),
+            organize_clips_by_game: true,
+            previous_clips_dir: None,
+            previous_screenshots_dir: None,
         }
     }
 }
@@ -323,9 +332,93 @@ pub fn compute_clips_storage_bytes() -> u64 {
         .as_ref()
         .map(PathBuf::from)
         .unwrap_or_else(default_clips_dir);
-    let root_bytes = sum_media_files_in_dir(&dir, VIDEO_EXTS);
-    let edits_bytes = sum_media_files_in_dir(&dir.join("Edits"), VIDEO_EXTS);
-    root_bytes.saturating_add(edits_bytes)
+    let mut total = sum_media_files_in_dir(&dir, VIDEO_EXTS);
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.file_type().is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') || name.eq_ignore_ascii_case("Screenshots") {
+                continue;
+            }
+            total = total.saturating_add(sum_media_files_in_dir(&path, VIDEO_EXTS));
+        }
+    }
+    total
+}
+
+/// Sanitize a detected game name into a safe Windows directory name.
+pub fn sanitize_game_folder_name(game_name: &str) -> Option<String> {
+    let replaced = game_name.trim().replace(": ", " - ");
+    let clean: String = replaced
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            c if c.is_control() => '_',
+            _ => c,
+        })
+        .take(80)
+        .collect::<String>()
+        .trim_matches(|c: char| c == ' ' || c == '.')
+        .to_string();
+
+    if clean.is_empty() || clean == "." || clean == ".." {
+        return None;
+    }
+    let upper = clean.to_ascii_uppercase();
+    let is_reserved = matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if is_reserved {
+        return None;
+    }
+    Some(clean)
+}
+
+/// Resolve the output directory for a clip/recording, placing it inside a
+/// game-named subfolder when `organize_by_game` is enabled and a game was detected.
+pub fn resolve_clip_output_dir(
+    base_dir: &std::path::Path,
+    game_name: Option<&str>,
+    organize_by_game: bool,
+) -> PathBuf {
+    if organize_by_game {
+        if let Some(folder) = game_name.and_then(sanitize_game_folder_name) {
+            let sub = base_dir.join(folder);
+            if fs::create_dir_all(&sub).is_ok() {
+                return sub;
+            }
+        }
+    }
+    let _ = fs::create_dir_all(base_dir);
+    base_dir.to_path_buf()
 }
 
 pub fn compute_screenshots_storage_bytes() -> u64 {
@@ -407,7 +500,7 @@ pub fn unique_formatted_path(
     };
 
     let game_name = if raw_tpl.contains("{game}") {
-        crate::desktop_audio::find_game_audio_process()
+        crate::desktop_audio::detect_active_game()
             .map(|(_, friendly, _)| friendly)
             .unwrap_or_else(|| "Desktop".to_string())
     } else {

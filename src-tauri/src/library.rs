@@ -26,6 +26,12 @@ pub struct LibraryMeta {
     pub folder_items: HashMap<String, String>, // item path -> folder_id
     #[serde(default)]
     pub bookmarks: HashMap<String, Vec<f64>>, // clip path -> sorted timestamps (seconds)
+    #[serde(default)]
+    pub clip_games: HashMap<String, String>, // clip path -> detected game friendly name
+}
+
+fn normalize_meta_path(path: &str) -> &str {
+    path.trim().trim_start_matches(r"\\?\")
 }
 
 fn meta_path() -> PathBuf {
@@ -261,6 +267,34 @@ pub fn set_clip_bookmarks(path: String, timestamps: Vec<f64>) -> Result<LibraryM
     set_clip_bookmarks_inner(&path, timestamps)
 }
 
+pub fn get_clip_game(path: &str) -> Option<String> {
+    let trimmed = normalize_meta_path(path);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let _guard = META_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let meta = load_meta_unlocked();
+    meta.clip_games
+        .iter()
+        .find(|(k, _)| normalize_meta_path(k).eq_ignore_ascii_case(trimmed))
+        .map(|(_, v)| v.clone())
+}
+
+pub fn set_clip_game_inner(path: &str, game_name: &str) -> Result<(), String> {
+    let clean_path = normalize_meta_path(path);
+    let clean_game = game_name.trim();
+    if clean_path.is_empty() || clean_game.is_empty() {
+        return Ok(());
+    }
+    let _guard = META_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut meta = load_meta_unlocked();
+    meta.clip_games
+        .retain(|k, _| !normalize_meta_path(k).eq_ignore_ascii_case(clean_path));
+    meta.clip_games
+        .insert(clean_path.to_string(), clean_game.to_string());
+    save_meta_unlocked(&meta)
+}
+
 /// Remove a deleted clip/screenshot path from favorites and folder assignments
 /// so deleted filenames do not linger in metadata on disk.
 pub fn prune_deleted_path(path: &str) {
@@ -283,18 +317,95 @@ pub fn prune_deleted_paths(paths: &[String]) {
     let before_fav = meta.favorites.len();
     let before_folders = meta.folder_items.len();
     let before_bookmarks = meta.bookmarks.len();
+    let before_games = meta.clip_games.len();
 
     meta.favorites
-        .retain(|x| !targets.iter().any(|t| x.eq_ignore_ascii_case(t)));
+        .retain(|x| !targets.iter().any(|t| normalize_meta_path(x).eq_ignore_ascii_case(normalize_meta_path(t))));
     meta.folder_items
-        .retain(|k, _| !targets.iter().any(|t| k.eq_ignore_ascii_case(t)));
+        .retain(|k, _| !targets.iter().any(|t| normalize_meta_path(k).eq_ignore_ascii_case(normalize_meta_path(t))));
     meta.bookmarks
-        .retain(|k, _| !targets.iter().any(|t| k.eq_ignore_ascii_case(t)));
+        .retain(|k, _| !targets.iter().any(|t| normalize_meta_path(k).eq_ignore_ascii_case(normalize_meta_path(t))));
+    meta.clip_games
+        .retain(|k, _| !targets.iter().any(|t| normalize_meta_path(k).eq_ignore_ascii_case(normalize_meta_path(t))));
 
     if meta.favorites.len() != before_fav
         || meta.folder_items.len() != before_folders
         || meta.bookmarks.len() != before_bookmarks
+        || meta.clip_games.len() != before_games
     {
         let _ = save_meta_unlocked(&meta);
     }
+}
+
+/// Update stored paths across favorites, folder assignments, bookmarks, and
+/// detected game tags after migrating clips/screenshots to a new storage folder.
+pub fn remap_paths(moved: &[(String, String)]) -> LibraryMeta {
+    let _guard = META_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut meta = load_meta_unlocked();
+    if moved.is_empty() {
+        return meta;
+    }
+
+    let map: HashMap<String, String> = moved
+        .iter()
+        .map(|(old_p, new_p)| {
+            (
+                normalize_meta_path(old_p).to_ascii_lowercase(),
+                normalize_meta_path(new_p).to_string(),
+            )
+        })
+        .collect();
+
+    let mut changed = false;
+
+    for fav in &mut meta.favorites {
+        let key = normalize_meta_path(fav).to_ascii_lowercase();
+        if let Some(new_p) = map.get(&key) {
+            if fav != new_p {
+                *fav = new_p.clone();
+                changed = true;
+            }
+        }
+    }
+
+    let mut next_folder_items = HashMap::with_capacity(meta.folder_items.len());
+    for (k, v) in meta.folder_items.drain() {
+        let key = normalize_meta_path(&k).to_ascii_lowercase();
+        if let Some(new_p) = map.get(&key) {
+            next_folder_items.insert(new_p.clone(), v);
+            changed = true;
+        } else {
+            next_folder_items.insert(k, v);
+        }
+    }
+    meta.folder_items = next_folder_items;
+
+    let mut next_bookmarks = HashMap::with_capacity(meta.bookmarks.len());
+    for (k, v) in meta.bookmarks.drain() {
+        let key = normalize_meta_path(&k).to_ascii_lowercase();
+        if let Some(new_p) = map.get(&key) {
+            next_bookmarks.insert(new_p.clone(), v);
+            changed = true;
+        } else {
+            next_bookmarks.insert(k, v);
+        }
+    }
+    meta.bookmarks = next_bookmarks;
+
+    let mut next_games = HashMap::with_capacity(meta.clip_games.len());
+    for (k, v) in meta.clip_games.drain() {
+        let key = normalize_meta_path(&k).to_ascii_lowercase();
+        if let Some(new_p) = map.get(&key) {
+            next_games.insert(new_p.clone(), v);
+            changed = true;
+        } else {
+            next_games.insert(k, v);
+        }
+    }
+    meta.clip_games = next_games;
+
+    if changed {
+        let _ = save_meta_unlocked(&meta);
+    }
+    meta
 }
