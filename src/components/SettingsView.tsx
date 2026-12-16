@@ -3,22 +3,27 @@ import { invoke } from "@tauri-apps/api/core";
 import {
   AudioLines,
   Bell,
+  Bug,
   Camera,
   Check,
   ChevronDown,
   Cpu,
   Download,
+  ExternalLink,
   FolderInput,
   FolderOpen,
   HardDrive,
   Info,
   Keyboard,
+  Lightbulb,
   Palette,
   Power,
   RefreshCw,
   RotateCcw,
   ShieldCheck,
   Sliders,
+  Star,
+  Tag,
   Trash2,
   Volume2,
 } from "lucide-react";
@@ -2612,6 +2617,52 @@ export const SettingsView = memo(function SettingsView({
               </button>
             </div>
           </div>
+          {(() => {
+            const repoBase = `https://github.com/${appInfo?.github_repo || "vendorlang/Moment"}`;
+            const openGitHub = (url: string) => {
+              invoke("open_external_url", { url }).catch(() => {});
+            };
+            return (
+              <div className="keybind-row about-links-keybind-row">
+                <div>
+                  <div className="keybind-name">GitHub &amp; Feedback</div>
+                  <div className="keybind-desc">
+                    Report bugs, request features, view release notes, or star Moment on GitHub
+                  </div>
+                </div>
+                <div className="about-links-actions">
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => openGitHub(`${repoBase}/issues`)}
+                  >
+                    <Bug size={13} /> Report Bug
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => openGitHub(`${repoBase}/issues/new`)}
+                  >
+                    <Lightbulb size={13} /> Request Feature
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => openGitHub(`${repoBase}/releases`)}
+                  >
+                    <Tag size={13} /> Releases
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => openGitHub(repoBase)}
+                  >
+                    <Star size={13} /> Star on GitHub <ExternalLink size={11} />
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
           <div className="keybind-row">
             <div>
               <div className="keybind-name">Uninstall Moment</div>

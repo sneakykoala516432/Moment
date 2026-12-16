@@ -5329,7 +5329,7 @@ body.tray-menu-mode #root {
   font-variant-numeric: tabular-nums;
 }
 
-/* Sidebar GitHub Star Button */
+/* Sidebar GitHub Star Button & Settings GitHub Links */
 .nav-item-star {
   color: #fbbf24;
 }
@@ -5337,6 +5337,18 @@ body.tray-menu-mode #root {
 .nav-item-star:hover {
   background: rgba(251, 191, 36, 0.1);
   color: #fde68a;
+}
+
+.about-links-keybind-row {
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.about-links-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
 }
 
 .aspect-picker-option {
