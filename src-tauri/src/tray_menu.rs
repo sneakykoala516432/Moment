@@ -192,10 +192,12 @@ fn compute_window_rect(
 ) -> (i32, i32, i32, i32, &'static str) {
     let work = monitor_work_rect_at(app, cx, cy);
     let scale = work.scale.max(0.5);
-    let pad_px = (SHADOW_PAD * scale).round() as i32;
-    let gap_px = (EDGE_GAP * scale).round() as i32;
-    let card_w_px = (card_w * scale).round() as i32;
-    let card_h_px = (card_h * scale).round() as i32;
+    let pad_px = (SHADOW_PAD * scale).ceil() as i32;
+    let gap_px = (EDGE_GAP * scale).ceil() as i32;
+    let card_w_px = (card_w * scale).ceil() as i32;
+    // Add 4px extra bottom headroom so fractional DPI scaling and the 1px card
+    // border/bottom shadow are never clipped by a pixel.
+    let card_h_px = (card_h * scale).ceil() as i32 + 4;
 
     let min_x = work.left + gap_px;
     let max_x = (work.right - card_w_px - gap_px).max(min_x);

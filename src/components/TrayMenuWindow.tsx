@@ -197,16 +197,25 @@ export function TrayMenuWindow() {
     if (!readyLoaded) return;
     const el = menuRef.current;
     if (!el) return;
-    const rect = el.getBoundingClientRect();
-    const w = Math.ceil(rect.width);
-    const h = Math.ceil(rect.height);
-    if (w < 100 || h < 80) return;
 
-    const prev = reportedSizeRef.current;
-    if (!prev || Math.abs(prev.w - w) >= 2 || Math.abs(prev.h - h) >= 2) {
-      reportedSizeRef.current = { w, h };
-      invoke("show_tray_menu_ready", { cardWidth: w, cardHeight: h }).catch(() => {});
-    }
+    const reportSize = () => {
+      // Use offset/scroll dimensions instead of getBoundingClientRect() so the
+      // CSS enter scale animation never under-reports the real layout height.
+      const w = Math.ceil(Math.max(el.offsetWidth, el.scrollWidth));
+      const h = Math.ceil(Math.max(el.offsetHeight, el.scrollHeight));
+      if (w < 100 || h < 80) return;
+
+      const prev = reportedSizeRef.current;
+      if (!prev || prev.w !== w || prev.h !== h) {
+        reportedSizeRef.current = { w, h };
+        invoke("show_tray_menu_ready", { cardWidth: w, cardHeight: h }).catch(() => {});
+      }
+    };
+
+    reportSize();
+    const ro = new ResizeObserver(reportSize);
+    ro.observe(el);
+    return () => ro.disconnect();
   }, [readyLoaded, menuState.seq]);
 
   const runAction = (action: string) => {
