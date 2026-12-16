@@ -5,7 +5,6 @@ use crate::mf_recorder::{
     write_audio_wav_tracks, CompletedSegment, EncodeQuality, NativeRecorderHandle, OutputTarget,
     VideoCodec,
 };
-use chrono::Local;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::fs;
@@ -59,6 +58,7 @@ pub struct RecorderInner {
 pub struct RecorderState {
     pub inner: Mutex<RecorderInner>,
     pub clip_save_lock: Mutex<()>,
+    pub lifecycle_lock: Mutex<()>,
 }
 
 impl Default for RecorderState {
@@ -82,6 +82,7 @@ impl Default for RecorderState {
                 bookmarks: Vec::new(),
             }),
             clip_save_lock: Mutex::new(()),
+            lifecycle_lock: Mutex::new(()),
         }
     }
 }
@@ -304,6 +305,7 @@ pub fn stop_recording(state: tauri::State<RecorderState>) -> Result<RecorderStat
 pub async fn restart_recorder(app: tauri::AppHandle) -> Result<RecorderStatus, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<RecorderState>();
+        let _life = state.lifecycle_lock.lock().unwrap_or_else(|e| e.into_inner());
         let (prev_mode, prev_paused) = {
             let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
             let mode = inner.mode;
@@ -314,6 +316,7 @@ pub async fn restart_recorder(app: tauri::AppHandle) -> Result<RecorderStatus, S
             inner.mode = RecorderMode::Idle;
             inner.started_at = None;
             inner.last_clipped_seq = 0;
+            inner.last_error = None;
             inner.active_buffer_params = None;
             (mode, paused)
         };
@@ -504,7 +507,108 @@ pub fn start_replay_buffer(
     buffer_seconds: u32,
     audio_tracks: Vec<AudioTrackInput>,
 ) -> Result<RecorderStatus, String> {
+    let _life = state.lifecycle_lock.lock().unwrap_or_else(|e| e.into_inner());
     start_replay_buffer_inner(&state, encoder, fps, resolution, buffer_seconds, audio_tracks)
+}
+
+/// Idempotently start the replay buffer if idle, returning the active status without error
+/// if already buffering or recording (eliminates startup races between backend setup and UI mount).
+pub fn ensure_replay_buffer_inner(
+    state: &RecorderState,
+    encoder: String,
+    fps: u32,
+    resolution: Option<u32>,
+    buffer_seconds: u32,
+    audio_tracks: Vec<AudioTrackInput>,
+) -> Result<RecorderStatus, String> {
+    let _life = state.lifecycle_lock.lock().unwrap_or_else(|e| e.into_inner());
+    {
+        let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+        refresh_native_state(&mut inner);
+        if inner.mode != RecorderMode::Idle {
+            return Ok(build_status(&inner));
+        }
+    }
+    start_replay_buffer_inner(state, encoder, fps, resolution, buffer_seconds, audio_tracks)
+}
+
+#[tauri::command]
+pub async fn ensure_replay_buffer(
+    app: tauri::AppHandle,
+    encoder: String,
+    fps: u32,
+    resolution: Option<u32>,
+    buffer_seconds: u32,
+    audio_tracks: Vec<AudioTrackInput>,
+) -> Result<RecorderStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<RecorderState>();
+        ensure_replay_buffer_inner(&state, encoder, fps, resolution, buffer_seconds, audio_tracks)
+    })
+    .await
+    .map_err(|e| format!("Auto-start replay buffer task failed: {e}"))?
+}
+
+/// Persist updated video/audio capture settings and atomically restart the replay buffer
+/// if it is currently active (never interrupting an active manual recording).
+pub fn apply_capture_settings_inner(
+    state: &RecorderState,
+    settings: &crate::config::CaptureSettings,
+) -> Result<(RecorderStatus, bool, bool), String> {
+    let _life = state.lifecycle_lock.lock().unwrap_or_else(|e| e.into_inner());
+    crate::config::save_capture_settings_to_disk(settings)?;
+
+    let encoder = settings
+        .encoder
+        .clone()
+        .unwrap_or_else(|| "h264_mf".to_string());
+    let fps = if settings.fps > 0 { settings.fps } else { 60 };
+    let buf_secs = if settings.buffer_seconds >= 10 {
+        settings.buffer_seconds
+    } else {
+        30
+    };
+    let resolution = settings.resolution;
+    let audio_tracks = settings.audio_tracks.clone();
+
+    let mode = {
+        let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+        refresh_native_state(&mut inner);
+        match inner.mode {
+            RecorderMode::Buffering => {
+                if let Some(mut handle) = inner.native.take() {
+                    handle.stop();
+                }
+                inner.mode = RecorderMode::Idle;
+                inner.started_at = None;
+                inner.last_clipped_seq = 0;
+                inner.last_error = None;
+                inner.active_buffer_params = None;
+                RecorderMode::Buffering
+            }
+            RecorderMode::Recording => {
+                // Keep the active manual recording uninterrupted, and apply the new
+                // settings automatically when the replay buffer resumes after stop.
+                if inner.paused_buffer.is_some() {
+                    inner.paused_buffer = Some((
+                        encoder.clone(),
+                        fps,
+                        resolution,
+                        buf_secs,
+                        audio_tracks.clone(),
+                    ));
+                }
+                return Ok((build_status(&inner), false, true));
+            }
+            RecorderMode::Idle => {
+                return Ok((build_status(&inner), false, false));
+            }
+        }
+    };
+
+    debug_assert_eq!(mode, RecorderMode::Buffering);
+    let status = start_replay_buffer_inner(state, encoder, fps, resolution, buf_secs, audio_tracks)?;
+    Ok((status, true, false))
 }
 
 pub fn start_replay_buffer_inner(

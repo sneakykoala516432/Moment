@@ -788,9 +788,31 @@ fn get_capture_settings() -> CaptureSettings {
     load_capture_settings()
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct SaveCaptureSettingsResult {
+    status: recorder::RecorderStatus,
+    restarted: bool,
+    deferred_for_recording: bool,
+}
+
 #[tauri::command]
-fn save_capture_settings(settings: CaptureSettings) -> Result<(), String> {
-    save_capture_settings_to_disk(&settings)
+async fn save_capture_settings(
+    app: AppHandle,
+    settings: CaptureSettings,
+) -> Result<SaveCaptureSettingsResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<RecorderState>();
+        let (status, restarted, deferred_for_recording) =
+            recorder::apply_capture_settings_inner(&state, &settings)?;
+        let _ = app.emit("recorder-status-changed", status.clone());
+        Ok(SaveCaptureSettingsResult {
+            status,
+            restarted,
+            deferred_for_recording,
+        })
+    })
+    .await
+    .map_err(|e| format!("Save capture settings task failed: {e}"))?
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2753,14 +2775,16 @@ pub fn run() {
                         } else {
                             30
                         };
-                        let _ = start_replay_buffer_inner(
+                        if let Ok(st) = recorder::ensure_replay_buffer_inner(
                             &state,
                             encoder,
                             fps,
                             cap.resolution,
                             buf_secs,
                             cap.audio_tracks,
-                        );
+                        ) {
+                            let _ = app_buf.emit("recorder-status-changed", st);
+                        }
                     });
                 }
             }
@@ -2824,6 +2848,7 @@ pub fn run() {
             recorder::stop_recording,
             recorder::restart_recorder,
             recorder::start_replay_buffer,
+            recorder::ensure_replay_buffer,
             recorder::save_replay_clip,
             recorder::add_bookmark,
             clips::list_clips,

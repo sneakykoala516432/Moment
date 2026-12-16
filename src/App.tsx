@@ -66,6 +66,22 @@ const DEFAULT_PROFILE_STATS: ProfileStats = {
   first_used_epoch: 0,
 };
 
+interface CaptureFormState {
+  encoder: string;
+  fps: number;
+  resolution: string;
+  bufferSeconds: number;
+  audioTracks: AudioTrackInput[];
+  outputDevice: string;
+  micDevice: string;
+  gpuIndex: string;
+  monitorIndex: string;
+  videoQuality: string;
+  customBitrateMbps: number;
+  audioBitrateKbps: number;
+  captureFraming: string;
+}
+
 const DEFAULT_UI_ZOOM = 1.2;
 
 const DEFAULT_STATUS: RecorderStatus = {
@@ -392,7 +408,8 @@ export function App() {
   const [customSoundPath, setCustomSoundPath] = useState<string | null>(null);
   const [settingsLoaded, setSettingsLoaded] = useState<boolean>(false);
   const autoStartedBufferRef = useRef<boolean>(false);
-  const lastAppliedSettingsRef = useRef<string>("");
+  const [appliedCapture, setAppliedCapture] = useState<CaptureFormState | null>(null);
+  const [savingCapture, setSavingCapture] = useState<boolean>(false);
 
   useEffect(() => {
     const encoders = report?.encoders ?? [];
@@ -400,6 +417,9 @@ export function App() {
     if (encoders.length > 0 && !encoders.some((e) => e.id === selectedEncoder)) {
       resolvedEncoder = encoders.find((e) => e.hardware)?.id ?? encoders[0].id;
       setSelectedEncoder(resolvedEncoder);
+      setAppliedCapture((prev) =>
+        prev && prev.encoder === selectedEncoder ? { ...prev, encoder: resolvedEncoder } : prev
+      );
     }
 
     if (
@@ -410,21 +430,17 @@ export function App() {
       status.mode === "idle"
     ) {
       autoStartedBufferRef.current = true;
-      lastAppliedSettingsRef.current = JSON.stringify({
-        encoder: resolvedEncoder,
-        fps,
-        resolution,
-        bufferSeconds,
-        audioTracks,
-      });
-      invoke<RecorderStatus>("start_replay_buffer", {
+      invoke<RecorderStatus>("ensure_replay_buffer", {
         encoder: resolvedEncoder,
         fps,
         resolution: resolution ? Number(resolution) : null,
         bufferSeconds,
         audioTracks,
       })
-        .then(setStatus)
+        .then((st) => {
+          setStatus(st);
+          setActionError(null);
+        })
         .catch((err) => {
           setActionError(String(err));
         });
@@ -859,88 +875,65 @@ export function App() {
       .catch(() => {});
     invoke<CaptureSettings>("get_capture_settings")
       .then((s) => {
-        if (s.encoder) setSelectedEncoder(s.encoder);
-        if (s.fps) setFps(s.fps);
-        setResolution(s.resolution ? String(s.resolution) : "");
-        if (s.buffer_seconds) setBufferSeconds(s.buffer_seconds);
-        if (Array.isArray(s.audio_tracks)) setAudioTracks(s.audio_tracks);
-        setOutputDevice(s.output_device ?? "");
-        setMicDevice(s.mic_device ?? "");
-        setGpuIndex(s.gpu_index !== null && s.gpu_index !== undefined ? String(s.gpu_index) : "");
-        setMonitorIndex(
-          s.monitor_index !== null && s.monitor_index !== undefined ? String(s.monitor_index) : ""
-        );
-        if (s.video_quality) setVideoQuality(s.video_quality);
-        if (s.custom_bitrate_mbps) setCustomBitrateMbps(s.custom_bitrate_mbps);
-        if (s.audio_bitrate_kbps) setAudioBitrateKbps(s.audio_bitrate_kbps);
-        if (s.capture_framing) setCaptureFraming(s.capture_framing);
+        const loadedEncoder = s.encoder || "h264_mf";
+        const loadedFps = s.fps || 60;
+        const loadedRes = s.resolution ? String(s.resolution) : "";
+        const loadedBuf = s.buffer_seconds || 30;
+        const loadedTracks = Array.isArray(s.audio_tracks)
+          ? s.audio_tracks
+          : [
+              { id: "__desktop__", label: "Desktop Audio" },
+              { id: "__mic__", label: "Microphone" },
+            ];
+        const loadedOutDev = s.output_device ?? "";
+        const loadedMicDev = s.mic_device ?? "";
+        const loadedGpu =
+          s.gpu_index !== null && s.gpu_index !== undefined ? String(s.gpu_index) : "";
+        const loadedMon =
+          s.monitor_index !== null && s.monitor_index !== undefined
+            ? String(s.monitor_index)
+            : "";
+        const loadedQuality = s.video_quality || "high";
+        const loadedBitrate = s.custom_bitrate_mbps ?? 45;
+        const loadedAudioBitrate = s.audio_bitrate_kbps ?? 192;
+        const loadedFraming = s.capture_framing || "original";
+
+        setSelectedEncoder(loadedEncoder);
+        setFps(loadedFps);
+        setResolution(loadedRes);
+        setBufferSeconds(loadedBuf);
+        setAudioTracks(loadedTracks);
+        setOutputDevice(loadedOutDev);
+        setMicDevice(loadedMicDev);
+        setGpuIndex(loadedGpu);
+        setMonitorIndex(loadedMon);
+        setVideoQuality(loadedQuality);
+        setCustomBitrateMbps(loadedBitrate);
+        setAudioBitrateKbps(loadedAudioBitrate);
+        setCaptureFraming(loadedFraming);
+
+        setAppliedCapture({
+          encoder: loadedEncoder,
+          fps: loadedFps,
+          resolution: loadedRes,
+          bufferSeconds: loadedBuf,
+          audioTracks: loadedTracks,
+          outputDevice: loadedOutDev,
+          micDevice: loadedMicDev,
+          gpuIndex: loadedGpu,
+          monitorIndex: loadedMon,
+          videoQuality: loadedQuality,
+          customBitrateMbps: loadedBitrate,
+          audioBitrateKbps: loadedAudioBitrate,
+          captureFraming: loadedFraming,
+        });
       })
       .catch(() => {})
       .finally(() => setSettingsLoaded(true));
   }, [runCheck, refreshClips, refreshStatus]);
 
-  useEffect(() => {
-    if (!settingsLoaded) return;
-    const snapshot = JSON.stringify({
-      encoder: selectedEncoder,
-      fps,
-      resolution,
-      bufferSeconds,
-      audioTracks,
-      outputDevice,
-      micDevice,
-      gpuIndex,
-      monitorIndex,
-      videoQuality,
-      customBitrateMbps,
-      audioBitrateKbps,
-      captureFraming,
-    });
-    invoke("save_capture_settings", {
-      settings: {
-        encoder: selectedEncoder,
-        fps,
-        resolution: resolution ? Number(resolution) : null,
-        buffer_seconds: bufferSeconds,
-        audio_tracks: audioTracks,
-        output_device: outputDevice || null,
-        mic_device: micDevice || null,
-        gpu_index: gpuIndex ? Number(gpuIndex) : null,
-        monitor_index: monitorIndex ? Number(monitorIndex) : null,
-        video_quality: videoQuality,
-        custom_bitrate_mbps: customBitrateMbps,
-        audio_bitrate_kbps: audioBitrateKbps,
-        capture_framing: captureFraming,
-      },
-    }).catch(() => {});
-
-    // Restart active replay buffer automatically when capture settings change
-    if (
-      status.mode === "buffering" &&
-      lastAppliedSettingsRef.current &&
-      lastAppliedSettingsRef.current !== snapshot
-    ) {
-      const timer = window.setTimeout(async () => {
-        lastAppliedSettingsRef.current = snapshot;
-        try {
-          await invoke("stop_recording");
-          const st = await invoke<RecorderStatus>("start_replay_buffer", {
-            encoder: selectedEncoder,
-            fps,
-            resolution: resolution ? Number(resolution) : null,
-            bufferSeconds,
-            audioTracks,
-          });
-          setStatus(st);
-        } catch (err) {
-          setActionError(String(err));
-        }
-      }, 450);
-      return () => window.clearTimeout(timer);
-    }
-  }, [
-    settingsLoaded,
-    selectedEncoder,
+  const currentCaptureState: CaptureFormState = {
+    encoder: selectedEncoder,
     fps,
     resolution,
     bufferSeconds,
@@ -953,8 +946,99 @@ export function App() {
     customBitrateMbps,
     audioBitrateKbps,
     captureFraming,
-    status.mode,
-  ]);
+  };
+
+  const hasUnsavedCaptureChanges =
+    settingsLoaded &&
+    appliedCapture !== null &&
+    JSON.stringify(currentCaptureState) !== JSON.stringify(appliedCapture);
+
+  const handleSaveCaptureSettings = async () => {
+    if (savingCapture) return;
+    const nextApplied: CaptureFormState = {
+      encoder: selectedEncoder,
+      fps,
+      resolution,
+      bufferSeconds,
+      audioTracks: audioTracks.map((t) => ({ ...t })),
+      outputDevice,
+      micDevice,
+      gpuIndex,
+      monitorIndex,
+      videoQuality,
+      customBitrateMbps,
+      audioBitrateKbps,
+      captureFraming,
+    };
+    setSavingCapture(true);
+    try {
+      const res = await invoke<{
+        status: RecorderStatus;
+        restarted: boolean;
+        deferred_for_recording: boolean;
+      }>("save_capture_settings", {
+        settings: {
+          encoder: selectedEncoder,
+          fps,
+          resolution: resolution ? Number(resolution) : null,
+          buffer_seconds: bufferSeconds,
+          audio_tracks: audioTracks,
+          output_device: outputDevice || null,
+          mic_device: micDevice || null,
+          gpu_index: gpuIndex ? Number(gpuIndex) : null,
+          monitor_index: monitorIndex ? Number(monitorIndex) : null,
+          video_quality: videoQuality,
+          custom_bitrate_mbps: customBitrateMbps,
+          audio_bitrate_kbps: audioBitrateKbps,
+          capture_framing: captureFraming,
+        },
+      });
+      setAppliedCapture(nextApplied);
+      setStatus(res.status);
+      setActionError(null);
+      if (res.restarted) {
+        pushToast(
+          "Settings saved",
+          "Recorder restarted with your new video & audio settings.",
+          "success",
+          2800,
+          "check"
+        );
+      } else if (res.deferred_for_recording) {
+        pushToast(
+          "Settings saved",
+          "New video & audio settings will apply once recording stops.",
+          "success",
+          3200,
+          "check"
+        );
+      } else {
+        pushToast("Settings saved", "Video & audio settings updated.", "success", 2400, "check");
+      }
+    } catch (err) {
+      setActionError(String(err));
+      pushToast("Failed to save settings", String(err), "error");
+    } finally {
+      setSavingCapture(false);
+    }
+  };
+
+  const handleCancelCaptureSettings = () => {
+    if (!appliedCapture || savingCapture) return;
+    setSelectedEncoder(appliedCapture.encoder);
+    setFps(appliedCapture.fps);
+    setResolution(appliedCapture.resolution);
+    setBufferSeconds(appliedCapture.bufferSeconds);
+    setAudioTracks(appliedCapture.audioTracks.map((t) => ({ ...t })));
+    setOutputDevice(appliedCapture.outputDevice);
+    setMicDevice(appliedCapture.micDevice);
+    setGpuIndex(appliedCapture.gpuIndex);
+    setMonitorIndex(appliedCapture.monitorIndex);
+    setVideoQuality(appliedCapture.videoQuality);
+    setCustomBitrateMbps(appliedCapture.customBitrateMbps);
+    setAudioBitrateKbps(appliedCapture.audioBitrateKbps);
+    setCaptureFraming(appliedCapture.captureFraming);
+  };
 
   useEffect(() => {
     const onVisibilityChange = () => {
@@ -1059,6 +1143,15 @@ export function App() {
       }
     });
 
+    const unlistenRecorderStatus = listen<RecorderStatus>("recorder-status-changed", (event) => {
+      if (event.payload) {
+        setStatus(event.payload);
+        if (!event.payload.last_error) {
+          setActionError(null);
+        }
+      }
+    });
+
     const unlistenTrayNav = listen<Tab>("tray-navigate", (event) => {
       setEnteredApp(true);
       setActiveTab(event.payload);
@@ -1122,6 +1215,7 @@ export function App() {
     return () => {
       unlistenPromise.then((unlisten) => unlisten());
       unlistenShortcut.then((unlisten) => unlisten());
+      unlistenRecorderStatus.then((unlisten) => unlisten());
       unlistenTrayNav.then((unlisten) => unlisten());
       unlistenShotSaved.then((unlisten) => unlisten());
       unlistenShotBlocked.then((unlisten) => unlisten());
@@ -2398,19 +2492,40 @@ export function App() {
       setStorageSenseScreenshotsEnabled(Boolean(res.storage_sense_screenshots_enabled));
       setStorageSenseScreenshotsMaxMb(res.storage_sense_screenshots_max_mb ?? 1000);
       refreshStorageSense();
-      setSelectedEncoder(res.capture.encoder ?? "h264_mf");
+      const resetEncoder = res.capture.encoder ?? "h264_mf";
+      const resetRes = res.capture.resolution ? String(res.capture.resolution) : "";
+      const resetQuality = res.capture.video_quality || "high";
+      const resetBitrate = res.capture.custom_bitrate_mbps ?? 45;
+      const resetAudioBitrate = res.capture.audio_bitrate_kbps ?? 192;
+      const resetFraming = res.capture.capture_framing || "original";
+      setSelectedEncoder(resetEncoder);
       setFps(res.capture.fps);
-      setResolution(res.capture.resolution ? String(res.capture.resolution) : "");
+      setResolution(resetRes);
       setBufferSeconds(res.capture.buffer_seconds);
       setAudioTracks(res.capture.audio_tracks);
       setOutputDevice("");
       setMicDevice("");
       setGpuIndex("");
       setMonitorIndex("");
-      setVideoQuality(res.capture.video_quality || "high");
-      setCustomBitrateMbps(res.capture.custom_bitrate_mbps ?? 45);
-      setAudioBitrateKbps(res.capture.audio_bitrate_kbps ?? 192);
-      setCaptureFraming(res.capture.capture_framing || "original");
+      setVideoQuality(resetQuality);
+      setCustomBitrateMbps(resetBitrate);
+      setAudioBitrateKbps(resetAudioBitrate);
+      setCaptureFraming(resetFraming);
+      setAppliedCapture({
+        encoder: resetEncoder,
+        fps: res.capture.fps,
+        resolution: resetRes,
+        bufferSeconds: res.capture.buffer_seconds,
+        audioTracks: res.capture.audio_tracks,
+        outputDevice: "",
+        micDevice: "",
+        gpuIndex: "",
+        monitorIndex: "",
+        videoQuality: resetQuality,
+        customBitrateMbps: resetBitrate,
+        audioBitrateKbps: resetAudioBitrate,
+        captureFraming: resetFraming,
+      });
       setSidebarCollapsed(false);
       localStorage.removeItem("moment_sidebar_collapsed");
       setTheme("default");
@@ -2881,6 +2996,10 @@ export function App() {
             onShowSetup={() => setEnteredApp(false)}
             onRestartRecorder={handleRestartRecorder}
             onResetSettings={handleResetSettings}
+            hasUnsavedCaptureChanges={hasUnsavedCaptureChanges}
+            savingCaptureChanges={savingCapture}
+            onSaveCaptureChanges={handleSaveCaptureSettings}
+            onCancelCaptureChanges={handleCancelCaptureSettings}
           />
           </div>
         )}

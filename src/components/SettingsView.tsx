@@ -162,6 +162,10 @@ interface SettingsViewProps {
   onShowSetup: () => void;
   onRestartRecorder: () => Promise<void>;
   onResetSettings: () => Promise<void>;
+  hasUnsavedCaptureChanges: boolean;
+  savingCaptureChanges: boolean;
+  onSaveCaptureChanges: () => Promise<void>;
+  onCancelCaptureChanges: () => void;
 }
 
 const THEME_OPTIONS = [
@@ -320,6 +324,10 @@ export const SettingsView = memo(function SettingsView({
   onShowSetup,
   onRestartRecorder,
   onResetSettings,
+  hasUnsavedCaptureChanges,
+  savingCaptureChanges,
+  onSaveCaptureChanges,
+  onCancelCaptureChanges,
 }: SettingsViewProps) {
   const [audioApps, setAudioApps] = useState<AudioAppInfo[]>([]);
   const [hwDevices, setHwDevices] = useState<HardwareDevicesInfo>({
@@ -2566,6 +2574,33 @@ export const SettingsView = memo(function SettingsView({
           </div>
         </div>
       </section>
+
+      {hasUnsavedCaptureChanges && (
+        <div className="unsaved-settings-bar" role="region" aria-label="Unsaved capture settings">
+          <div className="unsaved-settings-text">
+            <strong>Unsaved capture changes</strong>
+            <span>Save to apply your new video &amp; audio settings and restart the recorder.</span>
+          </div>
+          <div className="unsaved-settings-actions">
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              disabled={savingCaptureChanges}
+              onClick={onCancelCaptureChanges}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn btn-accent btn-sm"
+              disabled={savingCaptureChanges}
+              onClick={onSaveCaptureChanges}
+            >
+              <Check size={13} /> {savingCaptureChanges ? "Saving..." : "Save Changes"}
+            </button>
+          </div>
+        </div>
+      )}
 
       {tokenMenuState && (
         <div
