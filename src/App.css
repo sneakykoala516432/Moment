@@ -5329,155 +5329,14 @@ body.tray-menu-mode #root {
   font-variant-numeric: tabular-nums;
 }
 
-/* Sidebar Donate Button & Support Modal */
-.nav-item-donate {
-  color: #fb7185;
+/* Sidebar GitHub Star Button */
+.nav-item-star {
+  color: #fbbf24;
 }
 
-.nav-item-donate:hover {
-  background: rgba(244, 63, 94, 0.1);
-  color: #fda4af;
-}
-
-.donate-heart-icon {
-  color: #fb7185;
-}
-
-.donate-modal-card {
-  width: 520px;
-  max-width: 92vw;
-}
-
-.donate-modal-body {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-}
-
-.donate-intro {
-  margin: 0;
-  font-size: 13px;
-  line-height: 1.5;
-  color: var(--text-secondary);
-}
-
-.donate-section {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.donate-section-title {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 11.5px;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: var(--muted);
-}
-
-.donate-links-grid {
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-}
-
-.donate-link-card {
-  width: 100%;
-  text-align: left;
-  padding: 11px 13px;
-  border-radius: 10px;
-  border: 1px solid var(--border);
-  background: var(--surface-2);
-  color: var(--text);
-  cursor: pointer;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  transition: border-color 0.14s ease, background 0.14s ease;
-}
-
-.donate-link-card:hover {
-  border-color: var(--border-strong);
-  background: rgba(255, 255, 255, 0.06);
-}
-
-.donate-link-top {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 13.5px;
-}
-
-.donate-link-ext {
-  margin-left: auto;
-  color: var(--muted);
-}
-
-.donate-link-sub {
-  font-size: 12px;
-  color: var(--muted);
-}
-
-.donate-crypto-list {
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-}
-
-.donate-crypto-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 9px 12px;
-  border-radius: 10px;
-  border: 1px solid var(--border);
-  background: var(--surface-2);
-}
-
-.donate-crypto-badge {
-  min-width: 42px;
-  text-align: center;
-  padding: 4px 6px;
-  border-radius: 7px;
-  border: 1px solid var(--border);
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.03em;
-  flex-shrink: 0;
-}
-
-.donate-crypto-info {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.donate-crypto-name {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  font-size: 12.5px;
-}
-
-.donate-crypto-name span {
-  font-size: 11px;
-  color: var(--muted);
-}
-
-.donate-crypto-addr {
-  display: block;
-  font-size: 11px;
-  color: var(--text-secondary);
-  background: transparent;
-  padding: 0;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+.nav-item-star:hover {
+  background: rgba(251, 191, 36, 0.1);
+  color: #fde68a;
 }
 
 .aspect-picker-option {
@@ -5807,8 +5666,7 @@ body.tray-menu-mode #root {
   /* Large surfaces & modals */
   .modal-card,
   .setup-card,
-  .settings-card,
-  .donate-modal-card {
+  .settings-card {
     border-radius: 20px;
   }
 
@@ -5828,8 +5686,6 @@ body.tray-menu-mode #root {
   .context-menu.tray-context-menu,
   .custom-select-menu,
   .aspect-picker-menu,
-  .donate-link-card,
-  .donate-crypto-row,
   .theme-card,
   .keybind-row {
     border-radius: 14px;
@@ -5857,8 +5713,7 @@ body.tray-menu-mode #root {
   .filter-pill,
   .home-status-pill,
   .live-pill,
-  .warn-pill,
-  .donate-crypto-badge {
+  .warn-pill {
     border-radius: 14px;
   }
 
