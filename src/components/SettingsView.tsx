@@ -8,6 +8,7 @@ import {
   ChevronDown,
   Cpu,
   Download,
+  FolderInput,
   FolderOpen,
   HardDrive,
   Info,
@@ -19,7 +20,6 @@ import {
   ShieldCheck,
   Sliders,
   Trash2,
-  Upload,
   Volume2,
 } from "lucide-react";
 import type {
@@ -29,6 +29,7 @@ import type {
   EnvironmentReport,
   HardwareDevicesInfo,
   NotificationFilters,
+  PendingMigrations,
 } from "../types";
 import { CustomSelect, type SelectOption } from "./CustomSelect";
 import { useAnimatedMenu } from "../hooks/useAnimatedMenu";
@@ -79,6 +80,13 @@ interface SettingsViewProps {
     screenshotsEnabled: boolean,
     screenshotsMaxMb: number
   ) => void;
+  organizeClipsByGame: boolean;
+  onChangeOrganizeClipsByGame: (enabled: boolean) => void;
+  pendingMigrations: PendingMigrations;
+  migratingClips: boolean;
+  migratingScreenshots: boolean;
+  onMigrateClips: () => Promise<void>;
+  onMigrateScreenshots: () => Promise<void>;
   onContinue: () => void;
   isRecording: boolean;
   selectedEncoder: string;
@@ -162,8 +170,6 @@ interface SettingsViewProps {
   onChangeUiZoom: (zoom: number) => void;
   onShowSetup: () => void;
   onRestartRecorder: () => Promise<void>;
-  onExportSettings: () => Promise<void>;
-  onImportSettings: () => Promise<void>;
   onResetSettings: () => Promise<void>;
   hasUnsavedCaptureChanges: boolean;
   savingCaptureChanges: boolean;
@@ -253,6 +259,13 @@ export const SettingsView = memo(function SettingsView({
   storageSenseScreenshotsMaxMb,
   storageSenseScreenshotsUsedBytes,
   onChangeStorageSense,
+  organizeClipsByGame,
+  onChangeOrganizeClipsByGame,
+  pendingMigrations,
+  migratingClips,
+  migratingScreenshots,
+  onMigrateClips,
+  onMigrateScreenshots,
   onContinue,
   isRecording,
   selectedEncoder,
@@ -326,8 +339,6 @@ export const SettingsView = memo(function SettingsView({
   onChangeUiZoom,
   onShowSetup,
   onRestartRecorder,
-  onExportSettings,
-  onImportSettings,
   onResetSettings,
   hasUnsavedCaptureChanges,
   savingCaptureChanges,
@@ -351,8 +362,6 @@ export const SettingsView = memo(function SettingsView({
   const [keybindError, setKeybindError] = useState<string | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
   const [resetting, setResetting] = useState(false);
-  const [exportingSettings, setExportingSettings] = useState(false);
-  const [importingSettings, setImportingSettings] = useState(false);
   const [confirmUninstall, setConfirmUninstall] = useState(false);
   const [uninstalling, setUninstalling] = useState(false);
   const [uninstallError, setUninstallError] = useState<string | null>(null);
@@ -1278,15 +1287,51 @@ export const SettingsView = memo(function SettingsView({
               <div className="keybind-desc storage-path-inline" title={report?.clips_dir ?? ""}>
                 {report?.clips_dir ?? "Loading..."}
               </div>
+              {pendingMigrations.clips && (
+                <div
+                  className="keybind-desc storage-migration-hint"
+                  title={`Previous folder: ${pendingMigrations.clips.source_dir}`}
+                >
+                  {pendingMigrations.clips.file_count}{" "}
+                  {pendingMigrations.clips.file_count === 1 ? "clip" : "clips"}
+                  {pendingMigrations.clips.folder_count > 0
+                    ? ` & ${pendingMigrations.clips.folder_count} ${
+                        pendingMigrations.clips.folder_count === 1 ? "folder" : "folders"
+                      }`
+                    : ""}{" "}
+                  in previous folder
+                </div>
+              )}
             </div>
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
-              disabled={checking || downloading}
-              onClick={onChangeClipsDir}
-            >
-              <FolderOpen size={13} /> Change Folder
-            </button>
+            <div className="storage-row-actions">
+              {pendingMigrations.clips && (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={checking || downloading || migratingClips}
+                  onClick={onMigrateClips}
+                  title={`Move clips & folders from ${pendingMigrations.clips.source_dir}`}
+                >
+                  {migratingClips ? (
+                    <>
+                      <RefreshCw size={13} className="spin" /> Migrating...
+                    </>
+                  ) : (
+                    <>
+                      <FolderInput size={13} /> Migrate Clips
+                    </>
+                  )}
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={checking || downloading || migratingClips}
+                onClick={onChangeClipsDir}
+              >
+                <FolderOpen size={13} /> Change Folder
+              </button>
+            </div>
           </div>
           <div className="keybind-row">
             <div style={{ minWidth: 0 }}>
@@ -1294,14 +1339,62 @@ export const SettingsView = memo(function SettingsView({
               <div className="keybind-desc storage-path-inline" title={screenshotsDir || ""}>
                 {screenshotsDir || (report?.clips_dir ? `${report.clips_dir}\\Screenshots` : "Loading...")}
               </div>
+              {pendingMigrations.screenshots && (
+                <div
+                  className="keybind-desc storage-migration-hint"
+                  title={`Previous folder: ${pendingMigrations.screenshots.source_dir}`}
+                >
+                  {pendingMigrations.screenshots.file_count}{" "}
+                  {pendingMigrations.screenshots.file_count === 1 ? "screenshot" : "screenshots"} in
+                  previous folder
+                </div>
+              )}
+            </div>
+            <div className="storage-row-actions">
+              {pendingMigrations.screenshots && (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={checking || downloading || migratingScreenshots}
+                  onClick={onMigrateScreenshots}
+                  title={`Move screenshots from ${pendingMigrations.screenshots.source_dir}`}
+                >
+                  {migratingScreenshots ? (
+                    <>
+                      <RefreshCw size={13} className="spin" /> Migrating...
+                    </>
+                  ) : (
+                    <>
+                      <FolderInput size={13} /> Migrate Screenshots
+                    </>
+                  )}
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={checking || downloading || migratingScreenshots}
+                onClick={onChangeScreenshotsDir}
+              >
+                <FolderOpen size={13} /> Change Folder
+              </button>
+            </div>
+          </div>
+          <div className="keybind-row">
+            <div>
+              <div className="keybind-name">Separate Games into Folders</div>
+              <div className="keybind-desc">
+                Save clips and recordings into separate system folders named after each detected game
+              </div>
             </div>
             <button
               type="button"
-              className="btn btn-secondary btn-sm"
-              disabled={checking || downloading}
-              onClick={onChangeScreenshotsDir}
+              role="switch"
+              aria-checked={organizeClipsByGame}
+              className={`toggle-switch ${organizeClipsByGame ? "is-on" : ""}`}
+              onClick={() => onChangeOrganizeClipsByGame(!organizeClipsByGame)}
             >
-              <FolderOpen size={13} /> Change Folder
+              <span className="toggle-thumb" />
             </button>
           </div>
           <div className="keybind-row">
@@ -2318,49 +2411,9 @@ export const SettingsView = memo(function SettingsView({
       <section className="settings-card">
         <div className="settings-card-title">
           <RotateCcw size={15} />
-          <span>Setup, Backup &amp; Reset</span>
+          <span>Setup &amp; Reset</span>
         </div>
         <div className="keybinds-list">
-          <div className="keybind-row">
-            <div>
-              <div className="keybind-name">Share &amp; Backup Settings</div>
-              <div className="keybind-desc">
-                Export or import a <code>settings.moment</code> file to share your setup with friends (personal paths &amp; hardware devices are excluded)
-              </div>
-            </div>
-            <div className="sound-controls">
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                disabled={exportingSettings || importingSettings}
-                onClick={async () => {
-                  setExportingSettings(true);
-                  try {
-                    await onExportSettings();
-                  } finally {
-                    setExportingSettings(false);
-                  }
-                }}
-              >
-                <Upload size={13} /> {exportingSettings ? "Exporting..." : "Export"}
-              </button>
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                disabled={exportingSettings || importingSettings}
-                onClick={async () => {
-                  setImportingSettings(true);
-                  try {
-                    await onImportSettings();
-                  } finally {
-                    setImportingSettings(false);
-                  }
-                }}
-              >
-                <Download size={13} /> {importingSettings ? "Importing..." : "Import"}
-              </button>
-            </div>
-          </div>
           <div className="keybind-row">
             <div>
               <div className="keybind-name">Show Setup</div>
