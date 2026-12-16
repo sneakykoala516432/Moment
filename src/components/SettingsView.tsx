@@ -19,6 +19,7 @@ import {
   ShieldCheck,
   Sliders,
   Trash2,
+  Upload,
   Volume2,
 } from "lucide-react";
 import type {
@@ -161,6 +162,8 @@ interface SettingsViewProps {
   onChangeUiZoom: (zoom: number) => void;
   onShowSetup: () => void;
   onRestartRecorder: () => Promise<void>;
+  onExportSettings: () => Promise<void>;
+  onImportSettings: () => Promise<void>;
   onResetSettings: () => Promise<void>;
   hasUnsavedCaptureChanges: boolean;
   savingCaptureChanges: boolean;
@@ -323,6 +326,8 @@ export const SettingsView = memo(function SettingsView({
   onChangeUiZoom,
   onShowSetup,
   onRestartRecorder,
+  onExportSettings,
+  onImportSettings,
   onResetSettings,
   hasUnsavedCaptureChanges,
   savingCaptureChanges,
@@ -346,6 +351,8 @@ export const SettingsView = memo(function SettingsView({
   const [keybindError, setKeybindError] = useState<string | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
   const [resetting, setResetting] = useState(false);
+  const [exportingSettings, setExportingSettings] = useState(false);
+  const [importingSettings, setImportingSettings] = useState(false);
   const [confirmUninstall, setConfirmUninstall] = useState(false);
   const [uninstalling, setUninstalling] = useState(false);
   const [uninstallError, setUninstallError] = useState<string | null>(null);
@@ -2311,9 +2318,49 @@ export const SettingsView = memo(function SettingsView({
       <section className="settings-card">
         <div className="settings-card-title">
           <RotateCcw size={15} />
-          <span>Setup &amp; Reset</span>
+          <span>Setup, Backup &amp; Reset</span>
         </div>
         <div className="keybinds-list">
+          <div className="keybind-row">
+            <div>
+              <div className="keybind-name">Share &amp; Backup Settings</div>
+              <div className="keybind-desc">
+                Export or import a <code>settings.moment</code> file to share your setup with friends (personal paths &amp; hardware devices are excluded)
+              </div>
+            </div>
+            <div className="sound-controls">
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={exportingSettings || importingSettings}
+                onClick={async () => {
+                  setExportingSettings(true);
+                  try {
+                    await onExportSettings();
+                  } finally {
+                    setExportingSettings(false);
+                  }
+                }}
+              >
+                <Upload size={13} /> {exportingSettings ? "Exporting..." : "Export"}
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={exportingSettings || importingSettings}
+                onClick={async () => {
+                  setImportingSettings(true);
+                  try {
+                    await onImportSettings();
+                  } finally {
+                    setImportingSettings(false);
+                  }
+                }}
+              >
+                <Download size={13} /> {importingSettings ? "Importing..." : "Import"}
+              </button>
+            </div>
+          </div>
           <div className="keybind-row">
             <div>
               <div className="keybind-name">Show Setup</div>

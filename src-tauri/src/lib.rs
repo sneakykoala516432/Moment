@@ -22,7 +22,7 @@ use recorder::{
     RecorderMode, RecorderState, save_replay_clip_inner, start_recording_inner,
     start_replay_buffer_inner, stop_recording_inner,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, WindowEvent};
@@ -1069,7 +1069,11 @@ fn reset_factory_settings(app: AppHandle) -> Result<FactoryResetResult, String> 
         &cfg.bookmark_shortcut,
     );
 
-    Ok(FactoryResetResult {
+    Ok(build_factory_reset_result(cfg, capture))
+}
+
+fn build_factory_reset_result(cfg: config::AppConfig, capture: CaptureSettings) -> FactoryResetResult {
+    FactoryResetResult {
         clip_shortcut: cfg.clip_shortcut,
         record_shortcut: cfg.record_shortcut,
         screenshot_shortcut: cfg.screenshot_shortcut,
@@ -1100,7 +1104,474 @@ fn reset_factory_settings(app: AppHandle) -> Result<FactoryResetResult, String> 
         storage_sense_screenshots_enabled: cfg.storage_sense_screenshots_enabled,
         storage_sense_screenshots_max_mb: cfg.storage_sense_screenshots_max_mb,
         capture,
-    })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SharedAppearanceSettings {
+    #[serde(default)]
+    theme: Option<String>,
+    #[serde(default)]
+    reduced_motion: Option<bool>,
+    #[serde(default)]
+    sidebar_collapsed: Option<bool>,
+    #[serde(default)]
+    ui_zoom: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SharedCaptureSettings {
+    #[serde(default)]
+    encoder: Option<String>,
+    #[serde(default)]
+    fps: Option<u32>,
+    #[serde(default)]
+    resolution: Option<Option<u32>>,
+    #[serde(default)]
+    buffer_seconds: Option<u32>,
+    #[serde(default)]
+    audio_tracks: Option<Vec<recorder::AudioTrackInput>>,
+    #[serde(default)]
+    video_quality: Option<String>,
+    #[serde(default)]
+    custom_bitrate_mbps: Option<u32>,
+    #[serde(default)]
+    audio_bitrate_kbps: Option<u32>,
+    #[serde(default)]
+    capture_framing: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SharedAppSettings {
+    #[serde(default)]
+    clip_shortcut: Option<String>,
+    #[serde(default)]
+    record_shortcut: Option<String>,
+    #[serde(default)]
+    screenshot_shortcut: Option<String>,
+    #[serde(default)]
+    color_picker_shortcut: Option<String>,
+    #[serde(default)]
+    bookmark_shortcut: Option<String>,
+    #[serde(default)]
+    color_copy_format: Option<String>,
+    #[serde(default)]
+    notifications_enabled: Option<bool>,
+    #[serde(default)]
+    notification_duration_ms: Option<u32>,
+    #[serde(default)]
+    notification_filters: Option<NotificationFilters>,
+    #[serde(default)]
+    minimize_to_tray_on_exit: Option<bool>,
+    #[serde(default)]
+    clip_sound: Option<String>,
+    #[serde(default)]
+    clip_sound_enabled: Option<bool>,
+    #[serde(default)]
+    screenshot_copy_to_clipboard: Option<bool>,
+    #[serde(default)]
+    screenshot_save_to_storage: Option<bool>,
+    #[serde(default)]
+    screenshot_show_preview: Option<bool>,
+    #[serde(default)]
+    screenshot_quality: Option<String>,
+    #[serde(default)]
+    screenshot_highlight_style: Option<String>,
+    #[serde(default)]
+    clip_name_format: Option<String>,
+    #[serde(default)]
+    recording_name_format: Option<String>,
+    #[serde(default)]
+    screenshot_name_format: Option<String>,
+    #[serde(default)]
+    storage_sense_clips_enabled: Option<bool>,
+    #[serde(default)]
+    storage_sense_clips_max_gb: Option<u32>,
+    #[serde(default)]
+    storage_sense_screenshots_enabled: Option<bool>,
+    #[serde(default)]
+    storage_sense_screenshots_max_mb: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MomentSettingsBundle {
+    format: String,
+    version: u32,
+    #[serde(default)]
+    app_version: String,
+    #[serde(default)]
+    exported_at: String,
+    #[serde(default)]
+    capture: Option<SharedCaptureSettings>,
+    #[serde(default)]
+    app: Option<SharedAppSettings>,
+    #[serde(default)]
+    appearance: Option<SharedAppearanceSettings>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ImportSettingsResult {
+    settings: FactoryResetResult,
+    appearance: Option<SharedAppearanceSettings>,
+    status: recorder::RecorderStatus,
+    restarted: bool,
+    deferred_for_recording: bool,
+    file_name: String,
+}
+
+#[tauri::command]
+async fn export_settings_file(
+    appearance: SharedAppearanceSettings,
+) -> Result<Option<String>, String> {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = appearance;
+        return Err("Settings export dialog is currently only implemented on Windows.".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        tauri::async_runtime::spawn_blocking(move || -> Result<Option<String>, String> {
+            use std::os::windows::process::CommandExt;
+            use std::process::Command;
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+            let ps = r#"
+Add-Type -AssemblyName System.Windows.Forms
+$dlg = New-Object System.Windows.Forms.SaveFileDialog
+$dlg.Title = 'Export Moment Settings'
+$dlg.FileName = 'settings.moment'
+$dlg.DefaultExt = 'moment'
+$dlg.Filter = 'Moment Settings (*.moment)|*.moment|Config Files (*.conf)|*.conf|All Files (*.*)|*.*'
+if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+    Write-Output $dlg.FileName
+}
+"#;
+            let out = Command::new("powershell")
+                .args(["-NoProfile", "-STA", "-Command", ps])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| format!("Failed to open save dialog: {e}"))?;
+
+            if !out.status.success() {
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            }
+            let selected = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if selected.is_empty() {
+                return Ok(None);
+            }
+
+            let cfg = load_config();
+            let cap = load_capture_settings();
+            // Never leak custom local sound file paths to another user.
+            let safe_sound = if cfg.clip_sound == "custom" {
+                "chime".to_string()
+            } else {
+                cfg.clip_sound.clone()
+            };
+
+            let bundle = MomentSettingsBundle {
+                format: "moment-settings".to_string(),
+                version: 1,
+                app_version: env!("CARGO_PKG_VERSION").to_string(),
+                exported_at: chrono::Local::now().to_rfc3339(),
+                capture: Some(SharedCaptureSettings {
+                    encoder: cap.encoder,
+                    fps: Some(cap.fps),
+                    resolution: Some(cap.resolution),
+                    buffer_seconds: Some(cap.buffer_seconds),
+                    audio_tracks: Some(cap.audio_tracks),
+                    video_quality: Some(cap.video_quality),
+                    custom_bitrate_mbps: Some(cap.custom_bitrate_mbps),
+                    audio_bitrate_kbps: Some(cap.audio_bitrate_kbps),
+                    capture_framing: Some(cap.capture_framing),
+                }),
+                app: Some(SharedAppSettings {
+                    clip_shortcut: Some(cfg.clip_shortcut),
+                    record_shortcut: Some(cfg.record_shortcut),
+                    screenshot_shortcut: Some(cfg.screenshot_shortcut),
+                    color_picker_shortcut: Some(cfg.color_picker_shortcut),
+                    bookmark_shortcut: Some(cfg.bookmark_shortcut),
+                    color_copy_format: Some(cfg.color_copy_format),
+                    notifications_enabled: Some(cfg.notifications_enabled),
+                    notification_duration_ms: Some(cfg.notification_duration_ms),
+                    notification_filters: Some(cfg.notification_filters),
+                    minimize_to_tray_on_exit: Some(cfg.minimize_to_tray_on_exit),
+                    clip_sound: Some(safe_sound),
+                    clip_sound_enabled: Some(cfg.clip_sound_enabled),
+                    screenshot_copy_to_clipboard: Some(cfg.screenshot_copy_to_clipboard),
+                    screenshot_save_to_storage: Some(cfg.screenshot_save_to_storage),
+                    screenshot_show_preview: Some(cfg.screenshot_show_preview),
+                    screenshot_quality: Some(cfg.screenshot_quality),
+                    screenshot_highlight_style: Some(cfg.screenshot_highlight_style),
+                    clip_name_format: Some(cfg.clip_name_format),
+                    recording_name_format: Some(cfg.recording_name_format),
+                    screenshot_name_format: Some(cfg.screenshot_name_format),
+                    storage_sense_clips_enabled: Some(cfg.storage_sense_clips_enabled),
+                    storage_sense_clips_max_gb: Some(cfg.storage_sense_clips_max_gb),
+                    storage_sense_screenshots_enabled: Some(cfg.storage_sense_screenshots_enabled),
+                    storage_sense_screenshots_max_mb: Some(cfg.storage_sense_screenshots_max_mb),
+                }),
+                appearance: Some(appearance),
+            };
+
+            let json = serde_json::to_string_pretty(&bundle)
+                .map_err(|e| format!("Failed to serialize settings bundle: {e}"))?;
+            std::fs::write(&selected, json)
+                .map_err(|e| format!("Failed to write settings file: {e}"))?;
+            Ok(Some(selected))
+        })
+        .await
+        .map_err(|e| format!("Export settings task failed: {e}"))?
+    }
+}
+
+#[tauri::command]
+async fn import_settings_file(
+    app: AppHandle,
+) -> Result<Option<ImportSettingsResult>, String> {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = app;
+        return Err("Settings import dialog is currently only implemented on Windows.".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        tauri::async_runtime::spawn_blocking(move || -> Result<Option<ImportSettingsResult>, String> {
+            use std::os::windows::process::CommandExt;
+            use std::process::Command;
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            const MAX_SETTINGS_BYTES: u64 = 256 * 1024;
+
+            let ps = r#"
+Add-Type -AssemblyName System.Windows.Forms
+$dlg = New-Object System.Windows.Forms.OpenFileDialog
+$dlg.Title = 'Import Moment Settings'
+$dlg.Filter = 'Moment Settings (*.moment;*.conf)|*.moment;*.conf|All Files (*.*)|*.*'
+if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+    Write-Output $dlg.FileName
+}
+"#;
+            let out = Command::new("powershell")
+                .args(["-NoProfile", "-STA", "-Command", ps])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| format!("Failed to open file dialog: {e}"))?;
+
+            if !out.status.success() {
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            }
+            let selected = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if selected.is_empty() {
+                return Ok(None);
+            }
+
+            let src_path = std::path::Path::new(&selected);
+            let meta = std::fs::metadata(src_path)
+                .map_err(|e| format!("Failed to read settings file: {e}"))?;
+            if meta.len() == 0 || meta.len() > MAX_SETTINGS_BYTES {
+                return Err("Selected settings file is empty or too large.".into());
+            }
+            let raw = std::fs::read_to_string(src_path)
+                .map_err(|e| format!("Failed to read settings file: {e}"))?;
+            let bundle: MomentSettingsBundle = serde_json::from_str(&raw)
+                .map_err(|_| "This file is not a valid Moment settings (.moment / .conf) file.".to_string())?;
+            if bundle.format != "moment-settings" {
+                return Err("Unsupported settings file format.".into());
+            }
+
+            // Merge shareable app settings while preserving local paths, hardware devices,
+            // startup registry state, and telemetry choice.
+            let mut cfg = load_config();
+            let prev_shortcuts = (
+                cfg.clip_shortcut.clone(),
+                cfg.record_shortcut.clone(),
+                cfg.screenshot_shortcut.clone(),
+                cfg.color_picker_shortcut.clone(),
+                cfg.bookmark_shortcut.clone(),
+            );
+
+            if let Some(a) = bundle.app {
+                let sanitize_shortcut = |opt: Option<String>, fallback: &str| -> String {
+                    opt.map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty() && Shortcut::from_str(s).is_ok())
+                        .unwrap_or_else(|| fallback.to_string())
+                };
+                cfg.clip_shortcut = sanitize_shortcut(a.clip_shortcut, &cfg.clip_shortcut);
+                cfg.record_shortcut = sanitize_shortcut(a.record_shortcut, &cfg.record_shortcut);
+                cfg.screenshot_shortcut =
+                    sanitize_shortcut(a.screenshot_shortcut, &cfg.screenshot_shortcut);
+                cfg.color_picker_shortcut =
+                    sanitize_shortcut(a.color_picker_shortcut, &cfg.color_picker_shortcut);
+                cfg.bookmark_shortcut =
+                    sanitize_shortcut(a.bookmark_shortcut, &cfg.bookmark_shortcut);
+
+                if let Some(fmt) = a.color_copy_format {
+                    if matches!(fmt.as_str(), "hex" | "rgb" | "hsl") {
+                        cfg.color_copy_format = fmt;
+                    }
+                }
+                if let Some(v) = a.notifications_enabled {
+                    cfg.notifications_enabled = v;
+                }
+                if let Some(ms) = a.notification_duration_ms {
+                    cfg.notification_duration_ms = ms.clamp(1000, 15000);
+                }
+                if let Some(f) = a.notification_filters {
+                    cfg.notification_filters = f;
+                }
+                if let Some(v) = a.minimize_to_tray_on_exit {
+                    cfg.minimize_to_tray_on_exit = v;
+                }
+                if let Some(s) = a.clip_sound {
+                    if !s.trim().is_empty() && s != "custom" {
+                        cfg.clip_sound = s.trim().to_string();
+                    }
+                }
+                if let Some(v) = a.clip_sound_enabled {
+                    cfg.clip_sound_enabled = v;
+                }
+                if let Some(v) = a.screenshot_copy_to_clipboard {
+                    cfg.screenshot_copy_to_clipboard = v;
+                }
+                if let Some(v) = a.screenshot_save_to_storage {
+                    cfg.screenshot_save_to_storage = v;
+                }
+                if let Some(v) = a.screenshot_show_preview {
+                    cfg.screenshot_show_preview = v;
+                }
+                if let Some(q) = a.screenshot_quality {
+                    if matches!(q.as_str(), "png" | "jpg_high" | "jpg_medium") {
+                        cfg.screenshot_quality = q;
+                    }
+                }
+                if let Some(st) = a.screenshot_highlight_style {
+                    if !st.trim().is_empty() {
+                        cfg.screenshot_highlight_style = st.trim().to_string();
+                    }
+                }
+                if let Some(f) = a.clip_name_format {
+                    if !f.trim().is_empty() {
+                        cfg.clip_name_format = f.trim().chars().take(120).collect();
+                    }
+                }
+                if let Some(f) = a.recording_name_format {
+                    if !f.trim().is_empty() {
+                        cfg.recording_name_format = f.trim().chars().take(120).collect();
+                    }
+                }
+                if let Some(f) = a.screenshot_name_format {
+                    if !f.trim().is_empty() {
+                        cfg.screenshot_name_format = f.trim().chars().take(120).collect();
+                    }
+                }
+                if let Some(v) = a.storage_sense_clips_enabled {
+                    cfg.storage_sense_clips_enabled = v;
+                }
+                if let Some(gb) = a.storage_sense_clips_max_gb {
+                    cfg.storage_sense_clips_max_gb = gb.clamp(1, 250);
+                }
+                if let Some(v) = a.storage_sense_screenshots_enabled {
+                    cfg.storage_sense_screenshots_enabled = v;
+                }
+                if let Some(mb) = a.storage_sense_screenshots_max_mb {
+                    cfg.storage_sense_screenshots_max_mb = mb.clamp(100, 10000);
+                }
+            }
+
+            // Re-register imported shortcuts; revert shortcuts cleanly if OS rejects a conflict.
+            if register_shortcuts(
+                &app,
+                &cfg.clip_shortcut,
+                &cfg.record_shortcut,
+                &cfg.screenshot_shortcut,
+                &cfg.color_picker_shortcut,
+                &cfg.bookmark_shortcut,
+            )
+            .is_err()
+            {
+                cfg.clip_shortcut = prev_shortcuts.0;
+                cfg.record_shortcut = prev_shortcuts.1;
+                cfg.screenshot_shortcut = prev_shortcuts.2;
+                cfg.color_picker_shortcut = prev_shortcuts.3;
+                cfg.bookmark_shortcut = prev_shortcuts.4;
+                let _ = register_shortcuts(
+                    &app,
+                    &cfg.clip_shortcut,
+                    &cfg.record_shortcut,
+                    &cfg.screenshot_shortcut,
+                    &cfg.color_picker_shortcut,
+                    &cfg.bookmark_shortcut,
+                );
+            }
+            save_config(&cfg)?;
+
+            // Merge shareable capture settings while keeping local GPU/monitor/mic/output devices.
+            let mut cap = load_capture_settings();
+            if let Some(c) = bundle.capture {
+                if let Some(enc) = c.encoder {
+                    if !enc.trim().is_empty() {
+                        cap.encoder = Some(enc.trim().to_string());
+                    }
+                }
+                if let Some(fps) = c.fps {
+                    cap.fps = fps.clamp(15, 240);
+                }
+                if let Some(res) = c.resolution {
+                    cap.resolution = res.map(|r| r.clamp(360, 2160));
+                }
+                if let Some(buf) = c.buffer_seconds {
+                    cap.buffer_seconds = buf.clamp(10, 300);
+                }
+                if let Some(tracks) = c.audio_tracks {
+                    if !tracks.is_empty() {
+                        cap.audio_tracks = tracks.into_iter().take(6).collect();
+                    }
+                }
+                if let Some(q) = c.video_quality {
+                    if matches!(q.as_str(), "low" | "medium" | "high" | "ultra" | "custom") {
+                        cap.video_quality = q;
+                    }
+                }
+                if let Some(mbps) = c.custom_bitrate_mbps {
+                    cap.custom_bitrate_mbps = mbps.clamp(5, 150);
+                }
+                if let Some(kbps) = c.audio_bitrate_kbps {
+                    cap.audio_bitrate_kbps = kbps.clamp(64, 320);
+                }
+                if let Some(framing) = c.capture_framing {
+                    if !framing.trim().is_empty() {
+                        cap.capture_framing = framing.trim().to_string();
+                    }
+                }
+            }
+
+            let state = app.state::<RecorderState>();
+            let (status, restarted, deferred_for_recording) =
+                recorder::apply_capture_settings_inner(&state, &cap)?;
+            let _ = app.emit("recorder-status-changed", status.clone());
+
+            let file_name = src_path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "settings.moment".to_string());
+
+            Ok(Some(ImportSettingsResult {
+                settings: build_factory_reset_result(cfg, cap),
+                appearance: bundle.appearance.map(|ap| SharedAppearanceSettings {
+                    theme: ap.theme.filter(|t| !t.trim().is_empty()),
+                    reduced_motion: ap.reduced_motion,
+                    sidebar_collapsed: ap.sidebar_collapsed,
+                    ui_zoom: ap.ui_zoom.map(|z| z.clamp(0.6, 1.75)),
+                }),
+                status,
+                restarted,
+                deferred_for_recording,
+                file_name,
+            }))
+        })
+        .await
+        .map_err(|e| format!("Import settings task failed: {e}"))?
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2928,6 +3399,8 @@ pub fn run() {
             save_capture_settings,
             list_hardware_devices,
             reset_factory_settings,
+            export_settings_file,
+            import_settings_file,
             get_telemetry_enabled,
             set_telemetry_enabled,
             get_auto_check_updates,

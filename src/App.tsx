@@ -2539,6 +2539,205 @@ export function App() {
     }
   };
 
+  const handleExportSettings = async () => {
+    try {
+      const savedPath = await invoke<string | null>("export_settings_file", {
+        appearance: {
+          theme,
+          reduced_motion: reducedMotion,
+          sidebar_collapsed: sidebarCollapsed,
+          ui_zoom: uiZoom,
+        },
+      });
+      if (savedPath) {
+        const fileName = savedPath.split(/[\\/]/).pop() ?? "settings.moment";
+        pushToast(
+          "Settings exported",
+          `${fileName} saved — ready to share`,
+          "success",
+          3500,
+          "check"
+        );
+      }
+    } catch (err) {
+      pushToast("Export failed", String(err), "error");
+    }
+  };
+
+  const handleImportSettings = async () => {
+    try {
+      const imported = await invoke<{
+        settings: {
+          clip_shortcut: string;
+          record_shortcut: string;
+          screenshot_shortcut: string;
+          color_picker_shortcut: string;
+          bookmark_shortcut: string;
+          color_copy_format: string;
+          notifications_enabled: boolean;
+          notification_duration_ms: number;
+          notification_filters?: NotificationFilters;
+          start_with_windows: boolean;
+          start_minimized: boolean;
+          minimize_to_tray_on_exit: boolean;
+          clip_sound: string;
+          clip_sound_enabled: boolean;
+          custom_sound_path: string | null;
+          screenshot_copy_to_clipboard: boolean;
+          screenshot_save_to_storage: boolean;
+          screenshot_show_preview: boolean;
+          screenshot_quality: string;
+          screenshot_highlight_style: string;
+          clip_name_format: string;
+          recording_name_format: string;
+          screenshot_name_format: string;
+          telemetry_enabled: boolean;
+          auto_check_updates: boolean;
+          storage_sense_clips_enabled: boolean;
+          storage_sense_clips_max_gb: number;
+          storage_sense_screenshots_enabled: boolean;
+          storage_sense_screenshots_max_mb: number;
+          capture: CaptureSettings;
+        };
+        appearance?: {
+          theme?: string | null;
+          reduced_motion?: boolean | null;
+          sidebar_collapsed?: boolean | null;
+          ui_zoom?: number | null;
+        } | null;
+        status: RecorderStatus;
+        restarted: boolean;
+        deferred_for_recording: boolean;
+        file_name: string;
+      } | null>("import_settings_file");
+
+      if (!imported) return;
+      const res = imported.settings;
+      const cap = res.capture;
+
+      const nextEncoder = cap.encoder ?? "h264_mf";
+      const nextFps = cap.fps || 60;
+      const nextRes = cap.resolution ? String(cap.resolution) : "";
+      const nextBuf = cap.buffer_seconds || 30;
+      const nextTracks = cap.audio_tracks;
+      const nextOutDev = cap.output_device ?? "";
+      const nextMicDev = cap.mic_device ?? "";
+      const nextGpu =
+        cap.gpu_index !== null && cap.gpu_index !== undefined ? String(cap.gpu_index) : "";
+      const nextMon =
+        cap.monitor_index !== null && cap.monitor_index !== undefined
+          ? String(cap.monitor_index)
+          : "";
+      const nextQuality = cap.video_quality || "high";
+      const nextBitrate = cap.custom_bitrate_mbps ?? 45;
+      const nextAudioBitrate = cap.audio_bitrate_kbps ?? 192;
+      const nextFraming = cap.capture_framing || "original";
+
+      // Sync applied capture state so the unsaved-changes bar stays closed after import.
+      setAppliedCapture({
+        encoder: nextEncoder,
+        fps: nextFps,
+        resolution: nextRes,
+        bufferSeconds: nextBuf,
+        audioTracks: nextTracks,
+        outputDevice: nextOutDev,
+        micDevice: nextMicDev,
+        gpuIndex: nextGpu,
+        monitorIndex: nextMon,
+        videoQuality: nextQuality,
+        customBitrateMbps: nextBitrate,
+        audioBitrateKbps: nextAudioBitrate,
+        captureFraming: nextFraming,
+      });
+
+      setClipShortcut(res.clip_shortcut);
+      setRecordShortcut(res.record_shortcut);
+      setScreenshotShortcut(res.screenshot_shortcut);
+      setColorPickerShortcut(res.color_picker_shortcut);
+      setBookmarkShortcut(res.bookmark_shortcut || "F8");
+      setColorCopyFormat(res.color_copy_format);
+      setNotificationsEnabled(res.notifications_enabled);
+      setNotificationDurationMs(res.notification_duration_ms);
+      if (res.notification_filters) setNotificationFilters(res.notification_filters);
+      setStartWithWindows(res.start_with_windows);
+      setStartMinimized(res.start_minimized);
+      setMinimizeToTrayOnExit(res.minimize_to_tray_on_exit);
+      setClipSound(res.clip_sound);
+      setClipSoundEnabled(res.clip_sound_enabled);
+      setCustomSoundPath(res.custom_sound_path);
+      setScreenshotCopyToClipboard(res.screenshot_copy_to_clipboard);
+      setScreenshotSaveToStorage(res.screenshot_save_to_storage);
+      setScreenshotShowPreview(Boolean(res.screenshot_show_preview));
+      setScreenshotQuality(res.screenshot_quality || "png");
+      setScreenshotHighlightStyle(res.screenshot_highlight_style || "accent_rounded");
+      setClipNameFormat(res.clip_name_format);
+      setRecordingNameFormat(res.recording_name_format || "Recording_{date}_{time}");
+      setScreenshotNameFormat(res.screenshot_name_format);
+      setTelemetryEnabled(res.telemetry_enabled ?? true);
+      setAutoCheckUpdates(res.auto_check_updates ?? true);
+      setStorageSenseClipsEnabled(Boolean(res.storage_sense_clips_enabled));
+      setStorageSenseClipsMaxGb(res.storage_sense_clips_max_gb ?? 10);
+      setStorageSenseScreenshotsEnabled(Boolean(res.storage_sense_screenshots_enabled));
+      setStorageSenseScreenshotsMaxMb(res.storage_sense_screenshots_max_mb ?? 1000);
+      refreshStorageSense();
+
+      setSelectedEncoder(nextEncoder);
+      setFps(nextFps);
+      setResolution(nextRes);
+      setBufferSeconds(nextBuf);
+      setAudioTracks(nextTracks);
+      setOutputDevice(nextOutDev);
+      setMicDevice(nextMicDev);
+      setGpuIndex(nextGpu);
+      setMonitorIndex(nextMon);
+      setVideoQuality(nextQuality);
+      setCustomBitrateMbps(nextBitrate);
+      setAudioBitrateKbps(nextAudioBitrate);
+      setCaptureFraming(nextFraming);
+
+      if (imported.appearance) {
+        if (typeof imported.appearance.theme === "string" && imported.appearance.theme) {
+          if (imported.appearance.theme === "wallpaper") {
+            refreshWallpaperTheme();
+          }
+          setTheme(imported.appearance.theme);
+        }
+        if (typeof imported.appearance.reduced_motion === "boolean") {
+          setReducedMotion(imported.appearance.reduced_motion);
+        }
+        if (typeof imported.appearance.sidebar_collapsed === "boolean") {
+          setSidebarCollapsed(imported.appearance.sidebar_collapsed);
+          localStorage.setItem(
+            "moment_sidebar_collapsed",
+            imported.appearance.sidebar_collapsed ? "1" : "0"
+          );
+        }
+        if (
+          typeof imported.appearance.ui_zoom === "number" &&
+          Number.isFinite(imported.appearance.ui_zoom)
+        ) {
+          applyZoom(imported.appearance.ui_zoom);
+        }
+      }
+
+      setStatus(imported.status);
+      setActionError(null);
+      pushToast(
+        "Settings imported",
+        imported.restarted
+          ? `Applied ${imported.file_name} and restarted the recorder.`
+          : imported.deferred_for_recording
+            ? `Applied ${imported.file_name} — video/audio changes will apply after recording stops.`
+            : `Applied settings from ${imported.file_name}.`,
+        "success",
+        4000,
+        "check"
+      );
+    } catch (err) {
+      pushToast("Import failed", String(err), "error");
+    }
+  };
+
   const handleUpdateKeybinds = async (
     nextClip: string,
     nextRecord: string,
@@ -2995,6 +3194,8 @@ export function App() {
             onChangeUiZoom={applyZoom}
             onShowSetup={() => setEnteredApp(false)}
             onRestartRecorder={handleRestartRecorder}
+            onExportSettings={handleExportSettings}
+            onImportSettings={handleImportSettings}
             onResetSettings={handleResetSettings}
             hasUnsavedCaptureChanges={hasUnsavedCaptureChanges}
             savingCaptureChanges={savingCapture}
