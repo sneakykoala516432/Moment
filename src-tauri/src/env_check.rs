@@ -613,6 +613,46 @@ if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{
         }
 
         let mut updated_cfg = load_config();
+        let old_dir = updated_cfg
+            .clips_dir
+            .as_ref()
+            .map(PathBuf::from)
+            .unwrap_or_else(default_clips_dir);
+        let new_dir = PathBuf::from(&selected);
+
+        if !crate::clips::same_dir_path(&old_dir, &new_dir) {
+            if crate::clips::has_migratable_clips(&old_dir, &new_dir) {
+                updated_cfg.previous_clips_dir = Some(old_dir.to_string_lossy().to_string());
+            } else if updated_cfg
+                .previous_clips_dir
+                .as_ref()
+                .is_some_and(|prev| crate::clips::same_dir_path(Path::new(prev), &new_dir))
+            {
+                updated_cfg.previous_clips_dir = None;
+            }
+
+            // If screenshots use the default `<clips_dir>/Screenshots` path, track migration for them too.
+            if updated_cfg
+                .screenshots_dir
+                .as_ref()
+                .map(|s| s.trim().is_empty())
+                .unwrap_or(true)
+            {
+                let old_shots = old_dir.join("Screenshots");
+                let new_shots = new_dir.join("Screenshots");
+                if crate::clips::has_migratable_screenshots(&old_shots, &new_shots) {
+                    updated_cfg.previous_screenshots_dir =
+                        Some(old_shots.to_string_lossy().to_string());
+                } else if updated_cfg
+                    .previous_screenshots_dir
+                    .as_ref()
+                    .is_some_and(|prev| crate::clips::same_dir_path(Path::new(prev), &new_shots))
+                {
+                    updated_cfg.previous_screenshots_dir = None;
+                }
+            }
+        }
+
         updated_cfg.clips_dir = Some(selected);
         save_config(&updated_cfg)?;
         crate::sync_asset_protocol_scope(&app);

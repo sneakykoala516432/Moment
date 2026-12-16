@@ -22,6 +22,8 @@ pub struct ClipItem {
     pub created_at: String,
     pub duration_seconds: Option<f64>,
     pub thumbnail_path: Option<String>,
+    pub game_name: Option<String>,
+    pub game_icon_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -121,18 +123,35 @@ fn validate_media_path(path: &str) -> Result<PathBuf, String> {
     Ok(canon_target)
 }
 
+/// Collect the root clips directory plus all immediate non-hidden, non-symlink
+/// subdirectories (such as `Edits`, `Clips`, and per-game folders like `Valorant`).
+fn collect_clip_search_dirs(clips_root: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![clips_root.to_path_buf()];
+    if let Ok(entries) = fs::read_dir(clips_root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.file_type().is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') || name.eq_ignore_ascii_case("Screenshots") {
+                continue;
+            }
+            dirs.push(path);
+        }
+    }
+    dirs
+}
+
 /// Background startup maintenance: removes orphaned thumbnails, orphaned audio track caches,
 /// and any stale temporary snip/edit/screenshot BMP files left behind after a crash.
 pub fn cleanup_orphan_caches() {
     let clips_root = resolve_clips_dir();
     let mut existing_names = std::collections::HashSet::<String>::new();
-    let mut scan_dirs = vec![clips_root.clone()];
-    for sub in ["Edits", "Clips"] {
-        let sub_dir = clips_root.join(sub);
-        if sub_dir.is_dir() {
-            scan_dirs.push(sub_dir);
-        }
-    }
+    let scan_dirs = collect_clip_search_dirs(&clips_root);
     for d in &scan_dirs {
         if let Ok(entries) = fs::read_dir(d) {
             for entry in entries.flatten() {
@@ -302,19 +321,43 @@ fn cached_thumbnail_only(file: &Path) -> Option<String> {
 }
 
 #[tauri::command]
-pub fn list_clips() -> Vec<ClipItem> {
+pub async fn list_clips() -> Vec<ClipItem> {
+    tauri::async_runtime::spawn_blocking(list_clips_sync)
+        .await
+        .unwrap_or_default()
+}
+
+fn list_clips_sync() -> Vec<ClipItem> {
     let dir = resolve_clips_dir();
 
-    let mut search_dirs = vec![dir.clone()];
-    for sub in ["Edits", "Clips"] {
-        let sub_dir = dir.join(sub);
-        if sub_dir.is_dir() {
-            search_dirs.push(sub_dir);
-        }
-    }
+    // Opportunistically cache `.exe` icons for any currently running known games
+    // so existing and new clips display their logo immediately.
+    crate::desktop_audio::cache_running_game_icons();
+
+    let lib_meta = crate::library::get_library_meta();
+    let clip_games_map: std::collections::HashMap<String, String> = lib_meta
+        .clip_games
+        .into_iter()
+        .map(|(k, v)| {
+            (
+                k.trim().trim_start_matches(r"\\?\").to_ascii_lowercase(),
+                v,
+            )
+        })
+        .collect();
+
+    let search_dirs = collect_clip_search_dirs(&dir);
 
     let mut items: Vec<(std::time::SystemTime, ClipItem)> = Vec::new();
     for scan_dir in search_dirs {
+        let folder_game_fallback = if scan_dir != dir {
+            scan_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(crate::desktop_audio::detect_game_from_filename)
+        } else {
+            None
+        };
         let Ok(entries) = fs::read_dir(&scan_dir) else {
             continue;
         };
@@ -340,16 +383,31 @@ pub fn list_clips() -> Vec<ClipItem> {
             let modified = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
             let dt: DateTime<Local> = modified.into();
             let thumbnail_path = cached_thumbnail_only(&path);
+            let path_str = path.to_string_lossy().to_string();
+            let norm_path = path_str
+                .trim()
+                .trim_start_matches(r"\\?\")
+                .to_ascii_lowercase();
+            let game_name = clip_games_map
+                .get(&norm_path)
+                .cloned()
+                .or_else(|| crate::desktop_audio::detect_game_from_filename(&file_name))
+                .or_else(|| folder_game_fallback.clone());
+            let game_icon_path = game_name
+                .as_deref()
+                .and_then(crate::desktop_audio::cached_game_icon_path);
 
             items.push((
                 modified,
                 ClipItem {
                     name: file_name,
-                    path: path.to_string_lossy().to_string(),
+                    path: path_str,
                     size_bytes: meta.len(),
                     created_at: dt.format("%b %d, %Y %H:%M").to_string(),
                     duration_seconds: None,
                     thumbnail_path,
+                    game_name,
+                    game_icon_path,
                 },
             ));
         }
@@ -1986,8 +2044,14 @@ fn trim_clip_sync(
         return Err(msg);
     }
 
-    // Preserve & shift bookmarks that fall inside the trimmed range.
+    // Preserve & shift bookmarks that fall inside the trimmed range, and preserve detected game tag.
     let orig_bms = crate::library::get_clip_bookmarks(&canon_target.to_string_lossy());
+    let orig_game = crate::library::get_clip_game(&canon_target.to_string_lossy()).or_else(|| {
+        canon_target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(crate::desktop_audio::detect_game_from_filename)
+    });
     let shifted_bms: Vec<f64> = orig_bms
         .into_iter()
         .filter(|&t| t >= start_seconds && t <= end_seconds)
@@ -2016,6 +2080,9 @@ fn trim_clip_sync(
         let _ = crate::library::set_clip_bookmarks_inner(&final_path.to_string_lossy(), shifted_bms);
     } else if !shifted_bms.is_empty() {
         let _ = crate::library::set_clip_bookmarks_inner(&final_path.to_string_lossy(), shifted_bms);
+    }
+    if let Some(game) = orig_game {
+        let _ = crate::library::set_clip_game_inner(&final_path.to_string_lossy(), &game);
     }
 
     Ok(final_path.to_string_lossy().to_string())
@@ -2271,6 +2338,16 @@ pub async fn export_clip_for_discord(
         }
 
         let size_bytes = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+        if let Some(game) = crate::library::get_clip_game(&canon_target.to_string_lossy()).or_else(
+            || {
+                canon_target
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(crate::desktop_audio::detect_game_from_filename)
+            },
+        ) {
+            let _ = crate::library::set_clip_game_inner(&out_path.to_string_lossy(), &game);
+        }
         let copied = if copy_to_clipboard.unwrap_or(true) {
             copy_file_to_clipboard_sync(&out_path).is_ok()
         } else {
@@ -2388,6 +2465,16 @@ pub async fn export_clip_as_gif(
         }
 
         let size_bytes = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+        if let Some(game) = crate::library::get_clip_game(&canon_target.to_string_lossy()).or_else(
+            || {
+                canon_target
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(crate::desktop_audio::detect_game_from_filename)
+            },
+        ) {
+            let _ = crate::library::set_clip_game_inner(&out_path.to_string_lossy(), &game);
+        }
         let copied = if copy_to_clipboard.unwrap_or(true) {
             copy_file_to_clipboard_sync(&out_path).is_ok()
         } else {
@@ -2402,4 +2489,615 @@ pub async fn export_clip_as_gif(
     })
     .await
     .map_err(|e| format!("GIF export task failed: {e}"))?
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PendingMigrationInfo {
+    pub source_dir: String,
+    pub target_dir: String,
+    pub file_count: usize,
+    pub folder_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PendingMigrations {
+    pub clips: Option<PendingMigrationInfo>,
+    pub screenshots: Option<PendingMigrationInfo>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MigrationResult {
+    pub moved_files: usize,
+    pub moved_folders: usize,
+    pub failed_files: usize,
+    pub source_dir: String,
+    pub target_dir: String,
+    pub error_sample: Option<String>,
+}
+
+const CLIP_MIGRATION_EXTS: &[&str] = &["mp4", "mkv", "mov", "webm"];
+const SCREENSHOT_MIGRATION_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp"];
+
+fn normalize_dir_key(p: &Path) -> String {
+    let raw = fs::canonicalize(p)
+        .unwrap_or_else(|_| p.to_path_buf())
+        .to_string_lossy()
+        .to_string();
+    raw.trim()
+        .trim_start_matches(r"\\?\")
+        .trim_end_matches(|c| c == '\\' || c == '/')
+        .to_ascii_lowercase()
+}
+
+pub fn same_dir_path(a: &Path, b: &Path) -> bool {
+    normalize_dir_key(a) == normalize_dir_key(b)
+}
+
+fn is_path_inside_or_same(candidate: &Path, target: &Path) -> bool {
+    let cand_key = normalize_dir_key(candidate);
+    let tgt_key = normalize_dir_key(target);
+    if cand_key == tgt_key {
+        return true;
+    }
+    tgt_key.starts_with(&format!("{cand_key}\\")) || tgt_key.starts_with(&format!("{cand_key}/"))
+}
+
+fn has_matching_ext(path: &Path, exts: &[&str]) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if name.starts_with('.') {
+        return false;
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    exts.iter().any(|e| *e == ext)
+}
+
+fn collect_migratable_media(
+    source_dir: &Path,
+    target_dir: &Path,
+    exts: &[&str],
+    skip_screenshots_subdir: bool,
+) -> (Vec<(PathBuf, Option<String>)>, usize) {
+    let mut files: Vec<(PathBuf, Option<String>)> = Vec::new();
+    let mut folder_count = 0usize;
+
+    if !source_dir.is_dir() || same_dir_path(source_dir, target_dir) {
+        return (files, 0);
+    }
+
+    let Ok(root_entries) = fs::read_dir(source_dir) else {
+        return (files, 0);
+    };
+
+    for entry in root_entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_file() {
+            if meta.len() > 0 && has_matching_ext(&path, exts) {
+                files.push((path, None));
+            }
+        } else if ft.is_dir() {
+            let sub_name = entry.file_name().to_string_lossy().to_string();
+            if sub_name.starts_with('.') {
+                continue;
+            }
+            if skip_screenshots_subdir && sub_name.eq_ignore_ascii_case("Screenshots") {
+                continue;
+            }
+            // Never recurse into target_dir if user chose a subfolder inside source_dir.
+            if is_path_inside_or_same(&path, target_dir) {
+                continue;
+            }
+            let Ok(sub_entries) = fs::read_dir(&path) else {
+                continue;
+            };
+            let mut sub_has_media = false;
+            for sub_entry in sub_entries.flatten() {
+                let sp = sub_entry.path();
+                let Ok(smeta) = fs::symlink_metadata(&sp) else {
+                    continue;
+                };
+                if smeta.file_type().is_file() && smeta.len() > 0 && has_matching_ext(&sp, exts) {
+                    files.push((sp, Some(sub_name.clone())));
+                    sub_has_media = true;
+                }
+            }
+            if sub_has_media {
+                folder_count += 1;
+            }
+        }
+    }
+
+    (files, folder_count)
+}
+
+pub fn has_migratable_clips(source_dir: &Path, target_dir: &Path) -> bool {
+    let (files, _) = collect_migratable_media(source_dir, target_dir, CLIP_MIGRATION_EXTS, true);
+    !files.is_empty()
+}
+
+pub fn has_migratable_screenshots(source_dir: &Path, target_dir: &Path) -> bool {
+    let (files, _) =
+        collect_migratable_media(source_dir, target_dir, SCREENSHOT_MIGRATION_EXTS, false);
+    !files.is_empty()
+}
+
+fn unique_dest_path_reserved(
+    dest_dir: &Path,
+    file_name: &std::ffi::OsStr,
+    reserved: &mut std::collections::HashSet<String>,
+) -> PathBuf {
+    let base = dest_dir.join(file_name);
+    let base_key = base.to_string_lossy().to_ascii_lowercase();
+    if !base.exists() && reserved.insert(base_key) {
+        return base;
+    }
+    let p = Path::new(file_name);
+    let stem = p
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file".to_string());
+    let ext = p
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    for i in 1..10000 {
+        let cand = dest_dir.join(format!("{stem}_{i}{ext}"));
+        let key = cand.to_string_lossy().to_ascii_lowercase();
+        if !cand.exists() && reserved.insert(key) {
+            return cand;
+        }
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let fallback = dest_dir.join(format!("{stem}_{ts}{ext}"));
+    reserved.insert(fallback.to_string_lossy().to_ascii_lowercase());
+    fallback
+}
+
+/// Fast non-blocking source removal after a verified cross-volume copy:
+/// removes directly, or stages to a hidden temp name and cleans up in the background
+/// so migration never stalls waiting on transient Explorer/Defender locks.
+fn remove_migrated_source_fast(src: &Path) -> Result<(), String> {
+    clear_readonly_flag(src);
+    match fs::remove_file(src) {
+        Ok(()) => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => {}
+    }
+    if let Some(parent) = src.parent() {
+        static DEL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = DEL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let orig = src
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file");
+        let hidden = parent.join(format!(".moment_del_{seq}_{orig}.tmp"));
+        if fs::rename(src, &hidden).is_ok() {
+            if fs::remove_file(&hidden).is_err() {
+                std::thread::spawn(move || {
+                    for _ in 0..60 {
+                        std::thread::sleep(std::time::Duration::from_secs(2));
+                        match fs::remove_file(&hidden) {
+                            Ok(()) => break,
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                            Err(_) => {}
+                        }
+                    }
+                });
+            }
+            return Ok(());
+        }
+    }
+    Err("Original file is locked by another program.".into())
+}
+
+fn fast_copy_preserving_mtime(src: &Path, dst: &Path) -> Result<u64, String> {
+    use std::io::{Read, Write};
+
+    let meta = fs::metadata(src).map_err(|e| format!("Failed to read source metadata: {e}"))?;
+    let expected_len = meta.len();
+    let mtime = meta.modified().ok();
+
+    let mut reader = fs::File::open(src).map_err(|e| format!("Failed to open source: {e}"))?;
+    let mut writer =
+        fs::File::create(dst).map_err(|e| format!("Failed to create destination: {e}"))?;
+
+    // 2 MiB buffer saturates NVMe/SSD throughput on cross-drive moves.
+    let mut buf = vec![0u8; 2 * 1024 * 1024];
+    let mut copied = 0u64;
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("Failed reading source: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        writer
+            .write_all(&buf[..n])
+            .map_err(|e| format!("Failed writing destination: {e}"))?;
+        copied += n as u64;
+    }
+    if let Some(t) = mtime {
+        let _ = writer.set_modified(t);
+    }
+    drop(writer);
+    drop(reader);
+
+    if copied != expected_len {
+        return Err("Incomplete file copy during migration.".into());
+    }
+    Ok(copied)
+}
+
+fn move_media_file_to_target(src: &Path, final_dst: &Path) -> Result<PathBuf, String> {
+    let dest_dir = final_dst
+        .parent()
+        .ok_or_else(|| "Invalid destination path.".to_string())?;
+
+    // Fast path: atomic same-volume rename (instant & preserves timestamps)
+    if fs::rename(src, final_dst).is_ok() {
+        return Ok(final_dst.to_path_buf());
+    }
+
+    // Cross-volume fallback: fast buffered copy preserving mtime -> atomic rename -> fast source delete
+    static MIG_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = MIG_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_dst = dest_dir.join(format!(".moment_mig_{seq}.tmp"));
+
+    if let Err(e) = fast_copy_preserving_mtime(src, &tmp_dst) {
+        let _ = fs::remove_file(&tmp_dst);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp_dst, final_dst) {
+        let _ = fs::remove_file(&tmp_dst);
+        return Err(format!("Failed to finalize migrated file: {e}"));
+    }
+    if let Err(e) = remove_migrated_source_fast(src) {
+        return Err(format!("Copied file, but could not remove original: {e}"));
+    }
+    Ok(final_dst.to_path_buf())
+}
+
+fn execute_parallel_migration(
+    jobs: Vec<(PathBuf, PathBuf, Option<String>)>,
+    max_workers: usize,
+) -> (Vec<(String, String)>, std::collections::HashSet<String>, usize, Option<String>) {
+    let mut moved_pairs: Vec<(String, String)> = Vec::with_capacity(jobs.len());
+    let mut touched_folders: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut failed_files = 0usize;
+    let mut error_sample: Option<String> = None;
+
+    if jobs.is_empty() {
+        return (moved_pairs, touched_folders, failed_files, error_sample);
+    }
+
+    // Pre-create all unique destination directories once before spawning workers.
+    let mut created_dirs = std::collections::HashSet::<PathBuf>::new();
+    for (_, dst, _) in &jobs {
+        if let Some(parent) = dst.parent() {
+            if created_dirs.insert(parent.to_path_buf()) {
+                let _ = fs::create_dir_all(parent);
+            }
+        }
+    }
+
+    let workers = jobs.len().min(max_workers.max(1));
+    if workers <= 1 {
+        for (src, dst, sub_opt) in jobs {
+            match move_media_file_to_target(&src, &dst) {
+                Ok(final_dst) => {
+                    if let Some(sub) = sub_opt {
+                        touched_folders.insert(sub);
+                    }
+                    moved_pairs.push((
+                        src.to_string_lossy().to_string(),
+                        final_dst.to_string_lossy().to_string(),
+                    ));
+                }
+                Err(e) => {
+                    failed_files += 1;
+                    if error_sample.is_none() {
+                        error_sample = Some(e);
+                    }
+                }
+            }
+        }
+        return (moved_pairs, touched_folders, failed_files, error_sample);
+    }
+
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let results: Vec<Vec<Result<(String, String, Option<String>), String>>> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            handles.push(s.spawn(|| {
+                let mut local = Vec::new();
+                loop {
+                    let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= jobs.len() {
+                        break;
+                    }
+                    let (ref src, ref dst, ref sub_opt) = jobs[i];
+                    match move_media_file_to_target(src, dst) {
+                        Ok(final_dst) => local.push(Ok((
+                            src.to_string_lossy().to_string(),
+                            final_dst.to_string_lossy().to_string(),
+                            sub_opt.clone(),
+                        ))),
+                        Err(e) => local.push(Err(e)),
+                    }
+                }
+                local
+            }));
+        }
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok())
+            .collect()
+    });
+
+    for chunk in results {
+        for item in chunk {
+            match item {
+                Ok((old_p, new_p, sub_opt)) => {
+                    if let Some(sub) = sub_opt {
+                        touched_folders.insert(sub);
+                    }
+                    moved_pairs.push((old_p, new_p));
+                }
+                Err(e) => {
+                    failed_files += 1;
+                    if error_sample.is_none() {
+                        error_sample = Some(e);
+                    }
+                }
+            }
+        }
+    }
+
+    (moved_pairs, touched_folders, failed_files, error_sample)
+}
+
+#[tauri::command]
+pub async fn get_pending_migrations() -> PendingMigrations {
+    tauri::async_runtime::spawn_blocking(|| {
+        let mut cfg = load_config();
+        let mut cfg_dirty = false;
+
+        let cur_clips_dir = cfg
+            .clips_dir
+            .as_ref()
+            .map(PathBuf::from)
+            .unwrap_or_else(default_clips_dir);
+        let cur_shots_dir = crate::screenshots::screenshots_dir();
+
+        let clips = match cfg.previous_clips_dir.clone() {
+            Some(prev_str) => {
+                let prev = PathBuf::from(&prev_str);
+                let (files, folders) =
+                    collect_migratable_media(&prev, &cur_clips_dir, CLIP_MIGRATION_EXTS, true);
+                if files.is_empty() {
+                    cfg.previous_clips_dir = None;
+                    cfg_dirty = true;
+                    None
+                } else {
+                    Some(PendingMigrationInfo {
+                        source_dir: prev_str,
+                        target_dir: cur_clips_dir.to_string_lossy().to_string(),
+                        file_count: files.len(),
+                        folder_count: folders,
+                    })
+                }
+            }
+            None => None,
+        };
+
+        let screenshots = match cfg.previous_screenshots_dir.clone() {
+            Some(prev_str) => {
+                let prev = PathBuf::from(&prev_str);
+                let (files, folders) = collect_migratable_media(
+                    &prev,
+                    &cur_shots_dir,
+                    SCREENSHOT_MIGRATION_EXTS,
+                    false,
+                );
+                if files.is_empty() {
+                    cfg.previous_screenshots_dir = None;
+                    cfg_dirty = true;
+                    None
+                } else {
+                    Some(PendingMigrationInfo {
+                        source_dir: prev_str,
+                        target_dir: cur_shots_dir.to_string_lossy().to_string(),
+                        file_count: files.len(),
+                        folder_count: folders,
+                    })
+                }
+            }
+            None => None,
+        };
+
+        if cfg_dirty {
+            let _ = crate::config::save_config(&cfg);
+        }
+
+        PendingMigrations { clips, screenshots }
+    })
+    .await
+    .unwrap_or(PendingMigrations {
+        clips: None,
+        screenshots: None,
+    })
+}
+
+#[tauri::command]
+pub async fn migrate_clips_storage(app: AppHandle) -> Result<MigrationResult, String> {
+    let active_recording: Option<PathBuf> = app
+        .try_state::<crate::recorder::RecorderState>()
+        .and_then(|st| {
+            st.inner.lock().ok().and_then(|g| {
+                if g.mode == crate::recorder::RecorderMode::Recording {
+                    g.current_output
+                        .as_ref()
+                        .and_then(|p| fs::canonicalize(p).ok().or_else(|| Some(p.clone())))
+                } else {
+                    None
+                }
+            })
+        });
+
+    tauri::async_runtime::spawn_blocking(move || -> Result<MigrationResult, String> {
+        let mut cfg = load_config();
+        let Some(prev_str) = cfg.previous_clips_dir.clone() else {
+            return Err("No previous clips folder to migrate from.".into());
+        };
+        let source_dir = PathBuf::from(&prev_str);
+        let target_dir = resolve_clips_dir();
+
+        if same_dir_path(&source_dir, &target_dir) {
+            cfg.previous_clips_dir = None;
+            let _ = crate::config::save_config(&cfg);
+            return Err("Clips are already in the current storage folder.".into());
+        }
+
+        let (files, _) =
+            collect_migratable_media(&source_dir, &target_dir, CLIP_MIGRATION_EXTS, true);
+        let mut reserved = std::collections::HashSet::<String>::new();
+        let mut jobs: Vec<(PathBuf, PathBuf, Option<String>)> = Vec::with_capacity(files.len());
+        let mut skipped_active = 0usize;
+        let mut skipped_err: Option<String> = None;
+
+        for (src, sub_opt) in files {
+            if let Some(ref active) = active_recording {
+                let canon_src = fs::canonicalize(&src).unwrap_or_else(|_| src.clone());
+                if &canon_src == active {
+                    skipped_active += 1;
+                    if skipped_err.is_none() {
+                        skipped_err = Some("Skipped a file that is actively being recorded.".into());
+                    }
+                    continue;
+                }
+            }
+            let Some(fname) = src.file_name() else {
+                continue;
+            };
+            let dest_dir = match &sub_opt {
+                Some(sub) => target_dir.join(sub),
+                None => target_dir.clone(),
+            };
+            let final_dst = unique_dest_path_reserved(&dest_dir, fname, &mut reserved);
+            jobs.push((src, final_dst, sub_opt));
+        }
+
+        let (moved_pairs, touched_folders, worker_failed, worker_err) =
+            execute_parallel_migration(jobs, 4);
+        let failed_files = skipped_active + worker_failed;
+        let error_sample = skipped_err.or(worker_err);
+
+        // Remove source subfolders that are now completely empty after migration.
+        for sub in &touched_folders {
+            let old_sub = source_dir.join(sub);
+            let _ = fs::remove_dir(&old_sub);
+        }
+
+        if !moved_pairs.is_empty() {
+            let _ = crate::library::remap_paths(&moved_pairs);
+        }
+
+        if failed_files == 0 {
+            cfg.previous_clips_dir = None;
+            let _ = crate::config::save_config(&cfg);
+        }
+
+        Ok(MigrationResult {
+            moved_files: moved_pairs.len(),
+            moved_folders: touched_folders.len(),
+            failed_files,
+            source_dir: prev_str,
+            target_dir: target_dir.to_string_lossy().to_string(),
+            error_sample,
+        })
+    })
+    .await
+    .map_err(|e| format!("Clip migration task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn migrate_screenshots_storage() -> Result<MigrationResult, String> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<MigrationResult, String> {
+        let mut cfg = load_config();
+        let Some(prev_str) = cfg.previous_screenshots_dir.clone() else {
+            return Err("No previous screenshots folder to migrate from.".into());
+        };
+        let source_dir = PathBuf::from(&prev_str);
+        let target_dir = crate::screenshots::screenshots_dir();
+
+        if same_dir_path(&source_dir, &target_dir) {
+            cfg.previous_screenshots_dir = None;
+            let _ = crate::config::save_config(&cfg);
+            return Err("Screenshots are already in the current storage folder.".into());
+        }
+
+        let (files, _) = collect_migratable_media(
+            &source_dir,
+            &target_dir,
+            SCREENSHOT_MIGRATION_EXTS,
+            false,
+        );
+        let mut reserved = std::collections::HashSet::<String>::new();
+        let mut jobs: Vec<(PathBuf, PathBuf, Option<String>)> = Vec::with_capacity(files.len());
+
+        for (src, sub_opt) in files {
+            let Some(fname) = src.file_name() else {
+                continue;
+            };
+            let dest_dir = match &sub_opt {
+                Some(sub) => target_dir.join(sub),
+                None => target_dir.clone(),
+            };
+            let final_dst = unique_dest_path_reserved(&dest_dir, fname, &mut reserved);
+            jobs.push((src, final_dst, sub_opt));
+        }
+
+        let (moved_pairs, touched_folders, failed_files, error_sample) =
+            execute_parallel_migration(jobs, 8);
+
+        for sub in &touched_folders {
+            let old_sub = source_dir.join(sub);
+            let _ = fs::remove_dir(&old_sub);
+        }
+
+        if !moved_pairs.is_empty() {
+            let _ = crate::library::remap_paths(&moved_pairs);
+        }
+
+        if failed_files == 0 {
+            cfg.previous_screenshots_dir = None;
+            let _ = crate::config::save_config(&cfg);
+        }
+
+        Ok(MigrationResult {
+            moved_files: moved_pairs.len(),
+            moved_folders: touched_folders.len(),
+            failed_files,
+            source_dir: prev_str,
+            target_dir: target_dir.to_string_lossy().to_string(),
+            error_sample,
+        })
+    })
+    .await
+    .map_err(|e| format!("Screenshot migration task failed: {e}"))?
 }

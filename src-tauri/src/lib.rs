@@ -88,13 +88,12 @@ fn toggle_record_background(app: &AppHandle) {
                     );
                 }
                 Err(err) => {
-                    let (title, detail) = if let Some(d) =
-                        err.strip_prefix(config::STORAGE_LIMIT_ERR_PREFIX)
-                    {
-                        ("Storage limit reached", d)
-                    } else {
-                        ("Recording failed", err.as_str())
-                    };
+                    let (title, detail) =
+                        if let Some(d) = err.strip_prefix(config::STORAGE_LIMIT_ERR_PREFIX) {
+                            ("Storage limit reached", d)
+                        } else {
+                            ("Recording failed", err.as_str())
+                        };
                     overlay::show_screen_notification(app, title, Some(detail), "error");
                     let _ = app.emit(
                         "shortcut-action",
@@ -170,7 +169,13 @@ fn register_shortcuts_inner(
     let bookmark_sc = Shortcut::from_str(bookmark_str)
         .map_err(|_| format!("Invalid bookmark keybind: '{bookmark_str}'"))?;
 
-    let all_sc = [clip_sc, record_sc, screenshot_sc, color_picker_sc, bookmark_sc];
+    let all_sc = [
+        clip_sc,
+        record_sc,
+        screenshot_sc,
+        color_picker_sc,
+        bookmark_sc,
+    ];
     for i in 0..all_sc.len() {
         for j in (i + 1)..all_sc.len() {
             if all_sc[i] == all_sc[j] {
@@ -235,13 +240,12 @@ fn register_shortcuts_inner(
                         );
                     }
                     Err(err) => {
-                        let (title, detail) = if let Some(d) =
-                            err.strip_prefix(config::STORAGE_LIMIT_ERR_PREFIX)
-                        {
-                            ("Storage limit reached", d)
-                        } else {
-                            ("Failed to save replay", err.as_str())
-                        };
+                        let (title, detail) =
+                            if let Some(d) = err.strip_prefix(config::STORAGE_LIMIT_ERR_PREFIX) {
+                                ("Storage limit reached", d)
+                            } else {
+                                ("Failed to save replay", err.as_str())
+                            };
                         if is_buffering {
                             overlay::show_screen_notification(
                                 &app_bg,
@@ -846,6 +850,7 @@ struct FactoryResetResult {
     storage_sense_clips_max_gb: u32,
     storage_sense_screenshots_enabled: bool,
     storage_sense_screenshots_max_mb: u32,
+    organize_clips_by_game: bool,
     capture: CaptureSettings,
 }
 
@@ -901,6 +906,19 @@ async fn set_storage_sense_settings(
     })
     .await
     .map_err(|e| format!("Failed to save storage sense settings: {e}"))?
+}
+
+#[tauri::command]
+fn get_organize_clips_by_game() -> bool {
+    load_config().organize_clips_by_game
+}
+
+#[tauri::command]
+fn set_organize_clips_by_game(enabled: bool) -> Result<bool, String> {
+    let mut cfg = load_config();
+    cfg.organize_clips_by_game = enabled;
+    save_config(&cfg)?;
+    Ok(cfg.organize_clips_by_game)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1033,7 +1051,20 @@ if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         if selected.is_empty() {
             return Ok(None);
         }
+        let old_dir = screenshots::screenshots_dir();
+        let new_dir = std::path::PathBuf::from(&selected);
         let mut cfg = load_config();
+        if !clips::same_dir_path(&old_dir, &new_dir) {
+            if clips::has_migratable_screenshots(&old_dir, &new_dir) {
+                cfg.previous_screenshots_dir = Some(old_dir.to_string_lossy().to_string());
+            } else if cfg
+                .previous_screenshots_dir
+                .as_ref()
+                .is_some_and(|prev| clips::same_dir_path(std::path::Path::new(prev), &new_dir))
+            {
+                cfg.previous_screenshots_dir = None;
+            }
+        }
         cfg.screenshots_dir = Some(selected.clone());
         save_config(&cfg)?;
         let _ = std::fs::create_dir_all(&selected);
@@ -1072,7 +1103,10 @@ fn reset_factory_settings(app: AppHandle) -> Result<FactoryResetResult, String> 
     Ok(build_factory_reset_result(cfg, capture))
 }
 
-fn build_factory_reset_result(cfg: config::AppConfig, capture: CaptureSettings) -> FactoryResetResult {
+fn build_factory_reset_result(
+    cfg: config::AppConfig,
+    capture: CaptureSettings,
+) -> FactoryResetResult {
     FactoryResetResult {
         clip_shortcut: cfg.clip_shortcut,
         record_shortcut: cfg.record_shortcut,
@@ -1103,6 +1137,7 @@ fn build_factory_reset_result(cfg: config::AppConfig, capture: CaptureSettings) 
         storage_sense_clips_max_gb: cfg.storage_sense_clips_max_gb,
         storage_sense_screenshots_enabled: cfg.storage_sense_screenshots_enabled,
         storage_sense_screenshots_max_mb: cfg.storage_sense_screenshots_max_mb,
+        organize_clips_by_game: cfg.organize_clips_by_game,
         capture,
     }
 }
@@ -1191,6 +1226,8 @@ struct SharedAppSettings {
     storage_sense_screenshots_enabled: Option<bool>,
     #[serde(default)]
     storage_sense_screenshots_max_mb: Option<u32>,
+    #[serde(default)]
+    organize_clips_by_game: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1310,6 +1347,7 @@ if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                     storage_sense_clips_max_gb: Some(cfg.storage_sense_clips_max_gb),
                     storage_sense_screenshots_enabled: Some(cfg.storage_sense_screenshots_enabled),
                     storage_sense_screenshots_max_mb: Some(cfg.storage_sense_screenshots_max_mb),
+                    organize_clips_by_game: Some(cfg.organize_clips_by_game),
                 }),
                 appearance: Some(appearance),
             };
@@ -1326,9 +1364,7 @@ if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
 }
 
 #[tauri::command]
-async fn import_settings_file(
-    app: AppHandle,
-) -> Result<Option<ImportSettingsResult>, String> {
+async fn import_settings_file(app: AppHandle) -> Result<Option<ImportSettingsResult>, String> {
     #[cfg(not(target_os = "windows"))]
     {
         let _ = app;
@@ -1336,13 +1372,14 @@ async fn import_settings_file(
     }
     #[cfg(target_os = "windows")]
     {
-        tauri::async_runtime::spawn_blocking(move || -> Result<Option<ImportSettingsResult>, String> {
-            use std::os::windows::process::CommandExt;
-            use std::process::Command;
-            const CREATE_NO_WINDOW: u32 = 0x08000000;
-            const MAX_SETTINGS_BYTES: u64 = 256 * 1024;
+        tauri::async_runtime::spawn_blocking(
+            move || -> Result<Option<ImportSettingsResult>, String> {
+                use std::os::windows::process::CommandExt;
+                use std::process::Command;
+                const CREATE_NO_WINDOW: u32 = 0x08000000;
+                const MAX_SETTINGS_BYTES: u64 = 256 * 1024;
 
-            let ps = r#"
+                let ps = r#"
 Add-Type -AssemblyName System.Windows.Forms
 $dlg = New-Object System.Windows.Forms.OpenFileDialog
 $dlg.Title = 'Import Moment Settings'
@@ -1351,224 +1388,230 @@ if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     Write-Output $dlg.FileName
 }
 "#;
-            let out = Command::new("powershell")
-                .args(["-NoProfile", "-STA", "-Command", ps])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output()
-                .map_err(|e| format!("Failed to open file dialog: {e}"))?;
+                let out = Command::new("powershell")
+                    .args(["-NoProfile", "-STA", "-Command", ps])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output()
+                    .map_err(|e| format!("Failed to open file dialog: {e}"))?;
 
-            if !out.status.success() {
-                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-            }
-            let selected = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if selected.is_empty() {
-                return Ok(None);
-            }
+                if !out.status.success() {
+                    return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+                }
+                let selected = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if selected.is_empty() {
+                    return Ok(None);
+                }
 
-            let src_path = std::path::Path::new(&selected);
-            let meta = std::fs::metadata(src_path)
-                .map_err(|e| format!("Failed to read settings file: {e}"))?;
-            if meta.len() == 0 || meta.len() > MAX_SETTINGS_BYTES {
-                return Err("Selected settings file is empty or too large.".into());
-            }
-            let raw = std::fs::read_to_string(src_path)
-                .map_err(|e| format!("Failed to read settings file: {e}"))?;
-            let bundle: MomentSettingsBundle = serde_json::from_str(&raw)
-                .map_err(|_| "This file is not a valid Moment settings (.moment / .conf) file.".to_string())?;
-            if bundle.format != "moment-settings" {
-                return Err("Unsupported settings file format.".into());
-            }
+                let src_path = std::path::Path::new(&selected);
+                let meta = std::fs::metadata(src_path)
+                    .map_err(|e| format!("Failed to read settings file: {e}"))?;
+                if meta.len() == 0 || meta.len() > MAX_SETTINGS_BYTES {
+                    return Err("Selected settings file is empty or too large.".into());
+                }
+                let raw = std::fs::read_to_string(src_path)
+                    .map_err(|e| format!("Failed to read settings file: {e}"))?;
+                let bundle: MomentSettingsBundle = serde_json::from_str(&raw).map_err(|_| {
+                    "This file is not a valid Moment settings (.moment / .conf) file.".to_string()
+                })?;
+                if bundle.format != "moment-settings" {
+                    return Err("Unsupported settings file format.".into());
+                }
 
-            // Merge shareable app settings while preserving local paths, hardware devices,
-            // startup registry state, and telemetry choice.
-            let mut cfg = load_config();
-            let prev_shortcuts = (
-                cfg.clip_shortcut.clone(),
-                cfg.record_shortcut.clone(),
-                cfg.screenshot_shortcut.clone(),
-                cfg.color_picker_shortcut.clone(),
-                cfg.bookmark_shortcut.clone(),
-            );
+                // Merge shareable app settings while preserving local paths, hardware devices,
+                // startup registry state, and telemetry choice.
+                let mut cfg = load_config();
+                let prev_shortcuts = (
+                    cfg.clip_shortcut.clone(),
+                    cfg.record_shortcut.clone(),
+                    cfg.screenshot_shortcut.clone(),
+                    cfg.color_picker_shortcut.clone(),
+                    cfg.bookmark_shortcut.clone(),
+                );
 
-            if let Some(a) = bundle.app {
-                let sanitize_shortcut = |opt: Option<String>, fallback: &str| -> String {
-                    opt.map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty() && Shortcut::from_str(s).is_ok())
-                        .unwrap_or_else(|| fallback.to_string())
-                };
-                cfg.clip_shortcut = sanitize_shortcut(a.clip_shortcut, &cfg.clip_shortcut);
-                cfg.record_shortcut = sanitize_shortcut(a.record_shortcut, &cfg.record_shortcut);
-                cfg.screenshot_shortcut =
-                    sanitize_shortcut(a.screenshot_shortcut, &cfg.screenshot_shortcut);
-                cfg.color_picker_shortcut =
-                    sanitize_shortcut(a.color_picker_shortcut, &cfg.color_picker_shortcut);
-                cfg.bookmark_shortcut =
-                    sanitize_shortcut(a.bookmark_shortcut, &cfg.bookmark_shortcut);
+                if let Some(a) = bundle.app {
+                    let sanitize_shortcut = |opt: Option<String>, fallback: &str| -> String {
+                        opt.map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty() && Shortcut::from_str(s).is_ok())
+                            .unwrap_or_else(|| fallback.to_string())
+                    };
+                    cfg.clip_shortcut = sanitize_shortcut(a.clip_shortcut, &cfg.clip_shortcut);
+                    cfg.record_shortcut =
+                        sanitize_shortcut(a.record_shortcut, &cfg.record_shortcut);
+                    cfg.screenshot_shortcut =
+                        sanitize_shortcut(a.screenshot_shortcut, &cfg.screenshot_shortcut);
+                    cfg.color_picker_shortcut =
+                        sanitize_shortcut(a.color_picker_shortcut, &cfg.color_picker_shortcut);
+                    cfg.bookmark_shortcut =
+                        sanitize_shortcut(a.bookmark_shortcut, &cfg.bookmark_shortcut);
 
-                if let Some(fmt) = a.color_copy_format {
-                    if matches!(fmt.as_str(), "hex" | "rgb" | "hsl") {
-                        cfg.color_copy_format = fmt;
+                    if let Some(fmt) = a.color_copy_format {
+                        if matches!(fmt.as_str(), "hex" | "rgb" | "hsl") {
+                            cfg.color_copy_format = fmt;
+                        }
+                    }
+                    if let Some(v) = a.notifications_enabled {
+                        cfg.notifications_enabled = v;
+                    }
+                    if let Some(ms) = a.notification_duration_ms {
+                        cfg.notification_duration_ms = ms.clamp(1000, 15000);
+                    }
+                    if let Some(f) = a.notification_filters {
+                        cfg.notification_filters = f;
+                    }
+                    if let Some(v) = a.minimize_to_tray_on_exit {
+                        cfg.minimize_to_tray_on_exit = v;
+                    }
+                    if let Some(s) = a.clip_sound {
+                        if !s.trim().is_empty() && s != "custom" {
+                            cfg.clip_sound = s.trim().to_string();
+                        }
+                    }
+                    if let Some(v) = a.clip_sound_enabled {
+                        cfg.clip_sound_enabled = v;
+                    }
+                    if let Some(v) = a.screenshot_copy_to_clipboard {
+                        cfg.screenshot_copy_to_clipboard = v;
+                    }
+                    if let Some(v) = a.screenshot_save_to_storage {
+                        cfg.screenshot_save_to_storage = v;
+                    }
+                    if let Some(v) = a.screenshot_show_preview {
+                        cfg.screenshot_show_preview = v;
+                    }
+                    if let Some(q) = a.screenshot_quality {
+                        if matches!(q.as_str(), "png" | "jpg_high" | "jpg_medium") {
+                            cfg.screenshot_quality = q;
+                        }
+                    }
+                    if let Some(st) = a.screenshot_highlight_style {
+                        if !st.trim().is_empty() {
+                            cfg.screenshot_highlight_style = st.trim().to_string();
+                        }
+                    }
+                    if let Some(f) = a.clip_name_format {
+                        if !f.trim().is_empty() {
+                            cfg.clip_name_format = f.trim().chars().take(120).collect();
+                        }
+                    }
+                    if let Some(f) = a.recording_name_format {
+                        if !f.trim().is_empty() {
+                            cfg.recording_name_format = f.trim().chars().take(120).collect();
+                        }
+                    }
+                    if let Some(f) = a.screenshot_name_format {
+                        if !f.trim().is_empty() {
+                            cfg.screenshot_name_format = f.trim().chars().take(120).collect();
+                        }
+                    }
+                    if let Some(v) = a.storage_sense_clips_enabled {
+                        cfg.storage_sense_clips_enabled = v;
+                    }
+                    if let Some(gb) = a.storage_sense_clips_max_gb {
+                        cfg.storage_sense_clips_max_gb = gb.clamp(1, 250);
+                    }
+                    if let Some(v) = a.storage_sense_screenshots_enabled {
+                        cfg.storage_sense_screenshots_enabled = v;
+                    }
+                    if let Some(mb) = a.storage_sense_screenshots_max_mb {
+                        cfg.storage_sense_screenshots_max_mb = mb.clamp(100, 10000);
+                    }
+                    if let Some(v) = a.organize_clips_by_game {
+                        cfg.organize_clips_by_game = v;
                     }
                 }
-                if let Some(v) = a.notifications_enabled {
-                    cfg.notifications_enabled = v;
-                }
-                if let Some(ms) = a.notification_duration_ms {
-                    cfg.notification_duration_ms = ms.clamp(1000, 15000);
-                }
-                if let Some(f) = a.notification_filters {
-                    cfg.notification_filters = f;
-                }
-                if let Some(v) = a.minimize_to_tray_on_exit {
-                    cfg.minimize_to_tray_on_exit = v;
-                }
-                if let Some(s) = a.clip_sound {
-                    if !s.trim().is_empty() && s != "custom" {
-                        cfg.clip_sound = s.trim().to_string();
-                    }
-                }
-                if let Some(v) = a.clip_sound_enabled {
-                    cfg.clip_sound_enabled = v;
-                }
-                if let Some(v) = a.screenshot_copy_to_clipboard {
-                    cfg.screenshot_copy_to_clipboard = v;
-                }
-                if let Some(v) = a.screenshot_save_to_storage {
-                    cfg.screenshot_save_to_storage = v;
-                }
-                if let Some(v) = a.screenshot_show_preview {
-                    cfg.screenshot_show_preview = v;
-                }
-                if let Some(q) = a.screenshot_quality {
-                    if matches!(q.as_str(), "png" | "jpg_high" | "jpg_medium") {
-                        cfg.screenshot_quality = q;
-                    }
-                }
-                if let Some(st) = a.screenshot_highlight_style {
-                    if !st.trim().is_empty() {
-                        cfg.screenshot_highlight_style = st.trim().to_string();
-                    }
-                }
-                if let Some(f) = a.clip_name_format {
-                    if !f.trim().is_empty() {
-                        cfg.clip_name_format = f.trim().chars().take(120).collect();
-                    }
-                }
-                if let Some(f) = a.recording_name_format {
-                    if !f.trim().is_empty() {
-                        cfg.recording_name_format = f.trim().chars().take(120).collect();
-                    }
-                }
-                if let Some(f) = a.screenshot_name_format {
-                    if !f.trim().is_empty() {
-                        cfg.screenshot_name_format = f.trim().chars().take(120).collect();
-                    }
-                }
-                if let Some(v) = a.storage_sense_clips_enabled {
-                    cfg.storage_sense_clips_enabled = v;
-                }
-                if let Some(gb) = a.storage_sense_clips_max_gb {
-                    cfg.storage_sense_clips_max_gb = gb.clamp(1, 250);
-                }
-                if let Some(v) = a.storage_sense_screenshots_enabled {
-                    cfg.storage_sense_screenshots_enabled = v;
-                }
-                if let Some(mb) = a.storage_sense_screenshots_max_mb {
-                    cfg.storage_sense_screenshots_max_mb = mb.clamp(100, 10000);
-                }
-            }
 
-            // Re-register imported shortcuts; revert shortcuts cleanly if OS rejects a conflict.
-            if register_shortcuts(
-                &app,
-                &cfg.clip_shortcut,
-                &cfg.record_shortcut,
-                &cfg.screenshot_shortcut,
-                &cfg.color_picker_shortcut,
-                &cfg.bookmark_shortcut,
-            )
-            .is_err()
-            {
-                cfg.clip_shortcut = prev_shortcuts.0;
-                cfg.record_shortcut = prev_shortcuts.1;
-                cfg.screenshot_shortcut = prev_shortcuts.2;
-                cfg.color_picker_shortcut = prev_shortcuts.3;
-                cfg.bookmark_shortcut = prev_shortcuts.4;
-                let _ = register_shortcuts(
+                // Re-register imported shortcuts; revert shortcuts cleanly if OS rejects a conflict.
+                if register_shortcuts(
                     &app,
                     &cfg.clip_shortcut,
                     &cfg.record_shortcut,
                     &cfg.screenshot_shortcut,
                     &cfg.color_picker_shortcut,
                     &cfg.bookmark_shortcut,
-                );
-            }
-            save_config(&cfg)?;
+                )
+                .is_err()
+                {
+                    cfg.clip_shortcut = prev_shortcuts.0;
+                    cfg.record_shortcut = prev_shortcuts.1;
+                    cfg.screenshot_shortcut = prev_shortcuts.2;
+                    cfg.color_picker_shortcut = prev_shortcuts.3;
+                    cfg.bookmark_shortcut = prev_shortcuts.4;
+                    let _ = register_shortcuts(
+                        &app,
+                        &cfg.clip_shortcut,
+                        &cfg.record_shortcut,
+                        &cfg.screenshot_shortcut,
+                        &cfg.color_picker_shortcut,
+                        &cfg.bookmark_shortcut,
+                    );
+                }
+                save_config(&cfg)?;
 
-            // Merge shareable capture settings while keeping local GPU/monitor/mic/output devices.
-            let mut cap = load_capture_settings();
-            if let Some(c) = bundle.capture {
-                if let Some(enc) = c.encoder {
-                    if !enc.trim().is_empty() {
-                        cap.encoder = Some(enc.trim().to_string());
+                // Merge shareable capture settings while keeping local GPU/monitor/mic/output devices.
+                let mut cap = load_capture_settings();
+                if let Some(c) = bundle.capture {
+                    if let Some(enc) = c.encoder {
+                        if !enc.trim().is_empty() {
+                            cap.encoder = Some(enc.trim().to_string());
+                        }
+                    }
+                    if let Some(fps) = c.fps {
+                        cap.fps = fps.clamp(15, 240);
+                    }
+                    if let Some(res) = c.resolution {
+                        cap.resolution = res.map(|r| r.clamp(360, 2160));
+                    }
+                    if let Some(buf) = c.buffer_seconds {
+                        cap.buffer_seconds = buf.clamp(10, 300);
+                    }
+                    if let Some(tracks) = c.audio_tracks {
+                        if !tracks.is_empty() {
+                            cap.audio_tracks = tracks.into_iter().take(6).collect();
+                        }
+                    }
+                    if let Some(q) = c.video_quality {
+                        if matches!(q.as_str(), "low" | "medium" | "high" | "ultra" | "custom") {
+                            cap.video_quality = q;
+                        }
+                    }
+                    if let Some(mbps) = c.custom_bitrate_mbps {
+                        cap.custom_bitrate_mbps = mbps.clamp(5, 150);
+                    }
+                    if let Some(kbps) = c.audio_bitrate_kbps {
+                        cap.audio_bitrate_kbps = kbps.clamp(64, 320);
+                    }
+                    if let Some(framing) = c.capture_framing {
+                        if !framing.trim().is_empty() {
+                            cap.capture_framing = framing.trim().to_string();
+                        }
                     }
                 }
-                if let Some(fps) = c.fps {
-                    cap.fps = fps.clamp(15, 240);
-                }
-                if let Some(res) = c.resolution {
-                    cap.resolution = res.map(|r| r.clamp(360, 2160));
-                }
-                if let Some(buf) = c.buffer_seconds {
-                    cap.buffer_seconds = buf.clamp(10, 300);
-                }
-                if let Some(tracks) = c.audio_tracks {
-                    if !tracks.is_empty() {
-                        cap.audio_tracks = tracks.into_iter().take(6).collect();
-                    }
-                }
-                if let Some(q) = c.video_quality {
-                    if matches!(q.as_str(), "low" | "medium" | "high" | "ultra" | "custom") {
-                        cap.video_quality = q;
-                    }
-                }
-                if let Some(mbps) = c.custom_bitrate_mbps {
-                    cap.custom_bitrate_mbps = mbps.clamp(5, 150);
-                }
-                if let Some(kbps) = c.audio_bitrate_kbps {
-                    cap.audio_bitrate_kbps = kbps.clamp(64, 320);
-                }
-                if let Some(framing) = c.capture_framing {
-                    if !framing.trim().is_empty() {
-                        cap.capture_framing = framing.trim().to_string();
-                    }
-                }
-            }
 
-            let state = app.state::<RecorderState>();
-            let (status, restarted, deferred_for_recording) =
-                recorder::apply_capture_settings_inner(&state, &cap)?;
-            let _ = app.emit("recorder-status-changed", status.clone());
+                let state = app.state::<RecorderState>();
+                let (status, restarted, deferred_for_recording) =
+                    recorder::apply_capture_settings_inner(&state, &cap)?;
+                let _ = app.emit("recorder-status-changed", status.clone());
 
-            let file_name = src_path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| "settings.moment".to_string());
+                let file_name = src_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "settings.moment".to_string());
 
-            Ok(Some(ImportSettingsResult {
-                settings: build_factory_reset_result(cfg, cap),
-                appearance: bundle.appearance.map(|ap| SharedAppearanceSettings {
-                    theme: ap.theme.filter(|t| !t.trim().is_empty()),
-                    reduced_motion: ap.reduced_motion,
-                    sidebar_collapsed: ap.sidebar_collapsed,
-                    ui_zoom: ap.ui_zoom.map(|z| z.clamp(0.6, 1.75)),
-                }),
-                status,
-                restarted,
-                deferred_for_recording,
-                file_name,
-            }))
-        })
+                Ok(Some(ImportSettingsResult {
+                    settings: build_factory_reset_result(cfg, cap),
+                    appearance: bundle.appearance.map(|ap| SharedAppearanceSettings {
+                        theme: ap.theme.filter(|t| !t.trim().is_empty()),
+                        reduced_motion: ap.reduced_motion,
+                        sidebar_collapsed: ap.sidebar_collapsed,
+                        ui_zoom: ap.ui_zoom.map(|z| z.clamp(0.6, 1.75)),
+                    }),
+                    status,
+                    restarted,
+                    deferred_for_recording,
+                    file_name,
+                }))
+            },
+        )
         .await
         .map_err(|e| format!("Import settings task failed: {e}"))?
     }
@@ -1798,7 +1841,8 @@ fn fetch_release_asset_web(repo: &str, tag: &str) -> Option<String> {
         if let Some(end_rel) = html[start..].find(['"', '\'', '?', '#', '<', ' ']) {
             let file_name = &html[start..start + end_rel];
             if !file_name.is_empty() && !file_name.contains('/') {
-                let full_url = format!("https://github.com/{repo}/releases/download/{tag}/{file_name}");
+                let full_url =
+                    format!("https://github.com/{repo}/releases/download/{tag}/{file_name}");
                 assets.push((file_name.to_string(), full_url));
             }
             search_from = start + end_rel;
@@ -2016,9 +2060,17 @@ async fn simulate_update(app: AppHandle) -> Result<(), String> {
             for pct in (10..=100).step_by(10) {
                 std::thread::sleep(std::time::Duration::from_millis(160));
                 let cur_mb = (total_mb * (pct as f32 / 100.0) * 10.0).round() / 10.0;
-                emit_progress("downloading", Some(pct), &format!("{cur_mb:.1} / {total_mb:.1} MB"));
+                emit_progress(
+                    "downloading",
+                    Some(pct),
+                    &format!("{cur_mb:.1} / {total_mb:.1} MB"),
+                );
             }
-            emit_progress("extracting", Some(100), "Installing update silently (simulated)...");
+            emit_progress(
+                "extracting",
+                Some(100),
+                "Installing update silently (simulated)...",
+            );
             std::thread::sleep(std::time::Duration::from_millis(900));
             emit_progress("done", Some(100), "Simulated update complete.");
         })
@@ -2081,7 +2133,13 @@ $entry = Get-ItemProperty -Path $paths -ErrorAction SilentlyContinue |
 if ($entry) { Write-Output $entry.UninstallString }
 "#;
         let out = Command::new("powershell")
-            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", reg_lookup])
+            .args([
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                reg_lookup,
+            ])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
             .map_err(|e| format!("Failed to query installed apps: {e}"))?;
@@ -2097,9 +2155,7 @@ if ($entry) { Write-Output $entry.UninstallString }
         let _ = apply_windows_autostart(false);
         let lower = uninst_str.to_ascii_lowercase();
         let ps = if lower.contains("msiexec") {
-            let args = uninst_str
-                .replace("/I", "/X")
-                .replace("/i", "/X");
+            let args = uninst_str.replace("/I", "/X").replace("/i", "/X");
             let args_part = args
                 .split_once(' ')
                 .map(|(_, rest)| rest.trim())
@@ -2303,10 +2359,15 @@ if ('{exe_esc}' -and (Test-Path '{exe_esc}')) {{
 "#
         );
 
-        if let Some(ver) = version.map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
+        if let Some(ver) = version
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+        {
             let pending = PendingWhatsNew {
                 version: ver,
-                notes: notes.map(|n| n.trim().to_string()).filter(|n| !n.is_empty()),
+                notes: notes
+                    .map(|n| n.trim().to_string())
+                    .filter(|n| !n.is_empty()),
             };
             if let Ok(json) = serde_json::to_string_pretty(&pending) {
                 let _ = std::fs::create_dir_all(config::app_data_dir());
@@ -2315,7 +2376,13 @@ if ('{exe_esc}' -and (Test-Path '{exe_esc}')) {{
         }
 
         Command::new("powershell")
-            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps_apply])
+            .args([
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                &ps_apply,
+            ])
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map_err(|e| format!("Failed to launch silent updater: {e}"))?;
@@ -2382,7 +2449,7 @@ async fn extract_wallpaper_theme() -> Result<WallpaperPalette, String> {
     {
         tauri::async_runtime::spawn_blocking(move || -> Result<WallpaperPalette, String> {
             use windows::Win32::UI::WindowsAndMessaging::{
-                SystemParametersInfoW, SPI_GETDESKWALLPAPER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+                SPI_GETDESKWALLPAPER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
             };
 
             let mut buf = vec![0u16; 520];
@@ -2422,8 +2489,9 @@ async fn extract_wallpaper_theme() -> Result<WallpaperPalette, String> {
                     }
                 }
             }
-            let img = decoded
-                .ok_or_else(|| "Could not read your current Windows desktop wallpaper.".to_string())?;
+            let img = decoded.ok_or_else(|| {
+                "Could not read your current Windows desktop wallpaper.".to_string()
+            })?;
             let small = img
                 .resize_exact(64, 64, image::imageops::FilterType::Triangle)
                 .to_rgb8();
@@ -2510,7 +2578,11 @@ async fn extract_wallpaper_theme() -> Result<WallpaperPalette, String> {
             };
 
             // Normalize tint direction toward the vivid accent + average wallpaper hue
-            let tint = mix_rgb((avg_r, avg_g, avg_b), (base_acc_r, base_acc_g, base_acc_b), 0.65);
+            let tint = mix_rgb(
+                (avg_r, avg_g, avg_b),
+                (base_acc_r, base_acc_g, base_acc_b),
+                0.65,
+            );
 
             if avg_lum > 0.62 {
                 // Bright/light wallpaper -> crisp light theme (like Glacier / Sky / Sakura)
@@ -2667,11 +2739,11 @@ pub fn trim_process_working_set() {
     use std::collections::{HashMap, HashSet};
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
     };
     use windows::Win32::System::Threading::{
-        GetCurrentProcess, OpenProcess, SetProcessWorkingSetSize, PROCESS_SET_QUOTA,
+        GetCurrentProcess, OpenProcess, PROCESS_SET_QUOTA, SetProcessWorkingSetSize,
     };
 
     unsafe {
@@ -2735,7 +2807,7 @@ pub fn suspend_webview(win: &tauri::WebviewWindow) {
     {
         let _ = win.with_webview(|wv| unsafe {
             use webview2_com::Microsoft::Web::WebView2::Win32::{
-                ICoreWebView2_19, ICoreWebView2_3, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, ICoreWebView2_3, ICoreWebView2_19,
             };
             use webview2_com::TrySuspendCompletedHandler;
             use windows_core::Interface;
@@ -2776,7 +2848,7 @@ pub fn resume_webview(win: &tauri::WebviewWindow) {
     {
         let _ = win.with_webview(|wv| unsafe {
             use webview2_com::Microsoft::Web::WebView2::Win32::{
-                ICoreWebView2_19, ICoreWebView2_3, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, ICoreWebView2_3, ICoreWebView2_19,
             };
             use windows_core::Interface;
 
@@ -2945,20 +3017,14 @@ pub(crate) fn execute_tray_action(app: &AppHandle, action: &str) {
                         );
                     }
                     Err(err) => {
-                        let (title, detail) = if let Some(d) =
-                            err.strip_prefix(config::STORAGE_LIMIT_ERR_PREFIX)
-                        {
-                            ("Storage limit reached", d)
-                        } else {
-                            telemetry::report_error("replay.save", &err);
-                            ("Failed to save replay", err.as_str())
-                        };
-                        overlay::show_screen_notification(
-                            &app_bg,
-                            title,
-                            Some(detail),
-                            "error",
-                        );
+                        let (title, detail) =
+                            if let Some(d) = err.strip_prefix(config::STORAGE_LIMIT_ERR_PREFIX) {
+                                ("Storage limit reached", d)
+                            } else {
+                                telemetry::report_error("replay.save", &err);
+                                ("Failed to save replay", err.as_str())
+                            };
+                        overlay::show_screen_notification(&app_bg, title, Some(detail), "error");
                         let _ = app_bg.emit(
                             "shortcut-action",
                             ShortcutEventPayload {
@@ -3371,8 +3437,14 @@ pub fn run() {
             set_name_formats,
             get_storage_sense_settings,
             set_storage_sense_settings,
+            get_organize_clips_by_game,
+            set_organize_clips_by_game,
+            clips::get_pending_migrations,
+            clips::migrate_clips_storage,
+            clips::migrate_screenshots_storage,
             screenshots::save_screenshot_crop,
             screenshots::list_screenshots,
+            screenshots::prepare_screenshot_preview,
             screenshots::delete_screenshot,
             screenshots::delete_screenshots,
             screenshots::open_screenshots_folder,

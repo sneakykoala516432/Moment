@@ -80,6 +80,14 @@ pub struct ScreenshotItem {
     pub thumbnail_path: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ScreenshotPreview {
+    pub path: String,
+    pub width: u32,
+    pub height: u32,
+    pub thumbnail_path: Option<String>,
+}
+
 fn screenshot_thumbnails_dir() -> PathBuf {
     let dir = app_data_dir().join("thumbnails");
     let _ = fs::create_dir_all(&dir);
@@ -91,9 +99,11 @@ fn screenshot_thumbnail_file(path: &Path) -> Option<PathBuf> {
     Some(screenshot_thumbnails_dir().join(format!("shot_{fname}.jpg")))
 }
 
-fn ensure_screenshot_thumbnail(path: &Path) -> Option<String> {
+fn cached_screenshot_thumbnail_only(
+    path: &Path,
+    src_mtime: Option<std::time::SystemTime>,
+) -> Option<String> {
     let thumb = screenshot_thumbnail_file(path)?;
-    let src_mtime = fs::metadata(path).and_then(|m| m.modified()).ok();
     if let Ok(tmeta) = fs::metadata(&thumb) {
         if tmeta.len() > 0 {
             let fresh = match (src_mtime, tmeta.modified().ok()) {
@@ -105,8 +115,25 @@ fn ensure_screenshot_thumbnail(path: &Path) -> Option<String> {
             }
         }
     }
+    None
+}
 
-    let img = image::open(path).ok()?;
+fn ensure_screenshot_thumbnail_and_dims(path: &Path) -> (u32, u32, Option<String>) {
+    let src_mtime = fs::metadata(path).and_then(|m| m.modified()).ok();
+    if let Some(cached) = cached_screenshot_thumbnail_only(path, src_mtime) {
+        let (w, h) = image::image_dimensions(path).unwrap_or((0, 0));
+        return (w, h, Some(cached));
+    }
+
+    let Some(thumb) = screenshot_thumbnail_file(path) else {
+        let (w, h) = image::image_dimensions(path).unwrap_or((0, 0));
+        return (w, h, None);
+    };
+
+    let Ok(img) = image::open(path) else {
+        let (w, h) = image::image_dimensions(path).unwrap_or((0, 0));
+        return (w, h, None);
+    };
     let (w, h) = (img.width(), img.height());
     let resized = if w > 480 {
         let new_h = ((h as u64 * 480) / w.max(1) as u64).max(1) as u32;
@@ -115,14 +142,16 @@ fn ensure_screenshot_thumbnail(path: &Path) -> Option<String> {
         img
     };
     let rgb = resized.to_rgb8();
-    let file = fs::File::create(&thumb).ok()?;
+    let Some(file) = fs::File::create(&thumb).ok() else {
+        return (w, h, None);
+    };
     let mut writer = std::io::BufWriter::new(file);
     let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, 82);
     if enc.encode_image(&rgb).is_ok() {
-        Some(thumb.to_string_lossy().to_string())
+        (w, h, Some(thumb.to_string_lossy().to_string()))
     } else {
         let _ = fs::remove_file(&thumb);
-        None
+        (w, h, None)
     }
 }
 
@@ -1511,7 +1540,7 @@ pub async fn list_screenshots() -> Vec<ScreenshotItem> {
         let Ok(entries) = fs::read_dir(&dir) else {
             return Vec::new();
         };
-        let mut items = Vec::new();
+        let mut items: Vec<ScreenshotItem> = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
             let ext = path
@@ -1522,45 +1551,101 @@ pub async fn list_screenshots() -> Vec<ScreenshotItem> {
             if ext != "png" && ext != "jpg" && ext != "jpeg" && ext != "webp" {
                 continue;
             }
+            let file_name = entry.file_name().to_string_lossy().to_string();
+            if file_name.starts_with('.') {
+                continue;
+            }
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
-            let modified_epoch = meta
-                .modified()
-                .ok()
+            if meta.len() == 0 {
+                continue;
+            }
+            let modified = meta.modified().ok();
+            let modified_epoch = modified
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            let created_at = meta
-                .modified()
-                .ok()
+            let created_at = modified
                 .map(|t| {
                     let dt: DateTime<Local> = t.into();
                     dt.format("%b %d, %I:%M %p").to_string()
                 })
                 .unwrap_or_else(|| "Unknown".into());
-            let (width, height) = image::image_dimensions(&path).unwrap_or((0, 0));
-            let thumbnail_path = ensure_screenshot_thumbnail(&path);
+            // Instant lookup: only attach already-cached thumbnails; never decode
+            // full-res PNGs here so folders with 1000+ screenshots open instantly.
+            let thumbnail_path = cached_screenshot_thumbnail_only(&path, modified);
             items.push(ScreenshotItem {
-                name: path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("Screenshot")
-                    .to_string(),
+                name: file_name,
                 path: path.to_string_lossy().to_string(),
                 size_bytes: meta.len(),
                 created_at,
                 modified_epoch,
-                width,
-                height,
+                width: 0,
+                height: 0,
                 thumbnail_path,
             });
         }
+
         items.sort_by(|a, b| b.modified_epoch.cmp(&a.modified_epoch));
         items
     })
     .await
     .unwrap_or_default()
+}
+
+#[tauri::command]
+pub async fn prepare_screenshot_preview(path: String) -> ScreenshotPreview {
+    tauri::async_runtime::spawn_blocking(move || {
+        let Ok(link_meta) = fs::symlink_metadata(&path) else {
+            return ScreenshotPreview {
+                path,
+                width: 0,
+                height: 0,
+                thumbnail_path: None,
+            };
+        };
+        if link_meta.file_type().is_symlink() {
+            return ScreenshotPreview {
+                path,
+                width: 0,
+                height: 0,
+                thumbnail_path: None,
+            };
+        }
+        let root = screenshots_dir();
+        let canon_root = fs::canonicalize(&root).unwrap_or(root);
+        let Ok(canon_target) = fs::canonicalize(&path) else {
+            return ScreenshotPreview {
+                path,
+                width: 0,
+                height: 0,
+                thumbnail_path: None,
+            };
+        };
+        if !canon_target.starts_with(&canon_root) || !canon_target.is_file() {
+            return ScreenshotPreview {
+                path,
+                width: 0,
+                height: 0,
+                thumbnail_path: None,
+            };
+        }
+        let (width, height, thumbnail_path) = ensure_screenshot_thumbnail_and_dims(&canon_target);
+        ScreenshotPreview {
+            path,
+            width,
+            height,
+            thumbnail_path,
+        }
+    })
+    .await
+    .unwrap_or_else(|_| ScreenshotPreview {
+        path: String::new(),
+        width: 0,
+        height: 0,
+        thumbnail_path: None,
+    })
 }
 
 #[tauri::command]
