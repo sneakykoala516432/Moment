@@ -11,13 +11,18 @@ import {
   Droplets,
   Hash,
   Highlighter,
+  Image as ImageIcon,
+  Layers,
   Link2,
   Maximize2,
   MousePointer2,
+  PanelRightClose,
+  PanelRightOpen,
   Pen,
   Redo2,
   RotateCcw,
   Save,
+  SlidersHorizontal,
   Square,
   Trash2,
   Type,
@@ -547,8 +552,17 @@ export function ImageEditor({
   const [historyIdx, setHistoryIdx] = useState(0);
   const current = history[historyIdx] ?? { items: [], crop: null, resize: null };
 
-  // Image resize popover state
-  const [resizeOpen, setResizeOpen] = useState(false);
+  // Inspector & inline resize state
+  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [openSections, setOpenSections] = useState<{
+    appearance: boolean;
+    transform: boolean;
+    layers: boolean;
+  }>({
+    appearance: true,
+    transform: false,
+    layers: true,
+  });
   const [resizeW, setResizeW] = useState<number>(screenshot.width || 1280);
   const [resizeH, setResizeH] = useState<number>(screenshot.height || 720);
   const [resizeLock, setResizeLock] = useState(true);
@@ -1081,8 +1095,6 @@ export function ImageEditor({
         e.preventDefault();
         if (fontMenuOpen) {
           setFontMenuOpen(false);
-        } else if (resizeOpen) {
-          setResizeOpen(false);
         } else if (draftCrop) {
           setDraftCrop(null);
         } else if (selectedIds.size > 0) {
@@ -1428,6 +1440,36 @@ export function ImageEditor({
   const displayW = current.resize ? current.resize.w : baseW;
   const displayH = current.resize ? current.resize.h : baseH;
 
+  useEffect(() => {
+    setResizeW(displayW);
+    setResizeH(displayH);
+  }, [displayW, displayH]);
+
+  const toggleSection = (key: keyof typeof openSections) => {
+    setOpenSections((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+
+  const describeAnnotation = (a: Annotation): string => {
+    switch (a.type) {
+      case "arrow":
+        return "Arrow";
+      case "rect":
+        return a.filled ? "Filled Rectangle" : "Rectangle";
+      case "ellipse":
+        return a.filled ? "Filled Ellipse" : "Ellipse";
+      case "pen":
+        return "Pen Stroke";
+      case "highlighter":
+        return "Highlighter";
+      case "text":
+        return a.text.trim() ? `Text: ${a.text.trim()}` : "Text";
+      case "blur":
+        return a.mode === "pixelate" ? "Pixelate Region" : "Blur Region";
+      case "step":
+        return `Step #${a.num}`;
+    }
+  };
+
   const tools: { id: ToolId; label: string; kbd: string; icon: React.ReactNode }[] = [
     { id: "select", label: "Select / Move", kbd: "V", icon: <MousePointer2 size={15} /> },
     { id: "arrow", label: "Arrow", kbd: "A", icon: <ArrowUpRight size={15} /> },
@@ -1441,21 +1483,44 @@ export function ImageEditor({
     { id: "crop", label: "Crop", kbd: "C", icon: <Crop size={15} /> },
   ];
 
+  const activeToolInfo = tools.find((t) => t.id === tool);
+  const showColorControls =
+    tool !== "blur" && tool !== "crop" && (tool !== "select" || selectedIds.size > 0);
+  const showTextControls =
+    tool === "text" || current.items.some((a) => selectedIds.has(a.id) && a.type === "text");
+  const showStrokeSlider =
+    tool === "arrow" ||
+    tool === "rect" ||
+    tool === "ellipse" ||
+    tool === "pen" ||
+    tool === "highlighter" ||
+    tool === "text" ||
+    tool === "step";
+  const showFillToggle =
+    tool === "rect" ||
+    tool === "ellipse" ||
+    current.items.some((a) => selectedIds.has(a.id) && (a.type === "rect" || a.type === "ellipse"));
+
   return (
     <section
-      className="player-panel image-editor-panel"
+      className="player-panel image-editor-panel nle-editor"
       onClick={(e) => e.stopPropagation()}
     >
-      {/* Top Bar */}
-      <div className="editor-topbar">
+      {/* Top Workspace Bar */}
+      <div className="editor-topbar nle-topbar">
         <button type="button" className="btn btn-secondary btn-sm" onClick={onClose}>
           <ArrowLeft size={13} /> Back to Screenshots
         </button>
         <div className="editor-title-meta">
           <h3 title={screenshot.name}>{screenshot.name}</h3>
-          <span>
+          <span className="nle-meta-pill">
             {displayW} × {displayH}
           </span>
+          {current.items.length > 0 && (
+            <span>
+              {current.items.length} {current.items.length === 1 ? "layer" : "layers"}
+            </span>
+          )}
         </div>
         <div className="snip-controls">
           <button
@@ -1507,7 +1572,7 @@ export function ImageEditor({
             onClick={() => handleSave(true)}
             title="Overwrite the original image"
           >
-            <Check size={13} /> {saving ? "Saving..." : "Replace Original Image"}
+            <Check size={13} /> {saving ? "Saving..." : "Replace"}
           </button>
           <button
             type="button"
@@ -1516,459 +1581,656 @@ export function ImageEditor({
             onClick={() => handleSave(false)}
             title="Save as a new edited image"
           >
-            <Save size={13} /> {saving ? "Saving..." : "Save as New Image"}
+            <Save size={13} /> {saving ? "Saving..." : "Save Copy"}
           </button>
-        </div>
-      </div>
-
-      {/* Tools & Style Bar */}
-      <div className="image-editor-toolbar">
-        <div className="image-tool-group">
-          {tools.map((t) => (
-            <button
-              key={t.id}
-              type="button"
-              className={`image-tool-btn ${tool === t.id ? "is-active" : ""}`}
-              title={`${t.label} (${t.kbd})`}
-              onClick={() => {
-                setTool(t.id);
-                setResizeOpen(false);
-                if (t.id !== "crop") setDraftCrop(null);
-              }}
-            >
-              {t.icon}
-              <span>{t.label.split(" / ")[0]}</span>
-            </button>
-          ))}
-          <div className="image-resize-wrap">
-            <button
-              type="button"
-              className={`image-tool-btn ${resizeOpen || current.resize ? "is-active" : ""}`}
-              title="Resize output image dimensions"
-              onClick={(e) => {
-                e.stopPropagation();
-                if (!resizeOpen) {
-                  setResizeW(displayW);
-                  setResizeH(displayH);
-                }
-                setResizeOpen((v) => !v);
-              }}
-            >
-              <Maximize2 size={15} />
-              <span>Resize</span>
-            </button>
-            {resizeOpen && (
-              <div
-                className="image-resize-popover"
-                onClick={(e) => e.stopPropagation()}
-                onMouseDown={(e) => e.stopPropagation()}
-              >
-                <div className="image-resize-presets">
-                  {[100, 75, 50, 25].map((pct) => (
-                    <button
-                      key={pct}
-                      type="button"
-                      className="btn btn-secondary btn-sm"
-                      onClick={() => {
-                        setResizeW(Math.max(16, Math.round((baseW * pct) / 100)));
-                        setResizeH(Math.max(16, Math.round((baseH * pct) / 100)));
-                      }}
-                    >
-                      {pct}%
-                    </button>
-                  ))}
-                </div>
-                <div className="image-resize-inputs">
-                  <label>
-                    <span>W</span>
-                    <input
-                      type="number"
-                      min={16}
-                      max={7680}
-                      value={resizeW}
-                      onChange={(e) => {
-                        const w = Math.max(1, Number(e.target.value) || 1);
-                        setResizeW(w);
-                        if (resizeLock && baseW > 0) {
-                          setResizeH(Math.max(1, Math.round((w * baseH) / baseW)));
-                        }
-                      }}
-                    />
-                  </label>
-                  <button
-                    type="button"
-                    className={`btn btn-ghost btn-sm ${resizeLock ? "is-active-btn" : ""}`}
-                    title={resizeLock ? "Aspect ratio locked" : "Aspect ratio unlocked"}
-                    onClick={() => setResizeLock((v) => !v)}
-                  >
-                    {resizeLock ? <Link2 size={13} /> : <Unlink2 size={13} />}
-                  </button>
-                  <label>
-                    <span>H</span>
-                    <input
-                      type="number"
-                      min={16}
-                      max={4320}
-                      value={resizeH}
-                      onChange={(e) => {
-                        const h = Math.max(1, Number(e.target.value) || 1);
-                        setResizeH(h);
-                        if (resizeLock && baseH > 0) {
-                          setResizeW(Math.max(1, Math.round((h * baseW) / baseH)));
-                        }
-                      }}
-                    />
-                  </label>
-                </div>
-                <div className="image-resize-actions">
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-sm"
-                    onClick={() => setResizeOpen(false)}
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-primary btn-sm"
-                    onClick={() => {
-                      const w = Math.max(16, Math.min(7680, Math.round(resizeW)));
-                      const h = Math.max(16, Math.min(4320, Math.round(resizeH)));
-                      const nextResize = w === baseW && h === baseH ? null : { w, h };
-                      commitSnapshot(current.items, current.crop, nextResize);
-                      setResizeOpen(false);
-                    }}
-                  >
-                    <Check size={13} /> Apply
-                  </button>
-                </div>
-              </div>
-            )}
-          </div>
-        </div>
-
-        <div className="image-props-group">
-          {(tool !== "blur" && tool !== "crop" && (tool !== "select" || selectedIds.size > 0)) && (
-            <div className="image-swatches">
-              {SWATCHES.map((c) => (
-                <button
-                  key={c}
-                  type="button"
-                  className={`image-swatch ${color === c ? "is-active" : ""}`}
-                  style={{ backgroundColor: c }}
-                  onClick={() => applyColorChange(c)}
-                  title={selectedIds.size > 0 ? `Set selected color to ${c}` : c}
-                />
-              ))}
-              <CustomColorPicker
-                color={color}
-                isCustomActive={!SWATCHES.includes(color.toLowerCase())}
-                onChange={applyColorChange}
-              />
-            </div>
-          )}
-
-          {(tool === "text" ||
-            current.items.some((a) => selectedIds.has(a.id) && a.type === "text")) && (
-            <>
-              <div className="image-font-wrap" ref={fontWrapRef}>
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm image-font-trigger"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setFontSearch("");
-                    setFontMenuOpen((v) => !v);
-                  }}
-                  title="Choose text font"
-                >
-                  <span style={{ fontFamily: `"${fontFamily}", Inter, sans-serif` }}>
-                    {fontFamily}
-                  </span>
-                  <ChevronDown size={12} />
-                </button>
-                {fontMenuOpen && (
-                  <div
-                    className="image-font-popover"
-                    onClick={(e) => e.stopPropagation()}
-                    onMouseDown={(e) => e.stopPropagation()}
-                  >
-                    <input
-                      type="text"
-                      className="image-font-search"
-                      placeholder="Search computer fonts..."
-                      value={fontSearch}
-                      autoFocus
-                      onChange={(e) => setFontSearch(e.target.value)}
-                      onKeyDown={(e) => e.stopPropagation()}
-                    />
-                    <div className="image-font-list">
-                      {systemFonts
-                        .filter((f) =>
-                          f.toLowerCase().includes(fontSearch.trim().toLowerCase())
-                        )
-                        .slice(0, 120)
-                        .map((f) => (
-                          <button
-                            key={f}
-                            type="button"
-                            className={`context-item ${fontFamily === f ? "is-selected-font" : ""}`}
-                            style={{ fontFamily: `"${f}", Inter, sans-serif` }}
-                            onClick={() => {
-                              applyFontChange(f);
-                              setFontMenuOpen(false);
-                            }}
-                          >
-                            {fontFamily === f && <Check size={12} />}
-                            <span>{f}</span>
-                          </button>
-                        ))}
-                    </div>
-                  </div>
-                )}
-              </div>
-              <button
-                type="button"
-                className={`btn btn-sm ${textShadow ? "btn-primary" : "btn-secondary"}`}
-                onClick={applyShadowToggle}
-                title="Toggle drop shadow on text"
-              >
-                Shadow
-              </button>
-            </>
-          )}
-
-          {(tool === "arrow" ||
-            tool === "rect" ||
-            tool === "ellipse" ||
-            tool === "pen" ||
-            tool === "highlighter" ||
-            tool === "text" ||
-            tool === "step") && (
-            <label className="image-prop-slider">
-              <span>{tool === "text" ? "Size" : "Width"}</span>
-              <input
-                type="range"
-                min={2}
-                max={16}
-                step={1}
-                value={strokeSize}
-                onChange={(e) => setStrokeSize(Number(e.target.value))}
-              />
-            </label>
-          )}
-
-          {(tool === "rect" ||
-            tool === "ellipse" ||
-            current.items.some(
-              (a) => selectedIds.has(a.id) && (a.type === "rect" || a.type === "ellipse")
-            )) && (
-            <button
-              type="button"
-              className={`btn btn-sm ${filled ? "btn-primary" : "btn-secondary"}`}
-              onClick={applyFillToggle}
-            >
-              Fill
-            </button>
-          )}
-
-          {tool === "blur" && (
-            <>
-              <div className="image-seg-toggle">
-                <button
-                  type="button"
-                  className={blurMode === "pixelate" ? "is-active" : ""}
-                  onClick={() => setBlurMode("pixelate")}
-                >
-                  Pixelate
-                </button>
-                <button
-                  type="button"
-                  className={blurMode === "blur" ? "is-active" : ""}
-                  onClick={() => setBlurMode("blur")}
-                >
-                  Blur
-                </button>
-              </div>
-              <label className="image-prop-slider">
-                <span>Strength</span>
-                <input
-                  type="range"
-                  min={6}
-                  max={36}
-                  step={2}
-                  value={blurStrength}
-                  onChange={(e) => setBlurStrength(Number(e.target.value))}
-                />
-              </label>
-            </>
-          )}
-
-          {tool === "crop" && draftCrop && draftCrop.w >= 12 && draftCrop.h >= 12 && (
-            <div className="image-crop-actions">
-              <button
-                type="button"
-                className="btn btn-primary btn-sm"
-                onClick={applyDraftCrop}
-              >
-                <Check size={13} /> Apply Crop
-              </button>
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                onClick={() => setDraftCrop(null)}
-              >
-                <X size={13} /> Cancel
-              </button>
-            </div>
-          )}
-
-          {selectedIds.size > 0 && (
-            <button
-              type="button"
-              className="btn btn-danger btn-sm"
-              onClick={() => {
-                commitSnapshot(
-                  current.items.filter((a) => !selectedIds.has(a.id)),
-                  current.crop
-                );
-                setSelectedIds(new Set());
-              }}
-              title="Delete selected item(s) (Del)"
-            >
-              <Trash2 size={13} /> Delete
-              {selectedIds.size > 1 ? ` (${selectedIds.size})` : ""}
-            </button>
-          )}
         </div>
       </div>
 
       {errorMsg && <div className="error-inline">{errorMsg}</div>}
 
-      {/* Canvas Stage */}
-      <div
-        ref={stageRef}
-        className={`image-editor-stage ${isPanning ? "is-panning" : ""}`}
-        onWheel={handleStageWheel}
-        onMouseDown={handleStageMouseDown}
-      >
-        {loadingImg ? (
-          <div className="loading-state">Loading screenshot...</div>
-        ) : (
-          <div
-            className="image-canvas-wrap"
-            style={{
-              transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
-              transformOrigin: "center center",
-            }}
-          >
-            <canvas
-              ref={canvasRef}
-              className={`image-editor-canvas tool-${tool}`}
-              onMouseDown={handlePointerDown}
-              onMouseMove={handlePointerMove}
-              onMouseUp={handlePointerUp}
-              onMouseLeave={handlePointerUp}
-              onDoubleClick={(e) => {
-                const pt = toImagePoint(e.clientX, e.clientY);
-                if (!pt) return;
-                const pad = 10 * scaleFactor;
-                const hit = [...current.items]
-                  .reverse()
-                  .find((a) => a.type === "text" && hitTestAnnotation(a, pt, pad));
-                if (hit && hit.type === "text") {
-                  const sp = toScreenPoint(hit.x, hit.y);
-                  textInputSeqRef.current += 1;
-                  setSelectedIds(new Set());
-                  setColor(hit.color);
-                  setFontFamily(hit.fontFamily || "Inter");
-                  setTextShadow(hit.textShadow !== false);
-                  setTextInput({
-                    id: textInputSeqRef.current,
-                    editingAnnId: hit.id,
-                    imgX: hit.x,
-                    imgY: hit.y,
-                    screenX: sp.x,
-                    screenY: sp.y,
-                    fontSize: hit.fontSize,
-                    cssFontSize: Math.max(10, hit.fontSize * sp.scale),
-                    fontFamily: hit.fontFamily || "Inter",
-                    textShadow: hit.textShadow !== false,
-                    value: hit.text,
-                  });
-                }
+      {/* Premiere / Adobe Docked Studio Workspace: Tool Rail (Left) + Canvas Monitor (Center) + Properties (Right) */}
+      <div className="nle-workspace nle-image-workspace">
+        {/* Far Left: Vertical Tool Rail */}
+        <aside className="nle-panel nle-tool-rail" aria-label="Tools">
+          {tools.map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              className={`nle-rail-btn ${tool === t.id ? "is-active" : ""}`}
+              title={`${t.label} (${t.kbd})`}
+              aria-label={`${t.label} (${t.kbd})`}
+              onClick={() => {
+                setTool(t.id);
+                if (t.id !== "crop") setDraftCrop(null);
               }}
-            />
-            {textInput && (
-              <input
-                ref={textInputRef}
-                key={textInput.id}
-                type="text"
-                className="image-floating-text-input"
+            >
+              {t.icon}
+              <span className="nle-rail-kbd">{t.kbd}</span>
+            </button>
+          ))}
+        </aside>
+
+        {/* Center: Canvas Monitor Panel */}
+        <div className="nle-panel nle-monitor">
+          <div className="nle-panel-header">
+            <div className="nle-panel-header-left">
+              <div className="nle-panel-tab is-active">
+                <ImageIcon size={12} />
+                <span>Canvas</span>
+              </div>
+              {activeToolInfo && (
+                <span className="nle-panel-subtitle">
+                  {activeToolInfo.label} ({activeToolInfo.kbd})
+                </span>
+              )}
+            </div>
+            <div className="nle-panel-header-right">
+              {tool === "crop" && draftCrop && draftCrop.w >= 12 && draftCrop.h >= 12 && (
+                <div className="image-crop-actions">
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={applyDraftCrop}
+                  >
+                    <Check size={12} /> Apply Crop
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => setDraftCrop(null)}
+                  >
+                    <X size={12} /> Cancel
+                  </button>
+                </div>
+              )}
+              {!inspectorOpen && (
+                <button
+                  type="button"
+                  className="nle-panel-icon-btn"
+                  onClick={() => setInspectorOpen(true)}
+                  title="Show Properties & Layers"
+                >
+                  <PanelRightOpen size={13} />
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Canvas Stage */}
+          <div
+            ref={stageRef}
+            className={`image-editor-stage nle-monitor-stage ${isPanning ? "is-panning" : ""}`}
+            onWheel={handleStageWheel}
+            onMouseDown={handleStageMouseDown}
+          >
+            {loadingImg ? (
+              <div className="loading-state">Loading screenshot...</div>
+            ) : (
+              <div
+                className="image-canvas-wrap"
                 style={{
-                  left: textInput.screenX,
-                  top: textInput.screenY,
-                  fontSize: `${textInput.cssFontSize}px`,
-                  fontFamily: `"${textInput.fontFamily}", Inter, system-ui, -apple-system, sans-serif`,
-                  textShadow: textInput.textShadow
-                    ? "0 1px 4px rgba(0, 0, 0, 0.72)"
-                    : "none",
-                  width: `${Math.max(4, textInput.value.length + 1)}ch`,
-                  color,
+                  transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+                  transformOrigin: "center center",
                 }}
-                value={textInput.value}
-                onMouseDown={(e) => e.stopPropagation()}
-                onClick={(e) => e.stopPropagation()}
-                onChange={(e) =>
-                  setTextInput((prev) => (prev ? { ...prev, value: e.target.value } : null))
-                }
-                onKeyDown={(e) => {
-                  e.stopPropagation();
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    commitTextInput();
-                  } else if (e.key === "Escape") {
-                    e.preventDefault();
-                    setTextInput(null);
-                  }
-                }}
-                onBlur={commitTextInput}
-              />
+              >
+                <canvas
+                  ref={canvasRef}
+                  className={`image-editor-canvas tool-${tool}`}
+                  onMouseDown={handlePointerDown}
+                  onMouseMove={handlePointerMove}
+                  onMouseUp={handlePointerUp}
+                  onMouseLeave={handlePointerUp}
+                  onDoubleClick={(e) => {
+                    const pt = toImagePoint(e.clientX, e.clientY);
+                    if (!pt) return;
+                    const pad = 10 * scaleFactor;
+                    const hit = [...current.items]
+                      .reverse()
+                      .find((a) => a.type === "text" && hitTestAnnotation(a, pt, pad));
+                    if (hit && hit.type === "text") {
+                      const sp = toScreenPoint(hit.x, hit.y);
+                      textInputSeqRef.current += 1;
+                      setSelectedIds(new Set());
+                      setColor(hit.color);
+                      setFontFamily(hit.fontFamily || "Inter");
+                      setTextShadow(hit.textShadow !== false);
+                      setTextInput({
+                        id: textInputSeqRef.current,
+                        editingAnnId: hit.id,
+                        imgX: hit.x,
+                        imgY: hit.y,
+                        screenX: sp.x,
+                        screenY: sp.y,
+                        fontSize: hit.fontSize,
+                        cssFontSize: Math.max(10, hit.fontSize * sp.scale),
+                        fontFamily: hit.fontFamily || "Inter",
+                        textShadow: hit.textShadow !== false,
+                        value: hit.text,
+                      });
+                    }
+                  }}
+                />
+                {textInput && (
+                  <input
+                    ref={textInputRef}
+                    key={textInput.id}
+                    type="text"
+                    className="image-floating-text-input"
+                    style={{
+                      left: textInput.screenX,
+                      top: textInput.screenY,
+                      fontSize: `${textInput.cssFontSize}px`,
+                      fontFamily: `"${textInput.fontFamily}", Inter, system-ui, -apple-system, sans-serif`,
+                      textShadow: textInput.textShadow
+                        ? "0 1px 4px rgba(0, 0, 0, 0.72)"
+                        : "none",
+                      width: `${Math.max(4, textInput.value.length + 1)}ch`,
+                      color,
+                    }}
+                    value={textInput.value}
+                    onMouseDown={(e) => e.stopPropagation()}
+                    onClick={(e) => e.stopPropagation()}
+                    onChange={(e) =>
+                      setTextInput((prev) => (prev ? { ...prev, value: e.target.value } : null))
+                    }
+                    onKeyDown={(e) => {
+                      e.stopPropagation();
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        commitTextInput();
+                      } else if (e.key === "Escape") {
+                        e.preventDefault();
+                        setTextInput(null);
+                      }
+                    }}
+                    onBlur={commitTextInput}
+                  />
+                )}
+              </div>
             )}
           </div>
-        )}
 
-        {/* Zoom & Pan Floating Controls */}
-        <div
-          className="image-zoom-bar"
-          onClick={(e) => e.stopPropagation()}
-          onMouseDown={(e) => e.stopPropagation()}
-        >
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm"
-            onClick={() => setZoom((z) => Math.max(0.25, Number((z / 1.25).toFixed(2))))}
-            title="Zoom out"
-          >
-            <ZoomOut size={13} />
-          </button>
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm image-zoom-pct"
-            onClick={resetView}
-            title="Reset zoom & pan (Middle-click drag to pan)"
-          >
-            {Math.round(zoom * 100)}%
-          </button>
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm"
-            onClick={() => setZoom((z) => Math.min(8, Number((z * 1.25).toFixed(2))))}
-            title="Zoom in"
-          >
-            <ZoomIn size={13} />
-          </button>
+          {/* Docked Monitor Footer with Zoom Controls */}
+          <div className="nle-monitor-footer">
+            <span className="nle-footer-hint">
+              {displayW} × {displayH} px • Scroll to zoom • Middle-drag to pan
+            </span>
+            <div className="nle-zoom-controls">
+              <button
+                type="button"
+                className="nle-tbtn"
+                onClick={() => setZoom((z) => Math.max(0.25, Number((z / 1.25).toFixed(2))))}
+                title="Zoom out"
+              >
+                <ZoomOut size={13} />
+              </button>
+              <button
+                type="button"
+                className="nle-zoom-readout"
+                onClick={resetView}
+                title="Reset zoom & pan to Fit"
+              >
+                {Math.round(zoom * 100)}%
+              </button>
+              <button
+                type="button"
+                className="nle-tbtn"
+                onClick={() => setZoom((z) => Math.min(8, Number((z * 1.25).toFixed(2))))}
+                title="Zoom in"
+              >
+                <ZoomIn size={13} />
+              </button>
+            </div>
+          </div>
         </div>
+
+        {/* Right: Docked Properties & Layers Inspector */}
+        {inspectorOpen && (
+          <aside className="nle-panel nle-inspector" aria-label="Properties and Layers">
+            <div className="nle-panel-header">
+              <div className="nle-panel-tab is-active">
+                <SlidersHorizontal size={12} />
+                <span>Properties</span>
+              </div>
+              <button
+                type="button"
+                className="nle-panel-icon-btn"
+                onClick={() => setInspectorOpen(false)}
+                title="Collapse Properties"
+              >
+                <PanelRightClose size={13} />
+              </button>
+            </div>
+
+            <div className="nle-inspector-body">
+              {/* Section 1: Tool Appearance */}
+              <div className="nle-section">
+                <button
+                  type="button"
+                  className="nle-section-head"
+                  onClick={() => toggleSection("appearance")}
+                >
+                  <ChevronDown
+                    size={12}
+                    className={`nle-chevron ${openSections.appearance ? "is-open" : ""}`}
+                  />
+                  <span>Appearance</span>
+                  {activeToolInfo && (
+                    <span className="nle-active-tag is-muted">
+                      {activeToolInfo.label.split(" / ")[0]}
+                    </span>
+                  )}
+                </button>
+                {openSections.appearance && (
+                  <div className="nle-section-content">
+                    {showColorControls && (
+                      <div className="nle-field">
+                        <span className="nle-field-label">Color</span>
+                        <div className="image-swatches nle-swatches-wrap">
+                          {SWATCHES.map((c) => (
+                            <button
+                              key={c}
+                              type="button"
+                              className={`image-swatch ${color === c ? "is-active" : ""}`}
+                              style={{ backgroundColor: c }}
+                              onClick={() => applyColorChange(c)}
+                              title={selectedIds.size > 0 ? `Set selected color to ${c}` : c}
+                            />
+                          ))}
+                          <CustomColorPicker
+                            color={color}
+                            isCustomActive={!SWATCHES.includes(color.toLowerCase())}
+                            onChange={applyColorChange}
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    {showStrokeSlider && (
+                      <div className="nle-field">
+                        <div className="nle-kv-row">
+                          <span>{tool === "text" ? "Font Size" : "Stroke Width"}</span>
+                          <strong>{strokeSize}px</strong>
+                        </div>
+                        <input
+                          type="range"
+                          className="nle-range"
+                          min={2}
+                          max={16}
+                          step={1}
+                          value={strokeSize}
+                          onChange={(e) => setStrokeSize(Number(e.target.value))}
+                        />
+                      </div>
+                    )}
+
+                    {showFillToggle && (
+                      <div className="nle-field">
+                        <span className="nle-field-label">Shape Style</span>
+                        <div className="nle-seg-row">
+                          <button
+                            type="button"
+                            className={`nle-seg-btn ${!filled ? "is-active" : ""}`}
+                            onClick={() => {
+                              if (filled) applyFillToggle();
+                            }}
+                          >
+                            Outline
+                          </button>
+                          <button
+                            type="button"
+                            className={`nle-seg-btn ${filled ? "is-active" : ""}`}
+                            onClick={() => {
+                              if (!filled) applyFillToggle();
+                            }}
+                          >
+                            Filled
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {showTextControls && (
+                      <>
+                        <div className="nle-field">
+                          <span className="nle-field-label">Font Family</span>
+                          <div className="image-font-wrap nle-font-wrap" ref={fontWrapRef}>
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-sm image-font-trigger nle-full-btn"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setFontSearch("");
+                                setFontMenuOpen((v) => !v);
+                              }}
+                              title="Choose text font"
+                            >
+                              <span style={{ fontFamily: `"${fontFamily}", Inter, sans-serif` }}>
+                                {fontFamily}
+                              </span>
+                              <ChevronDown size={12} />
+                            </button>
+                            {fontMenuOpen && (
+                              <div
+                                className="image-font-popover nle-font-popover"
+                                onClick={(e) => e.stopPropagation()}
+                                onMouseDown={(e) => e.stopPropagation()}
+                              >
+                                <input
+                                  type="text"
+                                  className="image-font-search"
+                                  placeholder="Search computer fonts..."
+                                  value={fontSearch}
+                                  autoFocus
+                                  onChange={(e) => setFontSearch(e.target.value)}
+                                  onKeyDown={(e) => e.stopPropagation()}
+                                />
+                                <div className="image-font-list">
+                                  {systemFonts
+                                    .filter((f) =>
+                                      f.toLowerCase().includes(fontSearch.trim().toLowerCase())
+                                    )
+                                    .slice(0, 120)
+                                    .map((f) => (
+                                      <button
+                                        key={f}
+                                        type="button"
+                                        className={`context-item ${fontFamily === f ? "is-selected-font" : ""}`}
+                                        style={{ fontFamily: `"${f}", Inter, sans-serif` }}
+                                        onClick={() => {
+                                          applyFontChange(f);
+                                          setFontMenuOpen(false);
+                                        }}
+                                      >
+                                        {fontFamily === f && <Check size={12} />}
+                                        <span>{f}</span>
+                                      </button>
+                                    ))}
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                        <div className="nle-field">
+                          <span className="nle-field-label">Text Shadow</span>
+                          <div className="nle-seg-row">
+                            <button
+                              type="button"
+                              className={`nle-seg-btn ${textShadow ? "is-active" : ""}`}
+                              onClick={() => {
+                                if (!textShadow) applyShadowToggle();
+                              }}
+                            >
+                              On
+                            </button>
+                            <button
+                              type="button"
+                              className={`nle-seg-btn ${!textShadow ? "is-active" : ""}`}
+                              onClick={() => {
+                                if (textShadow) applyShadowToggle();
+                              }}
+                            >
+                              Off
+                            </button>
+                          </div>
+                        </div>
+                      </>
+                    )}
+
+                    {tool === "blur" && (
+                      <>
+                        <div className="nle-field">
+                          <span className="nle-field-label">Redaction Mode</span>
+                          <div className="nle-seg-row">
+                            <button
+                              type="button"
+                              className={`nle-seg-btn ${blurMode === "pixelate" ? "is-active" : ""}`}
+                              onClick={() => setBlurMode("pixelate")}
+                            >
+                              Pixelate
+                            </button>
+                            <button
+                              type="button"
+                              className={`nle-seg-btn ${blurMode === "blur" ? "is-active" : ""}`}
+                              onClick={() => setBlurMode("blur")}
+                            >
+                              Gaussian Blur
+                            </button>
+                          </div>
+                        </div>
+                        <div className="nle-field">
+                          <div className="nle-kv-row">
+                            <span>Strength</span>
+                            <strong>{blurStrength}</strong>
+                          </div>
+                          <input
+                            type="range"
+                            className="nle-range"
+                            min={6}
+                            max={36}
+                            step={2}
+                            value={blurStrength}
+                            onChange={(e) => setBlurStrength(Number(e.target.value))}
+                          />
+                        </div>
+                      </>
+                    )}
+
+                    {tool === "crop" && (
+                      <div className="nle-empty-note">
+                        Drag on the canvas to select a crop region, then press <code>Enter</code> or click <strong>Apply Crop</strong>.
+                      </div>
+                    )}
+
+                    {tool === "select" && selectedIds.size === 0 && (
+                      <div className="nle-empty-note">
+                        Click or drag-select an annotation on the canvas, or pick a layer below to edit it.
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Section 2: Transform & Resize */}
+              <div className="nle-section">
+                <button
+                  type="button"
+                  className="nle-section-head"
+                  onClick={() => toggleSection("transform")}
+                >
+                  <ChevronDown
+                    size={12}
+                    className={`nle-chevron ${openSections.transform ? "is-open" : ""}`}
+                  />
+                  <Maximize2 size={12} />
+                  <span>Canvas &amp; Resize</span>
+                  {(current.resize || current.crop) && (
+                    <span className="nle-active-tag">Edited</span>
+                  )}
+                </button>
+                {openSections.transform && (
+                  <div className="nle-section-content">
+                    <div className="nle-seg-row">
+                      {[100, 75, 50, 25].map((pct) => (
+                        <button
+                          key={pct}
+                          type="button"
+                          className="nle-seg-btn"
+                          onClick={() => {
+                            setResizeW(Math.max(16, Math.round((baseW * pct) / 100)));
+                            setResizeH(Math.max(16, Math.round((baseH * pct) / 100)));
+                          }}
+                        >
+                          {pct}%
+                        </button>
+                      ))}
+                    </div>
+                    <div className="image-resize-inputs nle-resize-inputs">
+                      <label>
+                        <span>W</span>
+                        <input
+                          type="number"
+                          min={16}
+                          max={7680}
+                          value={resizeW}
+                          onChange={(e) => {
+                            const w = Math.max(1, Number(e.target.value) || 1);
+                            setResizeW(w);
+                            if (resizeLock && baseW > 0) {
+                              setResizeH(Math.max(1, Math.round((w * baseH) / baseW)));
+                            }
+                          }}
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        className={`btn btn-ghost btn-sm ${resizeLock ? "is-active-btn" : ""}`}
+                        title={resizeLock ? "Aspect ratio locked" : "Aspect ratio unlocked"}
+                        onClick={() => setResizeLock((v) => !v)}
+                      >
+                        {resizeLock ? <Link2 size={12} /> : <Unlink2 size={12} />}
+                      </button>
+                      <label>
+                        <span>H</span>
+                        <input
+                          type="number"
+                          min={16}
+                          max={4320}
+                          value={resizeH}
+                          onChange={(e) => {
+                            const h = Math.max(1, Number(e.target.value) || 1);
+                            setResizeH(h);
+                            if (resizeLock && baseH > 0) {
+                              setResizeW(Math.max(1, Math.round((h * baseW) / baseH)));
+                            }
+                          }}
+                        />
+                      </label>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm nle-full-btn"
+                      onClick={() => {
+                        const w = Math.max(16, Math.min(7680, Math.round(resizeW)));
+                        const h = Math.max(16, Math.min(4320, Math.round(resizeH)));
+                        const nextResize = w === baseW && h === baseH ? null : { w, h };
+                        commitSnapshot(current.items, current.crop, nextResize);
+                      }}
+                    >
+                      <Check size={12} /> Apply Dimensions
+                    </button>
+                    {current.crop && (
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm nle-full-btn"
+                        onClick={() => commitSnapshot(current.items, null, current.resize)}
+                      >
+                        <RotateCcw size={12} /> Clear Crop
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Section 3: Layers / Objects */}
+              <div className="nle-section">
+                <button
+                  type="button"
+                  className="nle-section-head"
+                  onClick={() => toggleSection("layers")}
+                >
+                  <ChevronDown
+                    size={12}
+                    className={`nle-chevron ${openSections.layers ? "is-open" : ""}`}
+                  />
+                  <Layers size={12} />
+                  <span>Layers</span>
+                  {current.items.length > 0 && (
+                    <span className="nle-active-tag">{current.items.length}</span>
+                  )}
+                </button>
+                {openSections.layers && (
+                  <div className="nle-section-content">
+                    {selectedIds.size > 0 && (
+                      <button
+                        type="button"
+                        className="btn btn-danger btn-sm nle-full-btn"
+                        onClick={() => {
+                          commitSnapshot(
+                            current.items.filter((a) => !selectedIds.has(a.id)),
+                            current.crop
+                          );
+                          setSelectedIds(new Set());
+                        }}
+                        title="Delete selected item(s) (Del)"
+                      >
+                        <Trash2 size={12} /> Delete Selected
+                        {selectedIds.size > 1 ? ` (${selectedIds.size})` : ""}
+                      </button>
+                    )}
+                    {current.items.length === 0 ? (
+                      <div className="nle-empty-note">
+                        Pick a tool from the left rail to annotate your screenshot.
+                      </div>
+                    ) : (
+                      <div className="nle-layer-list">
+                        {[...current.items].reverse().map((item) => {
+                          const isSel = selectedIds.has(item.id);
+                          const swatchColor = item.type === "blur" ? null : item.color;
+                          return (
+                            <div
+                              key={item.id}
+                              className={`nle-layer-row ${isSel ? "is-selected" : ""}`}
+                            >
+                              <button
+                                type="button"
+                                className="nle-layer-select"
+                                onClick={() => {
+                                  setTool("select");
+                                  setSelectedIds(new Set([item.id]));
+                                }}
+                              >
+                                {swatchColor ? (
+                                  <span
+                                    className="nle-layer-dot"
+                                    style={{ backgroundColor: swatchColor }}
+                                  />
+                                ) : (
+                                  <Droplets size={11} />
+                                )}
+                                <span className="nle-layer-name">
+                                  {describeAnnotation(item)}
+                                </span>
+                              </button>
+                              <button
+                                type="button"
+                                className="nle-panel-icon-btn"
+                                title="Delete layer"
+                                onClick={() => {
+                                  commitSnapshot(
+                                    current.items.filter((a) => a.id !== item.id),
+                                    current.crop
+                                  );
+                                  setSelectedIds((prev) => {
+                                    const next = new Set(prev);
+                                    next.delete(item.id);
+                                    return next;
+                                  });
+                                }}
+                              >
+                                <Trash2 size={11} />
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          </aside>
+        )}
       </div>
     </section>
   );

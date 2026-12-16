@@ -5852,3 +5852,714 @@ body.tray-menu-mode #root {
   gap: 8px;
   flex-shrink: 0;
 }
+
+/* Premiere Pro-Inspired NLE Docked Workspace (Video & Image Editors) */
+.player-panel.nle-editor {
+  height: 100%;
+  min-height: 0;
+  padding: 0;
+  gap: 6px;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+}
+
+.player-panel.nle-editor:fullscreen {
+  background: var(--bg);
+  padding: 10px 12px;
+}
+
+.nle-topbar {
+  padding: 6px 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+
+.nle-meta-pill {
+  padding: 2px 7px;
+  border-radius: 5px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--text-secondary) !important;
+  font-family: "Cascadia Code", Consolas, monospace;
+  font-size: 11px !important;
+  font-variant-numeric: tabular-nums;
+}
+
+.nle-workspace {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+}
+
+.nle-panel {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.nle-panel-header {
+  height: 30px;
+  padding: 0 8px;
+  background: color-mix(in srgb, var(--bg) 52%, var(--surface));
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.nle-panel-header-left,
+.nle-panel-header-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.nle-panel-tab {
+  height: 30px;
+  padding: 0 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+  border-bottom: 2px solid transparent;
+  box-sizing: border-box;
+  white-space: nowrap;
+}
+
+.nle-panel-tab.is-active {
+  color: var(--text);
+  border-bottom-color: var(--accent);
+}
+
+.nle-panel-subtitle {
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.nle-panel-icon-btn {
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.nle-panel-icon-btn:hover {
+  background: var(--surface-2);
+  border-color: var(--border);
+  color: var(--text);
+}
+
+/* Left / Right Docked Inspector (Effect Controls / Properties) */
+.nle-inspector {
+  width: 268px;
+  flex-shrink: 0;
+}
+
+.nle-inspector-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 4px 0 8px;
+}
+
+.nle-section {
+  border-bottom: 1px solid var(--border);
+}
+
+.nle-section:last-child {
+  border-bottom: none;
+}
+
+.nle-section-head {
+  width: 100%;
+  padding: 7px 10px;
+  background: transparent;
+  border: none;
+  color: var(--text);
+  font-size: 11.5px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  text-align: left;
+  transition: background 120ms ease;
+}
+
+.nle-section-head:hover {
+  background: color-mix(in srgb, var(--surface-2) 70%, transparent);
+}
+
+.nle-chevron {
+  color: var(--muted);
+  transform: rotate(-90deg);
+  transition: transform 140ms ease;
+  flex-shrink: 0;
+}
+
+.nle-chevron.is-open {
+  transform: rotate(0deg);
+}
+
+.nle-active-tag {
+  margin-left: auto;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  color: var(--accent);
+}
+
+.nle-active-tag.is-muted {
+  background: var(--surface-2);
+  color: var(--muted);
+}
+
+.nle-section-content {
+  padding: 2px 10px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.nle-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.nle-field-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+
+.nle-kv-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.nle-kv-row strong {
+  color: var(--text);
+  font-family: "Cascadia Code", Consolas, monospace;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.nle-chip-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.nle-choice-btn {
+  padding: 5px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.nle-choice-btn:hover {
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+
+.nle-choice-btn.is-active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg, #09090b);
+  font-weight: 600;
+}
+
+.nle-seg-row {
+  display: flex;
+  gap: 3px;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+}
+
+.nle-seg-btn {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 3px;
+  border-radius: 5px;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.nle-seg-btn:hover {
+  color: var(--text);
+  background: var(--surface-2);
+}
+
+.nle-seg-btn.is-active {
+  background: var(--accent);
+  color: var(--accent-fg, #09090b);
+  font-weight: 600;
+}
+
+.nle-range {
+  width: 100%;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.nle-full-btn {
+  width: 100%;
+  justify-content: center;
+}
+
+.nle-empty-note {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.nle-empty-note code {
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 10.5px;
+}
+
+.nle-marker-list,
+.nle-layer-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.nle-marker-row,
+.nle-layer-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 4px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+}
+
+.nle-layer-row.is-selected {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, var(--surface-2));
+}
+
+.nle-marker-jump,
+.nle-layer-select {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 5px;
+  background: transparent;
+  border: none;
+  color: var(--text);
+  font-size: 11.5px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.nle-marker-jump code {
+  margin-left: auto;
+  font-size: 10.5px;
+  color: var(--accent);
+  font-family: "Cascadia Code", Consolas, monospace;
+}
+
+.nle-layer-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.3);
+  flex-shrink: 0;
+}
+
+.nle-layer-name {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Center Program / Canvas Monitor */
+.nle-monitor {
+  flex: 1;
+  min-width: 0;
+}
+
+.nle-monitor-stage {
+  flex: 1;
+  min-height: 150px;
+  border-radius: 0 !important;
+  border: none !important;
+}
+
+.nle-editor .clip-video {
+  max-height: 100%;
+  border-radius: 0;
+}
+
+.nle-monitor-footer {
+  height: 38px;
+  padding: 0 12px;
+  background: color-mix(in srgb, var(--bg) 50%, var(--surface));
+  border-top: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.nle-timecode {
+  font-family: "Cascadia Code", Consolas, monospace;
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  min-width: 58px;
+}
+
+.nle-timecode.is-current {
+  color: var(--accent);
+}
+
+.nle-timecode.is-duration {
+  color: var(--muted);
+  text-align: right;
+}
+
+.nle-transport-center {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.nle-tbtn {
+  width: 28px;
+  height: 26px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.nle-tbtn:hover {
+  background: var(--surface-2);
+  border-color: var(--border);
+  color: var(--text);
+}
+
+.nle-tbtn.is-play {
+  width: 34px;
+  background: var(--surface-2);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.nle-tbtn.is-play:hover {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg, #09090b);
+}
+
+.nle-tbtn.is-active,
+.nle-tbtn.is-bookmark {
+  background: color-mix(in srgb, var(--accent) 18%, var(--surface-2));
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  color: var(--accent);
+}
+
+.nle-tbtn-mark {
+  font-family: "Cascadia Code", Consolas, monospace;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.nle-tsep {
+  width: 1px;
+  height: 16px;
+  background: var(--border);
+  margin: 0 3px;
+}
+
+/* Premiere-Style Sequence Timeline Panel */
+.nle-timeline-panel {
+  flex-shrink: 0;
+}
+
+.nle-timeline-shell {
+  border: none;
+  border-radius: 0;
+}
+
+.nle-ruler-timecode {
+  font-family: "Cascadia Code", Consolas, monospace;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+
+.nle-ruler-hint {
+  font-size: 10px;
+  color: var(--muted);
+}
+
+.lane-sidebar-video,
+.nle-video-track {
+  height: 30px;
+}
+
+.nle-video-track {
+  background: var(--bg);
+  padding: 3px 2px;
+  display: flex;
+  align-items: center;
+}
+
+.nle-video-clip-bar {
+  width: 100%;
+  height: 100%;
+  padding: 0 8px;
+  border-radius: 4px;
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, #3b82f6 36%, var(--surface-2)),
+    color-mix(in srgb, #2563eb 28%, var(--surface))
+  );
+  border: 1px solid color-mix(in srgb, #60a5fa 45%, transparent);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.nle-clip-bar-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.nle-clip-bar-tag {
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: rgba(0, 0, 0, 0.35);
+  color: #e0f2fe;
+  font-size: 9.5px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.nle-track-badge {
+  min-width: 22px;
+  height: 17px;
+  padding: 0 4px;
+  border-radius: 3px;
+  font-family: "Cascadia Code", Consolas, monospace;
+  font-size: 10px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.nle-track-badge.is-video {
+  background: rgba(59, 130, 246, 0.22);
+  color: #60a5fa;
+  border: 1px solid rgba(96, 165, 250, 0.35);
+}
+
+.nle-track-badge.is-audio {
+  background: rgba(20, 184, 166, 0.2);
+  color: #2dd4bf;
+  border: 1px solid rgba(45, 212, 191, 0.35);
+}
+
+/* Vertical Adobe-Style Tool Rail for Image Editor */
+.nle-tool-rail {
+  width: 48px;
+  flex-shrink: 0;
+  padding: 6px 5px;
+  align-items: center;
+  gap: 4px;
+  overflow-y: auto;
+}
+
+.nle-rail-btn {
+  position: relative;
+  width: 36px;
+  height: 34px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.nle-rail-btn:hover {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.nle-rail-btn.is-active {
+  background: color-mix(in srgb, var(--accent) 18%, var(--surface-2));
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  color: var(--text);
+}
+
+.nle-rail-btn.is-active::before {
+  content: "";
+  position: absolute;
+  left: -5px;
+  top: 7px;
+  bottom: 7px;
+  width: 2.5px;
+  border-radius: 0 2px 2px 0;
+  background: var(--accent);
+}
+
+.nle-rail-kbd {
+  position: absolute;
+  right: 3px;
+  bottom: 2px;
+  font-size: 8px;
+  font-weight: 700;
+  color: var(--muted);
+  line-height: 1;
+  pointer-events: none;
+}
+
+.nle-rail-btn.is-active .nle-rail-kbd {
+  color: var(--accent);
+}
+
+.nle-swatches-wrap {
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.nle-font-wrap {
+  width: 100%;
+}
+
+.nle-font-popover {
+  left: 0;
+  right: 0;
+  width: auto;
+}
+
+.nle-resize-inputs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.nle-resize-inputs label {
+  flex: 1;
+  min-width: 0;
+}
+
+.nle-resize-inputs input {
+  width: 100%;
+  min-width: 0;
+}
+
+.nle-footer-hint {
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.nle-zoom-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.nle-zoom-readout {
+  min-width: 48px;
+  height: 26px;
+  padding: 0 6px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  font-family: "Cascadia Code", Consolas, monospace;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.nle-zoom-readout:hover {
+  border-color: var(--border-strong);
+}
