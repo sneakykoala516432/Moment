@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { Camera, Clock, Film, Image, Play } from "lucide-react";
 import type {
@@ -13,11 +13,26 @@ interface HomeViewProps {
   status: RecorderStatus;
   clips: ClipItem[];
   screenshots: ScreenshotItem[];
+  totalClipsCount?: number;
+  totalScreenshotsCount?: number;
+  onRequestClipPreviews?: (paths: string[]) => void;
+  onRequestScreenshotPreviews?: (paths: string[]) => void;
   onNavigateTab: (tab: "clips" | "screenshots" | "settings") => void;
 }
 
 const RECENT_MIN_CARD_W = 210;
 const RECENT_GRID_GAP = 12;
+const RECENT_COLS_KEY = "moment_home_recent_cols";
+
+function readCachedRecentCols(): number {
+  try {
+    const n = Number(localStorage.getItem(RECENT_COLS_KEY));
+    if (Number.isFinite(n) && n >= 2 && n <= 12) return Math.floor(n);
+  } catch {
+    // ignore
+  }
+  return 4;
+}
 
 function calcColumnsForWidth(width: number): number {
   if (!Number.isFinite(width) || width <= 0) return 4;
@@ -55,15 +70,20 @@ function formatClipDuration(seconds: number | null): string {
   return `${m}:${s.toString().padStart(2, "0")}`;
 }
 
-export function HomeView({
+export const HomeView = memo(function HomeView({
   profile,
   status,
   clips,
   screenshots,
+  totalClipsCount,
+  totalScreenshotsCount,
+  onRequestClipPreviews,
+  onRequestScreenshotPreviews,
   onNavigateTab,
 }: HomeViewProps) {
   const rootRef = useRef<HTMLDivElement | null>(null);
-  const [recentCols, setRecentCols] = useState<number>(4);
+  const [recentCols, setRecentCols] = useState<number>(readCachedRecentCols);
+  const [brokenThumbs, setBrokenThumbs] = useState<Set<string>>(() => new Set());
 
   useLayoutEffect(() => {
     const el = rootRef.current;
@@ -71,7 +91,17 @@ export function HomeView({
     const updateCols = () => {
       const w = el.clientWidth;
       if (w > 0) {
-        setRecentCols(calcColumnsForWidth(w));
+        const next = calcColumnsForWidth(w);
+        setRecentCols((prev) => {
+          if (prev !== next) {
+            try {
+              localStorage.setItem(RECENT_COLS_KEY, String(next));
+            } catch {
+              // ignore
+            }
+          }
+          return next;
+        });
       }
     };
     updateCols();
@@ -84,15 +114,50 @@ export function HomeView({
     const onResize = () => {
       const el = rootRef.current;
       if (el && el.clientWidth > 0) {
-        setRecentCols(calcColumnsForWidth(el.clientWidth));
+        const next = calcColumnsForWidth(el.clientWidth);
+        setRecentCols((prev) => {
+          if (prev !== next) {
+            try {
+              localStorage.setItem(RECENT_COLS_KEY, String(next));
+            } catch {
+              // ignore
+            }
+          }
+          return next;
+        });
       }
     };
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
   }, []);
 
-  const recentClips = clips.slice(0, recentCols);
-  const recentShots = screenshots.slice(0, recentCols);
+  const recentClips = useMemo(() => clips.slice(0, recentCols), [clips, recentCols]);
+  const recentShots = useMemo(
+    () => screenshots.slice(0, recentCols),
+    [screenshots, recentCols]
+  );
+  const displayClipsCount = totalClipsCount ?? clips.length;
+  const displayShotsCount = totalScreenshotsCount ?? screenshots.length;
+
+  useEffect(() => {
+    if (!onRequestClipPreviews || recentClips.length === 0) return;
+    const needed = recentClips
+      .filter((c) => !c.thumbnail_path || c.duration_seconds === null)
+      .map((c) => c.path);
+    if (needed.length > 0) {
+      onRequestClipPreviews(needed);
+    }
+  }, [recentClips, onRequestClipPreviews]);
+
+  useEffect(() => {
+    if (!onRequestScreenshotPreviews || recentShots.length === 0) return;
+    const needed = recentShots
+      .filter((s) => !s.thumbnail_path || s.width === 0 || s.height === 0)
+      .map((s) => s.path);
+    if (needed.length > 0) {
+      onRequestScreenshotPreviews(needed);
+    }
+  }, [recentShots, onRequestScreenshotPreviews]);
 
   const statusText =
     status.mode === "recording"
@@ -141,7 +206,7 @@ export function HomeView({
             {profile.total_clips_captured.toLocaleString()}
           </div>
           <div className="home-stat-sub">
-            {clips.length.toLocaleString()} currently in library
+            {displayClipsCount.toLocaleString()} currently in library
           </div>
         </button>
 
@@ -160,7 +225,7 @@ export function HomeView({
             {profile.total_screenshots_captured.toLocaleString()}
           </div>
           <div className="home-stat-sub">
-            {screenshots.length.toLocaleString()} currently in library
+            {displayShotsCount.toLocaleString()} currently in library
           </div>
         </button>
 
@@ -190,7 +255,7 @@ export function HomeView({
               className="home-section-link"
               onClick={() => onNavigateTab("clips")}
             >
-              View all ({clips.length})
+              View all ({displayClipsCount})
             </button>
           </div>
           <div className="home-recent-grid" style={recentGridStyle}>
@@ -202,12 +267,18 @@ export function HomeView({
                 onClick={() => onNavigateTab("clips")}
               >
                 <div className="home-recent-thumb">
-                  {clip.thumbnail_path ? (
+                  {clip.thumbnail_path && !brokenThumbs.has(clip.thumbnail_path) ? (
                     <img
                       src={convertFileSrc(clip.thumbnail_path)}
                       alt={clip.name}
-                      loading="lazy"
+                      decoding="async"
                       draggable={false}
+                      onError={() => {
+                        const bad = clip.thumbnail_path;
+                        if (bad) {
+                          setBrokenThumbs((prev) => new Set(prev).add(bad));
+                        }
+                      }}
                     />
                   ) : (
                     <div className="home-recent-placeholder">
@@ -239,7 +310,7 @@ export function HomeView({
               className="home-section-link"
               onClick={() => onNavigateTab("screenshots")}
             >
-              View all ({screenshots.length})
+              View all ({displayShotsCount})
             </button>
           </div>
           <div className="home-recent-grid" style={recentGridStyle}>
@@ -251,12 +322,24 @@ export function HomeView({
                 onClick={() => onNavigateTab("screenshots")}
               >
                 <div className="home-recent-thumb">
-                  <img
-                    src={convertFileSrc(shot.thumbnail_path || shot.path)}
-                    alt={shot.name}
-                    loading="lazy"
-                    draggable={false}
-                  />
+                  {shot.thumbnail_path && !brokenThumbs.has(shot.thumbnail_path) ? (
+                    <img
+                      src={convertFileSrc(shot.thumbnail_path)}
+                      alt={shot.name}
+                      decoding="async"
+                      draggable={false}
+                      onError={() => {
+                        const bad = shot.thumbnail_path;
+                        if (bad) {
+                          setBrokenThumbs((prev) => new Set(prev).add(bad));
+                        }
+                      }}
+                    />
+                  ) : (
+                    <div className="home-recent-placeholder">
+                      <Image size={18} />
+                    </div>
+                  )}
                   {shot.width > 0 && shot.height > 0 && (
                     <span className="home-recent-badge">
                       {shot.width}×{shot.height}
@@ -274,4 +357,4 @@ export function HomeView({
       )}
     </div>
   );
-}
+});

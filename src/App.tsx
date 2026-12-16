@@ -46,11 +46,14 @@ import type {
   DownloadProgressEvent,
   EnvironmentReport,
   LibraryMeta,
+  MigrationResult,
   NotificationFilters,
+  PendingMigrations,
   PendingWhatsNew,
   ProfileStats,
   RecorderStatus,
   ScreenshotItem,
+  ScreenshotPreview,
   ToastItem,
 } from "./types";
 import "./App.css";
@@ -65,6 +68,53 @@ const DEFAULT_PROFILE_STATS: ProfileStats = {
   total_usage_seconds: 0,
   first_used_epoch: 0,
 };
+
+const HOME_CACHE_KEY = "moment_home_cache_v1";
+const HOME_CACHE_MAX_ITEMS = 12;
+
+interface HomeCacheSnapshot {
+  profile: ProfileStats;
+  recentClips: ClipItem[];
+  recentShots: ScreenshotItem[];
+  totalClipsCount: number;
+  totalShotsCount: number;
+}
+
+function readHomeCache(): HomeCacheSnapshot | null {
+  try {
+    const raw = localStorage.getItem(HOME_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<HomeCacheSnapshot>;
+    if (!parsed || typeof parsed !== "object") return null;
+    const p = parsed.profile;
+    const profile: ProfileStats =
+      p && typeof p === "object"
+        ? {
+            username: typeof p.username === "string" ? p.username : "",
+            avatar_path: typeof p.avatar_path === "string" ? p.avatar_path : null,
+            total_clips_captured: Number(p.total_clips_captured) || 0,
+            total_screenshots_captured: Number(p.total_screenshots_captured) || 0,
+            total_usage_seconds: Number(p.total_usage_seconds) || 0,
+            first_used_epoch: Number(p.first_used_epoch) || 0,
+          }
+        : DEFAULT_PROFILE_STATS;
+    const recentClips = Array.isArray(parsed.recentClips)
+      ? parsed.recentClips.slice(0, HOME_CACHE_MAX_ITEMS)
+      : [];
+    const recentShots = Array.isArray(parsed.recentShots)
+      ? parsed.recentShots.slice(0, HOME_CACHE_MAX_ITEMS)
+      : [];
+    return {
+      profile,
+      recentClips,
+      recentShots,
+      totalClipsCount: Math.max(recentClips.length, Number(parsed.totalClipsCount) || 0),
+      totalShotsCount: Math.max(recentShots.length, Number(parsed.totalShotsCount) || 0),
+    };
+  } catch {
+    return null;
+  }
+}
 
 interface CaptureFormState {
   encoder: string;
@@ -175,6 +225,20 @@ export function App() {
   if (window.location.search.includes("tray-menu=1")) {
     return <TrayMenuWindow />;
   }
+  return <MainApp />;
+}
+
+function MainApp() {
+  const initialHomeCacheRef = useRef<HomeCacheSnapshot | null>(null);
+  if (initialHomeCacheRef.current === null) {
+    initialHomeCacheRef.current = readHomeCache() ?? {
+      profile: DEFAULT_PROFILE_STATS,
+      recentClips: [],
+      recentShots: [],
+      totalClipsCount: 0,
+      totalShotsCount: 0,
+    };
+  }
 
   const [report, setReport] = useState<EnvironmentReport | null>(null);
   const [checking, setChecking] = useState(true);
@@ -183,14 +247,29 @@ export function App() {
   const [enteredApp, setEnteredApp] = useState(true);
   const [activeTab, setActiveTab] = useState<Tab>("home");
   const [windowVisible, setWindowVisible] = useState<boolean>(true);
-  const [profileStats, setProfileStats] = useState<ProfileStats>(DEFAULT_PROFILE_STATS);
+  const [profileStats, setProfileStats] = useState<ProfileStats>(
+    () => initialHomeCacheRef.current!.profile
+  );
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(
     () => localStorage.getItem("moment_sidebar_collapsed") === "1"
   );
 
   const [status, setStatus] = useState<RecorderStatus>(DEFAULT_STATUS);
-  const [clips, setClips] = useState<ClipItem[]>([]);
-  const [screenshots, setScreenshots] = useState<ScreenshotItem[]>([]);
+  const [clips, setClips] = useState<ClipItem[]>(
+    () => initialHomeCacheRef.current!.recentClips
+  );
+  const [screenshots, setScreenshots] = useState<ScreenshotItem[]>(
+    () => initialHomeCacheRef.current!.recentShots
+  );
+  const [clipsLoaded, setClipsLoaded] = useState<boolean>(false);
+  const [shotsLoaded, setShotsLoaded] = useState<boolean>(false);
+  const [cachedLibraryCounts, setCachedLibraryCounts] = useState<{
+    clips: number;
+    screenshots: number;
+  }>(() => ({
+    clips: initialHomeCacheRef.current!.totalClipsCount,
+    screenshots: initialHomeCacheRef.current!.totalShotsCount,
+  }));
   const [libraryMeta, setLibraryMeta] = useState<LibraryMeta>({
     favorites: [],
     folders: [],
@@ -297,7 +376,23 @@ export function App() {
   const [storageSenseScreenshotsEnabled, setStorageSenseScreenshotsEnabled] = useState(false);
   const [storageSenseScreenshotsMaxMb, setStorageSenseScreenshotsMaxMb] = useState(1000);
   const [storageSenseScreenshotsUsedBytes, setStorageSenseScreenshotsUsedBytes] = useState(0);
+  const [organizeClipsByGame, setOrganizeClipsByGame] = useState(true);
+  const [pendingMigrations, setPendingMigrations] = useState<PendingMigrations>({
+    clips: null,
+    screenshots: null,
+  });
+  const [migratingClips, setMigratingClips] = useState(false);
+  const [migratingScreenshots, setMigratingScreenshots] = useState(false);
   const storageSenseSaveTimerRef = useRef<number | null>(null);
+
+  const refreshPendingMigrations = useCallback(async () => {
+    try {
+      const m = await invoke<PendingMigrations>("get_pending_migrations");
+      setPendingMigrations(m);
+    } catch {
+      // ignore
+    }
+  }, []);
 
   const refreshStorageSense = useCallback(async () => {
     try {
@@ -620,10 +715,214 @@ export function App() {
     }
   }, []);
 
+  const clipPreviewStateRef = useRef<{
+    queue: string[];
+    queuedSet: Set<string>;
+    inFlight: Set<string>;
+    done: Set<string>;
+    active: number;
+    pendingUpdates: Map<string, ClipPreview>;
+    flushTimer: number | null;
+  }>({
+    queue: [],
+    queuedSet: new Set(),
+    inFlight: new Set(),
+    done: new Set(),
+    active: 0,
+    pendingUpdates: new Map(),
+    flushTimer: null,
+  });
+
+  const shotPreviewStateRef = useRef<{
+    queue: string[];
+    queuedSet: Set<string>;
+    inFlight: Set<string>;
+    done: Set<string>;
+    active: number;
+    pendingUpdates: Map<string, ScreenshotPreview>;
+    flushTimer: number | null;
+  }>({
+    queue: [],
+    queuedSet: new Set(),
+    inFlight: new Set(),
+    done: new Set(),
+    active: 0,
+    pendingUpdates: new Map(),
+    flushTimer: null,
+  });
+
+  const flushClipPreviewUpdates = useCallback(() => {
+    const st = clipPreviewStateRef.current;
+    st.flushTimer = null;
+    if (st.pendingUpdates.size === 0) return;
+    const batch = new Map(st.pendingUpdates);
+    st.pendingUpdates.clear();
+    setClips((prev) =>
+      prev.map((c) => {
+        const preview = batch.get(c.path);
+        if (!preview) return c;
+        return {
+          ...c,
+          duration_seconds: preview.duration_seconds ?? c.duration_seconds,
+          thumbnail_path: preview.thumbnail_path ?? c.thumbnail_path,
+        };
+      })
+    );
+  }, []);
+
+  const flushShotPreviewUpdates = useCallback(() => {
+    const st = shotPreviewStateRef.current;
+    st.flushTimer = null;
+    if (st.pendingUpdates.size === 0) return;
+    const batch = new Map(st.pendingUpdates);
+    st.pendingUpdates.clear();
+    setScreenshots((prev) =>
+      prev.map((s) => {
+        const preview = batch.get(s.path);
+        if (!preview) return s;
+        return {
+          ...s,
+          width: preview.width > 0 ? preview.width : s.width,
+          height: preview.height > 0 ? preview.height : s.height,
+          thumbnail_path: preview.thumbnail_path ?? s.thumbnail_path,
+        };
+      })
+    );
+  }, []);
+
+  const pumpClipPreviewQueue = useCallback(() => {
+    const st = clipPreviewStateRef.current;
+    const MAX_CONCURRENCY = 3;
+    while (st.active < MAX_CONCURRENCY && st.queue.length > 0) {
+      const path = st.queue.shift()!;
+      st.queuedSet.delete(path);
+      if (st.inFlight.has(path) || st.done.has(path)) continue;
+      st.inFlight.add(path);
+      st.active += 1;
+      invoke<ClipPreview>("prepare_clip_preview", { path })
+        .then((preview) => {
+          if (preview.path) {
+            st.pendingUpdates.set(preview.path, preview);
+            if (st.flushTimer === null) {
+              st.flushTimer = window.setTimeout(flushClipPreviewUpdates, 45);
+            }
+          }
+        })
+        .catch(() => {
+          // Ignore per-clip preview error
+        })
+        .finally(() => {
+          st.inFlight.delete(path);
+          st.done.add(path);
+          st.active -= 1;
+          pumpClipPreviewQueue();
+        });
+    }
+  }, [flushClipPreviewUpdates]);
+
+  const pumpShotPreviewQueue = useCallback(() => {
+    const st = shotPreviewStateRef.current;
+    const MAX_CONCURRENCY = 4;
+    while (st.active < MAX_CONCURRENCY && st.queue.length > 0) {
+      const path = st.queue.shift()!;
+      st.queuedSet.delete(path);
+      if (st.inFlight.has(path) || st.done.has(path)) continue;
+      st.inFlight.add(path);
+      st.active += 1;
+      invoke<ScreenshotPreview>("prepare_screenshot_preview", { path })
+        .then((preview) => {
+          if (preview.path) {
+            st.pendingUpdates.set(preview.path, preview);
+            if (st.flushTimer === null) {
+              st.flushTimer = window.setTimeout(flushShotPreviewUpdates, 45);
+            }
+          }
+        })
+        .catch(() => {
+          // Ignore per-screenshot preview error
+        })
+        .finally(() => {
+          st.inFlight.delete(path);
+          st.done.add(path);
+          st.active -= 1;
+          pumpShotPreviewQueue();
+        });
+    }
+  }, [flushShotPreviewUpdates]);
+
+  const requestClipPreviews = useCallback(
+    (paths: string[]) => {
+      const st = clipPreviewStateRef.current;
+      let added = false;
+      for (const path of paths) {
+        if (!path || st.done.has(path) || st.inFlight.has(path) || st.queuedSet.has(path)) {
+          continue;
+        }
+        st.queuedSet.add(path);
+        st.queue.push(path);
+        added = true;
+      }
+      if (added) {
+        pumpClipPreviewQueue();
+      }
+    },
+    [pumpClipPreviewQueue]
+  );
+
+  const requestScreenshotPreviews = useCallback(
+    (paths: string[]) => {
+      const st = shotPreviewStateRef.current;
+      let added = false;
+      for (const path of paths) {
+        if (!path || st.done.has(path) || st.inFlight.has(path) || st.queuedSet.has(path)) {
+          continue;
+        }
+        st.queuedSet.add(path);
+        st.queue.push(path);
+        added = true;
+      }
+      if (added) {
+        pumpShotPreviewQueue();
+      }
+    },
+    [pumpShotPreviewQueue]
+  );
+
   const refreshScreenshots = useCallback(async () => {
     try {
       const list = await invoke<ScreenshotItem[]>("list_screenshots");
-      setScreenshots(list);
+      const validPaths = new Set(list.map((s) => s.path));
+      const st = shotPreviewStateRef.current;
+      for (const p of [...st.done]) {
+        if (!validPaths.has(p)) st.done.delete(p);
+      }
+      st.queue = st.queue.filter((p) => {
+        const keep = validPaths.has(p);
+        if (!keep) st.queuedSet.delete(p);
+        return keep;
+      });
+      setScreenshots((prev) => {
+        const prevMap = new Map(prev.map((s) => [s.path, s]));
+        return list.map((item) => {
+          const old = prevMap.get(item.path);
+          const sameFile =
+            old &&
+            old.modified_epoch === item.modified_epoch &&
+            old.size_bytes === item.size_bytes;
+          if (!sameFile) {
+            st.done.delete(item.path);
+            return item;
+          }
+          return {
+            ...item,
+            width: item.width > 0 ? item.width : old.width,
+            height: item.height > 0 ? item.height : old.height,
+            thumbnail_path: item.thumbnail_path ?? old.thumbnail_path,
+          };
+        });
+      });
+      setShotsLoaded(true);
+      setCachedLibraryCounts((prev) => ({ ...prev, screenshots: list.length }));
     } catch {
       // ignore
     }
@@ -632,47 +931,33 @@ export function App() {
   const refreshClips = useCallback(async () => {
     try {
       const list = await invoke<ClipItem[]>("list_clips");
-      setClips(list);
-      // Hydrate missing durations & thumbnails with bounded concurrency so UI stays responsive
-      const pending = list.filter(
-        (item) => !item.thumbnail_path || item.duration_seconds === null
-      );
-      if (pending.length === 0) return;
-
-      const concurrency = 3;
-      let cursor = 0;
-      const runWorker = async () => {
-        while (cursor < pending.length) {
-          const item = pending[cursor++];
-          try {
-            const preview = await invoke<ClipPreview>("prepare_clip_preview", {
-              path: item.path,
-            });
-            if (!preview.path) continue;
-            setClips((prev) =>
-              prev.map((c) =>
-                c.path === preview.path
-                  ? {
-                      ...c,
-                      duration_seconds:
-                        preview.duration_seconds ?? c.duration_seconds,
-                      thumbnail_path:
-                        preview.thumbnail_path ?? c.thumbnail_path,
-                    }
-                  : c
-              )
-            );
-          } catch {
-            // Ignore per-clip preview error
+      const validPaths = new Set(list.map((c) => c.path));
+      const st = clipPreviewStateRef.current;
+      for (const p of [...st.done]) {
+        if (!validPaths.has(p)) st.done.delete(p);
+      }
+      st.queue = st.queue.filter((p) => {
+        const keep = validPaths.has(p);
+        if (!keep) st.queuedSet.delete(p);
+        return keep;
+      });
+      setClips((prev) => {
+        const prevMap = new Map(prev.map((c) => [c.path, c]));
+        return list.map((item) => {
+          const old = prevMap.get(item.path);
+          if (!old || old.size_bytes !== item.size_bytes) {
+            st.done.delete(item.path);
+            return item;
           }
-        }
-      };
-
-      await Promise.all(
-        Array.from({ length: Math.min(concurrency, pending.length) }, () =>
-          runWorker()
-        )
-      );
+          return {
+            ...item,
+            duration_seconds: item.duration_seconds ?? old.duration_seconds,
+            thumbnail_path: item.thumbnail_path ?? old.thumbnail_path,
+          };
+        });
+      });
+      setClipsLoaded(true);
+      setCachedLibraryCounts((prev) => ({ ...prev, clips: list.length }));
     } catch {
       // Ignore if clips folder isn't ready yet
     }
@@ -869,7 +1154,11 @@ export function App() {
         setScreenshotNameFormat(nf.screenshot_name_format);
       })
       .catch(() => {});
+    invoke<boolean>("get_organize_clips_by_game")
+      .then((enabled) => setOrganizeClipsByGame(Boolean(enabled)))
+      .catch(() => {});
     refreshStorageSense();
+    refreshPendingMigrations();
     invoke<LibraryMeta>("get_library_meta")
       .then((m) => setLibraryMeta(m))
       .catch(() => {});
@@ -1197,7 +1486,8 @@ export function App() {
         refreshScreenshots();
         invoke<ProfileStats>("get_profile_stats").then(setProfileStats).catch(() => {});
       } else {
-        // Release media elements and drop cached library lists while hidden in the tray
+        // Release heavy media elements while hidden in the tray, keeping only the
+        // tiny top Home preview slice in memory so reopening Home never flashes empty.
         document.querySelectorAll<HTMLMediaElement>("video, audio").forEach((el) => {
           try {
             el.pause();
@@ -1207,8 +1497,10 @@ export function App() {
             // ignore
           }
         });
-        setClips([]);
-        setScreenshots([]);
+        setClips((prev) => prev.slice(0, HOME_CACHE_MAX_ITEMS));
+        setScreenshots((prev) => prev.slice(0, HOME_CACHE_MAX_ITEMS));
+        setClipsLoaded(false);
+        setShotsLoaded(false);
       }
     });
 
@@ -1242,11 +1534,32 @@ export function App() {
     return () => window.clearInterval(id);
   }, [windowVisible, activeTab, refreshProfileStats]);
 
+  // Persist a compact Home snapshot so cold starts & tray wakes render instantly without reload flashes
+  useEffect(() => {
+    if (!clipsLoaded && !shotsLoaded && profileStats.total_usage_seconds === 0) return;
+    const timer = window.setTimeout(() => {
+      try {
+        const snapshot: HomeCacheSnapshot = {
+          profile: profileStats,
+          recentClips: clips.slice(0, HOME_CACHE_MAX_ITEMS),
+          recentShots: screenshots.slice(0, HOME_CACHE_MAX_ITEMS),
+          totalClipsCount: clipsLoaded ? clips.length : cachedLibraryCounts.clips,
+          totalShotsCount: shotsLoaded ? screenshots.length : cachedLibraryCounts.screenshots,
+        };
+        localStorage.setItem(HOME_CACHE_KEY, JSON.stringify(snapshot));
+      } catch {
+        // Ignore storage quota errors
+      }
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [profileStats, clips, screenshots, clipsLoaded, shotsLoaded, cachedLibraryCounts]);
+
   useEffect(() => {
     if (activeTab === "settings") {
       refreshStorageSense();
+      refreshPendingMigrations();
     }
-  }, [activeTab, clips.length, screenshots.length, refreshStorageSense]);
+  }, [activeTab, clips.length, screenshots.length, refreshStorageSense, refreshPendingMigrations]);
 
   const handleDownloadFfmpeg = async () => {
     setDownloading(true);
@@ -1303,10 +1616,56 @@ export function App() {
       if (res) {
         setReport(res);
         await refreshClips();
+        refreshStorageSense();
+        refreshPendingMigrations();
         pushToast("Clips folder updated", res.clips_dir, "success", undefined, "folder");
       }
     } catch (err) {
       setInstallError(String(err));
+    }
+  };
+
+  const handleMigrateClips = async () => {
+    if (migratingClips) return;
+    setMigratingClips(true);
+    try {
+      const res = await invoke<MigrationResult>("migrate_clips_storage");
+      if (res.failed_files === 0) {
+        setPendingMigrations((prev) => ({ ...prev, clips: null }));
+      } else {
+        void refreshPendingMigrations();
+      }
+      const folderPart =
+        res.moved_folders > 0
+          ? ` across ${res.moved_folders} ${res.moved_folders === 1 ? "folder" : "folders"}`
+          : "";
+      if (res.failed_files > 0) {
+        pushToast(
+          "Clips partially migrated",
+          `Moved ${res.moved_files} ${res.moved_files === 1 ? "clip" : "clips"}${folderPart}. ${res.failed_files} skipped${res.error_sample ? `: ${res.error_sample}` : "."}`,
+          "default",
+          5000,
+          "folder"
+        );
+      } else {
+        pushToast(
+          "Clips migrated",
+          `Moved ${res.moved_files} ${res.moved_files === 1 ? "clip" : "clips"}${folderPart} to the new storage folder.`,
+          "success",
+          4000,
+          "folder"
+        );
+      }
+      // Refresh library & metadata in the background so the button clears immediately
+      void refreshClips();
+      invoke<LibraryMeta>("get_library_meta")
+        .then((m) => setLibraryMeta(m))
+        .catch(() => {});
+      void refreshStorageSense();
+    } catch (err) {
+      pushToast("Clip migration failed", String(err), "error");
+    } finally {
+      setMigratingClips(false);
     }
   };
 
@@ -1501,10 +1860,52 @@ export function App() {
       if (res) {
         setScreenshotsDir(res);
         await refreshScreenshots();
+        refreshStorageSense();
+        refreshPendingMigrations();
         pushToast("Screenshots folder updated", res, "success", undefined, "folder");
       }
     } catch (err) {
       setInstallError(String(err));
+    }
+  };
+
+  const handleMigrateScreenshots = async () => {
+    if (migratingScreenshots) return;
+    setMigratingScreenshots(true);
+    try {
+      const res = await invoke<MigrationResult>("migrate_screenshots_storage");
+      if (res.failed_files === 0) {
+        setPendingMigrations((prev) => ({ ...prev, screenshots: null }));
+      } else {
+        void refreshPendingMigrations();
+      }
+      if (res.failed_files > 0) {
+        pushToast(
+          "Screenshots partially migrated",
+          `Moved ${res.moved_files} ${res.moved_files === 1 ? "screenshot" : "screenshots"}. ${res.failed_files} skipped${res.error_sample ? `: ${res.error_sample}` : "."}`,
+          "default",
+          5000,
+          "folder"
+        );
+      } else {
+        pushToast(
+          "Screenshots migrated",
+          `Moved ${res.moved_files} ${res.moved_files === 1 ? "screenshot" : "screenshots"} to the new storage folder.`,
+          "success",
+          4000,
+          "folder"
+        );
+      }
+      // Refresh library & metadata in the background so the button clears immediately
+      void refreshScreenshots();
+      invoke<LibraryMeta>("get_library_meta")
+        .then((m) => setLibraryMeta(m))
+        .catch(() => {});
+      void refreshStorageSense();
+    } catch (err) {
+      pushToast("Screenshot migration failed", String(err), "error");
+    } finally {
+      setMigratingScreenshots(false);
     }
   };
 
@@ -1708,6 +2109,17 @@ export function App() {
       });
     } catch {
       // ignore
+    }
+  };
+
+  const handleChangeOrganizeClipsByGame = async (enabled: boolean) => {
+    setOrganizeClipsByGame(enabled);
+    try {
+      const saved = await invoke<boolean>("set_organize_clips_by_game", { enabled });
+      setOrganizeClipsByGame(Boolean(saved));
+    } catch (err) {
+      setOrganizeClipsByGame(!enabled);
+      pushToast("Storage setting failed", String(err), "error");
     }
   };
 
@@ -2449,6 +2861,7 @@ export function App() {
         storage_sense_clips_max_gb: number;
         storage_sense_screenshots_enabled: boolean;
         storage_sense_screenshots_max_mb: number;
+        organize_clips_by_game?: boolean;
         capture: {
           encoder: string | null;
           fps: number;
@@ -2491,6 +2904,7 @@ export function App() {
       setStorageSenseClipsMaxGb(res.storage_sense_clips_max_gb ?? 10);
       setStorageSenseScreenshotsEnabled(Boolean(res.storage_sense_screenshots_enabled));
       setStorageSenseScreenshotsMaxMb(res.storage_sense_screenshots_max_mb ?? 1000);
+      setOrganizeClipsByGame(res.organize_clips_by_game ?? true);
       refreshStorageSense();
       const resetEncoder = res.capture.encoder ?? "h264_mf";
       const resetRes = res.capture.resolution ? String(res.capture.resolution) : "";
@@ -2536,205 +2950,6 @@ export function App() {
       pushToast("Settings reset", "All settings restored to factory defaults.", "success", undefined, "reset");
     } catch (err) {
       pushToast("Reset failed", String(err), "error");
-    }
-  };
-
-  const handleExportSettings = async () => {
-    try {
-      const savedPath = await invoke<string | null>("export_settings_file", {
-        appearance: {
-          theme,
-          reduced_motion: reducedMotion,
-          sidebar_collapsed: sidebarCollapsed,
-          ui_zoom: uiZoom,
-        },
-      });
-      if (savedPath) {
-        const fileName = savedPath.split(/[\\/]/).pop() ?? "settings.moment";
-        pushToast(
-          "Settings exported",
-          `${fileName} saved — ready to share`,
-          "success",
-          3500,
-          "check"
-        );
-      }
-    } catch (err) {
-      pushToast("Export failed", String(err), "error");
-    }
-  };
-
-  const handleImportSettings = async () => {
-    try {
-      const imported = await invoke<{
-        settings: {
-          clip_shortcut: string;
-          record_shortcut: string;
-          screenshot_shortcut: string;
-          color_picker_shortcut: string;
-          bookmark_shortcut: string;
-          color_copy_format: string;
-          notifications_enabled: boolean;
-          notification_duration_ms: number;
-          notification_filters?: NotificationFilters;
-          start_with_windows: boolean;
-          start_minimized: boolean;
-          minimize_to_tray_on_exit: boolean;
-          clip_sound: string;
-          clip_sound_enabled: boolean;
-          custom_sound_path: string | null;
-          screenshot_copy_to_clipboard: boolean;
-          screenshot_save_to_storage: boolean;
-          screenshot_show_preview: boolean;
-          screenshot_quality: string;
-          screenshot_highlight_style: string;
-          clip_name_format: string;
-          recording_name_format: string;
-          screenshot_name_format: string;
-          telemetry_enabled: boolean;
-          auto_check_updates: boolean;
-          storage_sense_clips_enabled: boolean;
-          storage_sense_clips_max_gb: number;
-          storage_sense_screenshots_enabled: boolean;
-          storage_sense_screenshots_max_mb: number;
-          capture: CaptureSettings;
-        };
-        appearance?: {
-          theme?: string | null;
-          reduced_motion?: boolean | null;
-          sidebar_collapsed?: boolean | null;
-          ui_zoom?: number | null;
-        } | null;
-        status: RecorderStatus;
-        restarted: boolean;
-        deferred_for_recording: boolean;
-        file_name: string;
-      } | null>("import_settings_file");
-
-      if (!imported) return;
-      const res = imported.settings;
-      const cap = res.capture;
-
-      const nextEncoder = cap.encoder ?? "h264_mf";
-      const nextFps = cap.fps || 60;
-      const nextRes = cap.resolution ? String(cap.resolution) : "";
-      const nextBuf = cap.buffer_seconds || 30;
-      const nextTracks = cap.audio_tracks;
-      const nextOutDev = cap.output_device ?? "";
-      const nextMicDev = cap.mic_device ?? "";
-      const nextGpu =
-        cap.gpu_index !== null && cap.gpu_index !== undefined ? String(cap.gpu_index) : "";
-      const nextMon =
-        cap.monitor_index !== null && cap.monitor_index !== undefined
-          ? String(cap.monitor_index)
-          : "";
-      const nextQuality = cap.video_quality || "high";
-      const nextBitrate = cap.custom_bitrate_mbps ?? 45;
-      const nextAudioBitrate = cap.audio_bitrate_kbps ?? 192;
-      const nextFraming = cap.capture_framing || "original";
-
-      // Sync applied capture state so the unsaved-changes bar stays closed after import.
-      setAppliedCapture({
-        encoder: nextEncoder,
-        fps: nextFps,
-        resolution: nextRes,
-        bufferSeconds: nextBuf,
-        audioTracks: nextTracks,
-        outputDevice: nextOutDev,
-        micDevice: nextMicDev,
-        gpuIndex: nextGpu,
-        monitorIndex: nextMon,
-        videoQuality: nextQuality,
-        customBitrateMbps: nextBitrate,
-        audioBitrateKbps: nextAudioBitrate,
-        captureFraming: nextFraming,
-      });
-
-      setClipShortcut(res.clip_shortcut);
-      setRecordShortcut(res.record_shortcut);
-      setScreenshotShortcut(res.screenshot_shortcut);
-      setColorPickerShortcut(res.color_picker_shortcut);
-      setBookmarkShortcut(res.bookmark_shortcut || "F8");
-      setColorCopyFormat(res.color_copy_format);
-      setNotificationsEnabled(res.notifications_enabled);
-      setNotificationDurationMs(res.notification_duration_ms);
-      if (res.notification_filters) setNotificationFilters(res.notification_filters);
-      setStartWithWindows(res.start_with_windows);
-      setStartMinimized(res.start_minimized);
-      setMinimizeToTrayOnExit(res.minimize_to_tray_on_exit);
-      setClipSound(res.clip_sound);
-      setClipSoundEnabled(res.clip_sound_enabled);
-      setCustomSoundPath(res.custom_sound_path);
-      setScreenshotCopyToClipboard(res.screenshot_copy_to_clipboard);
-      setScreenshotSaveToStorage(res.screenshot_save_to_storage);
-      setScreenshotShowPreview(Boolean(res.screenshot_show_preview));
-      setScreenshotQuality(res.screenshot_quality || "png");
-      setScreenshotHighlightStyle(res.screenshot_highlight_style || "accent_rounded");
-      setClipNameFormat(res.clip_name_format);
-      setRecordingNameFormat(res.recording_name_format || "Recording_{date}_{time}");
-      setScreenshotNameFormat(res.screenshot_name_format);
-      setTelemetryEnabled(res.telemetry_enabled ?? true);
-      setAutoCheckUpdates(res.auto_check_updates ?? true);
-      setStorageSenseClipsEnabled(Boolean(res.storage_sense_clips_enabled));
-      setStorageSenseClipsMaxGb(res.storage_sense_clips_max_gb ?? 10);
-      setStorageSenseScreenshotsEnabled(Boolean(res.storage_sense_screenshots_enabled));
-      setStorageSenseScreenshotsMaxMb(res.storage_sense_screenshots_max_mb ?? 1000);
-      refreshStorageSense();
-
-      setSelectedEncoder(nextEncoder);
-      setFps(nextFps);
-      setResolution(nextRes);
-      setBufferSeconds(nextBuf);
-      setAudioTracks(nextTracks);
-      setOutputDevice(nextOutDev);
-      setMicDevice(nextMicDev);
-      setGpuIndex(nextGpu);
-      setMonitorIndex(nextMon);
-      setVideoQuality(nextQuality);
-      setCustomBitrateMbps(nextBitrate);
-      setAudioBitrateKbps(nextAudioBitrate);
-      setCaptureFraming(nextFraming);
-
-      if (imported.appearance) {
-        if (typeof imported.appearance.theme === "string" && imported.appearance.theme) {
-          if (imported.appearance.theme === "wallpaper") {
-            refreshWallpaperTheme();
-          }
-          setTheme(imported.appearance.theme);
-        }
-        if (typeof imported.appearance.reduced_motion === "boolean") {
-          setReducedMotion(imported.appearance.reduced_motion);
-        }
-        if (typeof imported.appearance.sidebar_collapsed === "boolean") {
-          setSidebarCollapsed(imported.appearance.sidebar_collapsed);
-          localStorage.setItem(
-            "moment_sidebar_collapsed",
-            imported.appearance.sidebar_collapsed ? "1" : "0"
-          );
-        }
-        if (
-          typeof imported.appearance.ui_zoom === "number" &&
-          Number.isFinite(imported.appearance.ui_zoom)
-        ) {
-          applyZoom(imported.appearance.ui_zoom);
-        }
-      }
-
-      setStatus(imported.status);
-      setActionError(null);
-      pushToast(
-        "Settings imported",
-        imported.restarted
-          ? `Applied ${imported.file_name} and restarted the recorder.`
-          : imported.deferred_for_recording
-            ? `Applied ${imported.file_name} — video/audio changes will apply after recording stops.`
-            : `Applied settings from ${imported.file_name}.`,
-        "success",
-        4000,
-        "check"
-      );
-    } catch (err) {
-      pushToast("Import failed", String(err), "error");
     }
   };
 
@@ -2927,28 +3142,8 @@ export function App() {
               <span className="nav-dot" />
             )}
           </button>
-          <div
-            className="env-mini"
-            aria-label={report?.all_required_ready ? "System ready" : "Setup needed"}
-            data-tooltip={
-              sidebarCollapsed
-                ? report?.all_required_ready
-                  ? "System ready"
-                  : "Setup needed"
-                : undefined
-            }
-          >
-            <span
-              className={`mini-dot ${
-                report?.all_required_ready ? "dot-ok" : "dot-warn"
-              }`}
-            />
-            {!sidebarCollapsed && (
-              <span>
-                {report?.all_required_ready ? "System ready" : "Setup needed"}
-              </span>
-            )}
-            {!sidebarCollapsed && uiZoom !== DEFAULT_UI_ZOOM && (
+          {!sidebarCollapsed && uiZoom !== DEFAULT_UI_ZOOM && (
+            <div className="env-mini">
               <button
                 type="button"
                 className="zoom-reset-pill"
@@ -2957,8 +3152,8 @@ export function App() {
               >
                 {Math.round(uiZoom * 100)}%
               </button>
-            )}
-          </div>
+            </div>
+          )}
         </div>
       </aside>
 
@@ -2970,13 +3165,17 @@ export function App() {
         }`}
       >
         <main className="main-content">
-        {windowVisible && activeTab === "home" && (
-          <div className="tab-pane">
+        {windowVisible && (
+          <div className={`tab-pane${activeTab === "home" ? "" : " is-hidden"}`}>
             <HomeView
               profile={profileStats}
               status={status}
               clips={clips}
               screenshots={screenshots}
+              totalClipsCount={clipsLoaded ? clips.length : cachedLibraryCounts.clips}
+              totalScreenshotsCount={shotsLoaded ? screenshots.length : cachedLibraryCounts.screenshots}
+              onRequestClipPreviews={requestClipPreviews}
+              onRequestScreenshotPreviews={requestScreenshotPreviews}
               onNavigateTab={(tab) => setActiveTab(tab)}
             />
           </div>
@@ -3016,6 +3215,7 @@ export function App() {
               recordShortcut={recordShortcut}
               bookmarkShortcut={bookmarkShortcut}
               onRefreshClips={refreshClips}
+              onRequestClipPreviews={requestClipPreviews}
               onStartRecording={handleStartRecording}
               onStopRecording={handleStopRecording}
               onStartBuffer={handleStartBuffer}
@@ -3024,6 +3224,9 @@ export function App() {
               onDeleteClips={handleDeleteClips}
               onOpenFolder={handleOpenFolder}
               onClipTrimmed={(newPath, replaced) => {
+                if (replaced) {
+                  clipPreviewStateRef.current.done.delete(newPath);
+                }
                 refreshClips();
                 invoke<LibraryMeta>("get_library_meta").then(setLibraryMeta).catch(() => {});
                 const fileName = newPath.split(/[\\/]/).pop() ?? newPath;
@@ -3055,6 +3258,7 @@ export function App() {
               screenshotShortcut={screenshotShortcut}
               colorPickerShortcut={colorPickerShortcut}
               onRefreshScreenshots={refreshScreenshots}
+              onRequestScreenshotPreviews={requestScreenshotPreviews}
               onTakeScreenshot={handleTakeScreenshot}
               onPickColor={handlePickColor}
               onDeleteScreenshots={handleDeleteScreenshots}
@@ -3063,6 +3267,9 @@ export function App() {
                 pushToast("Copied to clipboard", name, "success", undefined, "check");
               }}
               onScreenshotEdited={(newPath, replaced) => {
+                if (replaced) {
+                  shotPreviewStateRef.current.done.delete(newPath);
+                }
                 refreshScreenshots();
                 const fileName = newPath.split(/[\\/]/).pop() ?? newPath;
                 pushToast(
@@ -3109,6 +3316,13 @@ export function App() {
             storageSenseScreenshotsMaxMb={storageSenseScreenshotsMaxMb}
             storageSenseScreenshotsUsedBytes={storageSenseScreenshotsUsedBytes}
             onChangeStorageSense={handleChangeStorageSense}
+            organizeClipsByGame={organizeClipsByGame}
+            onChangeOrganizeClipsByGame={handleChangeOrganizeClipsByGame}
+            pendingMigrations={pendingMigrations}
+            migratingClips={migratingClips}
+            migratingScreenshots={migratingScreenshots}
+            onMigrateClips={handleMigrateClips}
+            onMigrateScreenshots={handleMigrateScreenshots}
             onContinue={handleContinue}
             isRecording={status.mode === "recording"}
             selectedEncoder={selectedEncoder}
@@ -3194,8 +3408,6 @@ export function App() {
             onChangeUiZoom={applyZoom}
             onShowSetup={() => setEnteredApp(false)}
             onRestartRecorder={handleRestartRecorder}
-            onExportSettings={handleExportSettings}
-            onImportSettings={handleImportSettings}
             onResetSettings={handleResetSettings}
             hasUnsavedCaptureChanges={hasUnsavedCaptureChanges}
             savingCaptureChanges={savingCapture}
