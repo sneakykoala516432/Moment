@@ -552,7 +552,8 @@ impl PcmAudioStream {
     }
 
     /// Globally capture and mix audio from ALL running games into a single "Game Audio" track.
-    /// Automatically attaches to newly launched games and outputs silence when none are running.
+    /// Automatically attaches to newly launched games and forwards packets directly with zero
+    /// extra mixer buffering when a single game is running so it stays phase-aligned with Desktop Audio.
     pub fn start_game_auto() -> Self {
         let sample_rate = 48000u32;
         let channels = 2u16;
@@ -560,7 +561,7 @@ impl PcmAudioStream {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = Arc::clone(&stop);
 
-        // Scan game PIDs on a separate thread so PowerShell never stalls the audio mixer.
+        // Scan game PIDs on a separate thread so snapshot lookups never stall audio forwarding.
         let (pid_tx, pid_rx) = mpsc::sync_channel::<Vec<u32>>(4);
         let stop_scan = Arc::clone(&stop);
         let _scan_handle = thread::spawn(move || {
@@ -577,7 +578,8 @@ impl PcmAudioStream {
         });
 
         let handle = thread::spawn(move || {
-            let chunk_frames = (sample_rate / 100).max(1) as usize; // 10ms @ 48kHz = 480 frames
+            // 5ms tight mixing quantum when 2+ games are running simultaneously.
+            let chunk_frames = (sample_rate / 200).max(1) as usize;
             let chunk_floats = chunk_frames * (channels as usize);
             let chunk_bytes = chunk_floats * 4;
 
@@ -587,56 +589,107 @@ impl PcmAudioStream {
             > = std::collections::HashMap::new();
             let mut mix_buf = vec![0.0f32; chunk_floats];
             let mut out_bytes = vec![0u8; chunk_bytes];
-            let start_time = std::time::Instant::now();
-            let mut tick_idx: u64 = 0;
+            let mut multi_start = std::time::Instant::now();
+            let mut multi_tick: u64 = 0;
 
-            while !stop_thread.load(Ordering::Relaxed) {
-                while let Ok(pids) = pid_rx.try_recv() {
-                    let pid_set: HashSet<u32> = pids.into_iter().collect();
-                    active.retain(|pid, _| pid_set.contains(pid));
-                    for pid in pid_set {
-                        if !active.contains_key(&pid) {
-                            if let Ok(stream) = Self::start_pid(pid) {
-                                active.insert(pid, (stream, std::collections::VecDeque::new()));
-                            }
+            let sync_pids = |active: &mut std::collections::HashMap<
+                u32,
+                (PcmAudioStream, std::collections::VecDeque<f32>),
+            >,
+                             pids: Vec<u32>| {
+                let pid_set: HashSet<u32> = pids.into_iter().collect();
+                active.retain(|pid, _| pid_set.contains(pid));
+                for pid in pid_set {
+                    if !active.contains_key(&pid) {
+                        if let Ok(stream) = Self::start_pid(pid) {
+                            active.insert(pid, (stream, std::collections::VecDeque::new()));
                         }
                     }
                 }
+            };
 
+            while !stop_thread.load(Ordering::Relaxed) {
+                while let Ok(pids) = pid_rx.try_recv() {
+                    sync_pids(&mut active, pids);
+                }
+
+                // Case 0: No game running — don't push synthetic silence ahead of real packets;
+                // mf_recorder fills silent gaps cleanly and snaps the first real packet to video time.
+                if active.is_empty() {
+                    if let Ok(pids) = pid_rx.recv_timeout(Duration::from_millis(40)) {
+                        sync_pids(&mut active, pids);
+                        multi_start = std::time::Instant::now();
+                        multi_tick = 0;
+                    }
+                    continue;
+                }
+
+                // Case 1 (fast path — 99% of sessions): single game active.
+                // Forward WASAPI process-loopback packets directly with ZERO sleep hop and ZERO FIFO queue!
+                if active.len() == 1 {
+                    let only_stream = active.values_mut().next().map(|(s, q)| {
+                        q.clear();
+                        s
+                    });
+                    if let Some(stream) = only_stream {
+                        match stream.rx.recv_timeout(Duration::from_millis(15)) {
+                            Ok(bytes) => {
+                                let _ = tx.try_send(bytes);
+                                // Drain any immediately queued burst packets without sleeping.
+                                while let Ok(more) = stream.rx.try_recv() {
+                                    let _ = tx.try_send(more);
+                                }
+                            }
+                            Err(mpsc::RecvTimeoutError::Timeout) => {}
+                            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                active.clear();
+                            }
+                        }
+                    }
+                    multi_start = std::time::Instant::now();
+                    multi_tick = 0;
+                    continue;
+                }
+
+                // Case 2: 2+ games running simultaneously — tight 5ms low-latency mix.
                 mix_buf.fill(0.0);
+                let mut any_data = false;
                 for (stream, q) in active.values_mut() {
                     while let Ok(bytes) = stream.rx.try_recv() {
                         for c in bytes.chunks_exact(4) {
                             q.push_back(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
                         }
                     }
-                    // Keep latency ultra-tight (<= 20ms) so Game Audio stays synced with Desktop Audio
-                    let max_q = chunk_floats * 2;
-                    if q.len() > max_q {
-                        let excess = q.len() - max_q;
+                    // Cap queue to 1 quantum (5ms) so multi-game mix never builds FIFO lag.
+                    if q.len() > chunk_floats {
+                        let excess = q.len() - chunk_floats;
                         q.drain(..excess);
                     }
                     let take = q.len().min(chunk_floats);
-                    for (i, sample) in q.drain(..take).enumerate() {
-                        mix_buf[i] += sample;
+                    if take > 0 {
+                        any_data = true;
+                        for (i, sample) in q.drain(..take).enumerate() {
+                            mix_buf[i] += sample;
+                        }
                     }
                 }
 
-                for (i, &s) in mix_buf.iter().enumerate() {
-                    let b = s.clamp(-1.0, 1.0).to_le_bytes();
-                    out_bytes[i * 4..i * 4 + 4].copy_from_slice(&b);
+                if any_data {
+                    for (i, &s) in mix_buf.iter().enumerate() {
+                        let b = s.clamp(-1.0, 1.0).to_le_bytes();
+                        out_bytes[i * 4..i * 4 + 4].copy_from_slice(&b);
+                    }
+                    let _ = tx.try_send(out_bytes.clone());
                 }
 
-                let _ = tx.try_send(out_bytes.clone());
-                tick_idx += 1;
-                let next_tick = start_time + Duration::from_millis(tick_idx * 10);
+                multi_tick += 1;
+                let next_tick = multi_start + Duration::from_millis(multi_tick * 5);
                 let now = std::time::Instant::now();
                 if next_tick > now {
                     thread::sleep(next_tick - now);
-                } else if now - next_tick > Duration::from_millis(500) {
-                    // Resync after OS sleep/hibernate so the mixer never tight-spins catching up.
-                    let elapsed_ticks = (now.duration_since(start_time).as_millis() as u64) / 10;
-                    tick_idx = tick_idx.max(elapsed_ticks);
+                } else if now - next_tick > Duration::from_millis(250) {
+                    multi_start = now;
+                    multi_tick = 0;
                 }
             }
         });
@@ -661,9 +714,6 @@ impl PcmAudioStream {
         let handle = thread::spawn(move || {
             let _ = wasapi::initialize_mta();
 
-            let chunk_frames = (sample_rate / 50).max(1) as usize;
-            let silence = vec![0u8; chunk_frames * (channels as usize) * 4];
-
             let desired_format = wasapi::WaveFormat::new(
                 32,
                 32,
@@ -673,28 +723,33 @@ impl PcmAudioStream {
                 None,
             );
 
-            let mode = wasapi::StreamMode::EventsShared {
-                autoconvert: true,
-                buffer_duration_hns: 100_000,
+            // Request minimum default engine period (0 hns) to match Desktop Audio's WASAPI
+            // cadence; fall back to 10ms (100_000 hns) if a driver requires an explicit duration.
+            let try_init = |dur_hns: i64| {
+                let mode = wasapi::StreamMode::EventsShared {
+                    autoconvert: true,
+                    buffer_duration_hns: dur_hns,
+                };
+                wasapi::AudioClient::new_application_loopback_client(pid, true).and_then(
+                    |mut client| {
+                        client.initialize_client(
+                            &desired_format,
+                            &wasapi::Direction::Capture,
+                            &mode,
+                        )?;
+                        let h_event = client.set_get_eventhandle()?;
+                        let capture_client = client.get_audiocaptureclient()?;
+                        client.start_stream()?;
+                        Ok((client, h_event, capture_client))
+                    },
+                )
             };
 
-            let init_result = wasapi::AudioClient::new_application_loopback_client(pid, true)
-                .and_then(|mut client| {
-                    client.initialize_client(
-                        &desired_format,
-                        &wasapi::Direction::Capture,
-                        &mode,
-                    )?;
-                    let h_event = client.set_get_eventhandle()?;
-                    let capture_client = client.get_audiocaptureclient()?;
-                    client.start_stream()?;
-                    Ok((client, h_event, capture_client))
-                });
-
+            let init_result = try_init(0).or_else(|_| try_init(100_000));
             let Ok((audio_client, h_event, capture_client)) = init_result else {
+                // Keep thread idle cleanly until stop; mf_recorder handles silent gaps.
                 while !stop_thread.load(Ordering::Relaxed) {
-                    let _ = tx.try_send(silence.clone());
-                    thread::sleep(Duration::from_millis(20));
+                    thread::sleep(Duration::from_millis(40));
                 }
                 return;
             };
@@ -703,15 +758,26 @@ impl PcmAudioStream {
             let mut sample_queue = std::collections::VecDeque::new();
 
             while !stop_thread.load(Ordering::Relaxed) {
-                if h_event.wait_for_event(25).is_err() {
+                if h_event.wait_for_event(20).is_err() {
                     continue;
                 }
 
-                if capture_client
-                    .read_from_device_to_deque(&mut sample_queue)
-                    .is_err()
-                {
-                    break;
+                // Drain ALL ready WASAPI packets per wakeup so the capture ring never
+                // accumulates multi-packet lag behind Desktop Audio.
+                loop {
+                    let next_frames = capture_client.get_next_packet_size().unwrap_or(None);
+                    if next_frames == Some(0) {
+                        break;
+                    }
+                    if capture_client
+                        .read_from_device_to_deque(&mut sample_queue)
+                        .is_err()
+                    {
+                        break;
+                    }
+                    if next_frames.is_none() {
+                        break;
+                    }
                 }
 
                 let available_bytes = (sample_queue.len() / block_align) * block_align;
