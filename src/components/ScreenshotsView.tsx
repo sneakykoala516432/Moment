@@ -761,7 +761,11 @@ export const ScreenshotsView = memo(function ScreenshotsView({
                     <Folder size={18} />
                   </div>
                   <div className="folder-card-info">
-                    <div className="folder-card-name" title={folder.name}>
+                    <div
+                      className="folder-card-name"
+                      data-tooltip={folder.name}
+                      data-tooltip-variant="compact"
+                    >
                       {folder.name}
                     </div>
                     <div className="folder-card-count">
@@ -853,7 +857,8 @@ export const ScreenshotsView = memo(function ScreenshotsView({
                     <button
                       type="button"
                       className={`clip-fav-btn ${isFav ? "is-fav" : ""}`}
-                      title={isFav ? "Remove from Favorites" : "Add to Favorites"}
+                      data-tooltip={isFav ? "Remove from Favorites" : "Add to Favorites"}
+                      data-tooltip-variant={isFav ? "accent" : "default"}
                       onClick={(e) => {
                         e.stopPropagation();
                         onToggleFavorite([shot.path], !isFav);
@@ -864,7 +869,8 @@ export const ScreenshotsView = memo(function ScreenshotsView({
                     {!activeFolder && assignedFolder && (
                       <span
                         className="clip-folder-badge"
-                        title={`Folder: ${assignedFolder.name}`}
+                        data-tooltip={`Folder: ${assignedFolder.name}`}
+                        data-tooltip-variant="compact"
                       >
                         <Folder size={10} /> {assignedFolder.name}
                       </span>
@@ -876,7 +882,11 @@ export const ScreenshotsView = memo(function ScreenshotsView({
                     )}
                   </div>
                   <div className="clip-meta">
-                    <div className="clip-name" title={shot.name}>
+                    <div
+                      className="clip-name"
+                      data-tooltip={shot.name}
+                      data-tooltip-variant="compact"
+                    >
                       {shot.name}
                     </div>
                     <div className="clip-sub">
@@ -1315,7 +1325,9 @@ export const ScreenshotsView = memo(function ScreenshotsView({
                 <button
                   type="button"
                   className="lightbox-nav-btn lightbox-nav-prev"
-                  title="Newer screenshot (Left Arrow)"
+                  data-tooltip="Newer screenshot"
+                  data-tooltip-kbd="Left Arrow"
+                  data-tooltip-pos="right"
                   onClick={() => stepViewingShot(-1)}
                 >
                   <ChevronLeft size={20} />
@@ -1332,7 +1344,9 @@ export const ScreenshotsView = memo(function ScreenshotsView({
                   <button
                     type="button"
                     className="lightbox-nav-btn lightbox-nav-next"
-                    title="Previous screenshot (Right Arrow)"
+                    data-tooltip="Previous screenshot"
+                    data-tooltip-kbd="Right Arrow"
+                    data-tooltip-pos="left"
                     onClick={() => stepViewingShot(1)}
                   >
                     <ChevronRight size={20} />

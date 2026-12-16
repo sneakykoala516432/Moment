@@ -156,7 +156,9 @@ export function CustomColorPicker({
         className={`image-swatch image-rainbow-swatch ${
           isCustomActive || open ? "is-active" : ""
         }`}
-        title="Custom color picker"
+        data-tooltip="Custom color picker"
+        data-tooltip-variant="swatch"
+        data-tooltip-color={color}
         onClick={(e) => {
           e.stopPropagation();
           setOpen((v) => !v);

@@ -61,7 +61,8 @@ function ClipGameLogo({
       <img
         src={convertFileSrc(iconPath)}
         alt={gameName}
-        title={gameName}
+        data-tooltip={gameName}
+        data-tooltip-variant="compact"
         className={`clip-game-icon ${compact ? "is-compact" : ""}`}
         loading="lazy"
         draggable={false}
@@ -73,7 +74,8 @@ function ClipGameLogo({
   return (
     <span
       className={`clip-game-fallback ${compact ? "is-compact" : ""}`}
-      title={gameName}
+      data-tooltip={gameName}
+      data-tooltip-variant="compact"
       aria-label={gameName}
     >
       <Gamepad2 size={compact ? 10 : 11} />
@@ -933,7 +935,11 @@ export const ClipsView = memo(function ClipsView({
                     <Folder size={18} />
                   </div>
                   <div className="folder-card-info">
-                    <div className="folder-card-name" title={folder.name}>
+                    <div
+                      className="folder-card-name"
+                      data-tooltip={folder.name}
+                      data-tooltip-variant="compact"
+                    >
                       {folder.name}
                     </div>
                     <div className="folder-card-count">
@@ -1020,7 +1026,8 @@ export const ClipsView = memo(function ClipsView({
                     <button
                       type="button"
                       className={`clip-fav-btn ${isFav ? "is-fav" : ""}`}
-                      title={isFav ? "Remove from Favorites" : "Add to Favorites"}
+                      data-tooltip={isFav ? "Remove from Favorites" : "Add to Favorites"}
+                      data-tooltip-variant={isFav ? "accent" : "default"}
                       onClick={(e) => {
                         e.stopPropagation();
                         onToggleFavorite([clip.path], !isFav);
@@ -1031,7 +1038,8 @@ export const ClipsView = memo(function ClipsView({
                     {!activeFolder && assignedFolder && (
                       <span
                         className="clip-folder-badge"
-                        title={`Folder: ${assignedFolder.name}`}
+                        data-tooltip={`Folder: ${assignedFolder.name}`}
+                        data-tooltip-variant="compact"
                       >
                         <Folder size={10} /> {assignedFolder.name}
                       </span>
@@ -1039,7 +1047,8 @@ export const ClipsView = memo(function ClipsView({
                     <button
                       type="button"
                       className="clip-play-badge"
-                      title="Play clip"
+                      data-tooltip="Play & Edit clip"
+                      data-tooltip-variant="accent"
                       onClick={(e) => {
                         e.stopPropagation();
                         setPlayingClip(clip);
@@ -1056,9 +1065,9 @@ export const ClipsView = memo(function ClipsView({
                       return (
                         <span
                           className="clip-bookmark-badge"
-                          title={`${bmCount} timeline ${bmCount === 1 ? "bookmark" : "bookmarks"}${
-                            bookmarkShortcut ? ` (${bookmarkShortcut})` : ""
-                          }`}
+                          data-tooltip={`${bmCount} timeline ${bmCount === 1 ? "bookmark" : "bookmarks"}`}
+                          data-tooltip-kbd={bookmarkShortcut || undefined}
+                          data-tooltip-variant="info"
                         >
                           <Bookmark size={10} fill="currentColor" /> {bmCount}
                         </span>
@@ -1068,11 +1077,12 @@ export const ClipsView = memo(function ClipsView({
                   <div className="clip-meta">
                     <div
                       className={`clip-name ${clip.game_name ? "has-game-logo" : ""}`}
-                      title={
+                      data-tooltip={
                         clip.game_name
                           ? `${clip.game_name} — ${clip.name}`
                           : clip.name
                       }
+                      data-tooltip-variant="compact"
                     >
                       {clip.game_name && (
                         <ClipGameLogo

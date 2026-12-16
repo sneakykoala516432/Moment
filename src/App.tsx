@@ -29,6 +29,7 @@ import { ClipsView } from "./components/ClipsView";
 import { ScreenshotsView } from "./components/ScreenshotsView";
 import { SettingsView } from "./components/SettingsView";
 import { ToastContainer } from "./components/ToastContainer";
+import { TooltipLayer } from "./components/TooltipLayer";
 import { OverlayToastWindow } from "./components/OverlayToastWindow";
 import { ScreenshotOverlay } from "./components/ScreenshotOverlay";
 import { TrayMenuWindow } from "./components/TrayMenuWindow";
@@ -2897,6 +2898,7 @@ function MainApp() {
         {renderTitleBar()}
         <div className="window-body">
           <ToastContainer toasts={toasts} onDismiss={dismissToast} />
+          <TooltipLayer />
           {renderGlobalMenu()}
           {renderConfirmExitModal()}
           {renderUpdateAvailableModal()}
@@ -2923,6 +2925,7 @@ function MainApp() {
       {renderTitleBar()}
       <div className="app-shell window-body">
         <ToastContainer toasts={toasts} onDismiss={dismissToast} />
+        <TooltipLayer />
         {renderGlobalMenu()}
         {renderConfirmExitModal()}
         {renderUpdateAvailableModal()}
@@ -3001,7 +3004,10 @@ function MainApp() {
                 type="button"
                 className="zoom-reset-pill"
                 onClick={() => applyZoom(DEFAULT_UI_ZOOM)}
-                title="Reset UI scale (Ctrl+0)"
+                data-tooltip="Reset UI scale"
+                data-tooltip-kbd="Ctrl+0"
+                data-tooltip-pos="right"
+                data-tooltip-variant="compact"
               >
                 {Math.round(uiZoom * 100)}%
               </button>

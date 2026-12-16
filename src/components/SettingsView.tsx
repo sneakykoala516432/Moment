@@ -1207,7 +1207,8 @@ export const SettingsView = memo(function SettingsView({
             style={{ marginLeft: "auto" }}
             disabled={isRecording}
             onClick={refreshHardwareDevices}
-            title="Re-scan connected audio devices, GPUs, and displays"
+            data-tooltip="Re-scan connected audio devices, GPUs, and displays"
+            data-tooltip-variant="info"
           >
             <RefreshCw size={12} /> Refresh
           </button>
@@ -1289,13 +1290,18 @@ export const SettingsView = memo(function SettingsView({
           <div className="keybind-row">
             <div style={{ minWidth: 0 }}>
               <div className="keybind-name">Clips Storage Folder</div>
-              <div className="keybind-desc storage-path-inline" title={report?.clips_dir ?? ""}>
+              <div
+                className="keybind-desc storage-path-inline"
+                data-tooltip={report?.clips_dir || undefined}
+                data-tooltip-variant="info"
+              >
                 {report?.clips_dir ?? "Loading..."}
               </div>
               {pendingMigrations.clips && (
                 <div
                   className="keybind-desc storage-migration-hint"
-                  title={`Previous folder: ${pendingMigrations.clips.source_dir}`}
+                  data-tooltip={`Previous folder: ${pendingMigrations.clips.source_dir}`}
+                  data-tooltip-variant="info"
                 >
                   {pendingMigrations.clips.file_count}{" "}
                   {pendingMigrations.clips.file_count === 1 ? "clip" : "clips"}
@@ -1315,7 +1321,8 @@ export const SettingsView = memo(function SettingsView({
                   className="btn btn-primary btn-sm"
                   disabled={checking || downloading || migratingClips}
                   onClick={onMigrateClips}
-                  title={`Move clips & folders from ${pendingMigrations.clips.source_dir}`}
+                  data-tooltip={`Move clips & folders from ${pendingMigrations.clips.source_dir}`}
+                  data-tooltip-variant="accent"
                 >
                   {migratingClips ? (
                     <>
@@ -1341,13 +1348,18 @@ export const SettingsView = memo(function SettingsView({
           <div className="keybind-row">
             <div style={{ minWidth: 0 }}>
               <div className="keybind-name">Screenshots Storage Folder</div>
-              <div className="keybind-desc storage-path-inline" title={screenshotsDir || ""}>
+              <div
+                className="keybind-desc storage-path-inline"
+                data-tooltip={screenshotsDir || undefined}
+                data-tooltip-variant="info"
+              >
                 {screenshotsDir || (report?.clips_dir ? `${report.clips_dir}\\Screenshots` : "Loading...")}
               </div>
               {pendingMigrations.screenshots && (
                 <div
                   className="keybind-desc storage-migration-hint"
-                  title={`Previous folder: ${pendingMigrations.screenshots.source_dir}`}
+                  data-tooltip={`Previous folder: ${pendingMigrations.screenshots.source_dir}`}
+                  data-tooltip-variant="info"
                 >
                   {pendingMigrations.screenshots.file_count}{" "}
                   {pendingMigrations.screenshots.file_count === 1 ? "screenshot" : "screenshots"} in
@@ -1362,7 +1374,8 @@ export const SettingsView = memo(function SettingsView({
                   className="btn btn-primary btn-sm"
                   disabled={checking || downloading || migratingScreenshots}
                   onClick={onMigrateScreenshots}
-                  title={`Move screenshots from ${pendingMigrations.screenshots.source_dir}`}
+                  data-tooltip={`Move screenshots from ${pendingMigrations.screenshots.source_dir}`}
+                  data-tooltip-variant="accent"
                 >
                   {migratingScreenshots ? (
                     <>
@@ -1930,7 +1943,8 @@ export const SettingsView = memo(function SettingsView({
             type="button"
             className={`theme-card ${theme === "wallpaper" ? "is-active" : ""}`}
             onClick={() => onChangeTheme("wallpaper")}
-            title="Match colors from your Windows desktop background"
+            data-tooltip="Match colors from your Windows desktop background"
+            data-tooltip-variant="info"
           >
             <span
               className="theme-swatch"
@@ -2248,7 +2262,7 @@ export const SettingsView = memo(function SettingsView({
                   className="btn btn-secondary btn-sm"
                   onClick={onPickCustomSound}
                   disabled={!clipSoundEnabled}
-                  title="Choose custom audio file"
+                  data-tooltip="Choose custom audio file"
                 >
                   <FolderOpen size={13} /> Browse
                 </button>
@@ -2258,7 +2272,8 @@ export const SettingsView = memo(function SettingsView({
                 className="btn btn-secondary btn-sm"
                 disabled={!clipSoundEnabled}
                 onClick={onPreviewClipSound}
-                title="Preview clip sound"
+                data-tooltip="Preview clip sound"
+                data-tooltip-variant="accent"
               >
                 <Volume2 size={13} />
               </button>
@@ -2330,7 +2345,8 @@ export const SettingsView = memo(function SettingsView({
                   aria-checked={effectiveMinimize}
                   disabled={isDebugBuild}
                   className={`toggle-switch ${effectiveMinimize ? "is-on" : ""}`}
-                  title={isDebugBuild ? "Disabled in Debug builds" : undefined}
+                  data-tooltip={isDebugBuild ? "Disabled in Debug builds" : undefined}
+                  data-tooltip-variant="info"
                   onClick={() => {
                     if (isDebugBuild) return;
                     onChangeStartup(startWithWindows, startMinimized, !minimizeToTrayOnExit);
@@ -2366,7 +2382,11 @@ export const SettingsView = memo(function SettingsView({
             <ShieldCheck size={15} />
             <span>Advanced Settings</span>
             {report && !report.all_required_ready && (
-              <span className="nav-dot" title="Setup attention needed" />
+              <span
+                className="nav-dot"
+                data-tooltip="Setup attention needed"
+                data-tooltip-variant="danger"
+              />
             )}
           </span>
           <ChevronDown
@@ -2612,7 +2632,8 @@ export const SettingsView = memo(function SettingsView({
                   className="btn btn-secondary btn-sm"
                   disabled={checkingUpdates || installingUpdate}
                   onClick={handleSimulateUpdate}
-                  title="Debug only: simulate finding and installing an update"
+                  data-tooltip="Debug only: simulate finding and installing an update"
+                  data-tooltip-variant="info"
                 >
                   Simulate Update
                 </button>

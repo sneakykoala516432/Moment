@@ -291,7 +291,11 @@ export const HomeView = memo(function HomeView({
                     </span>
                   )}
                 </div>
-                <div className="home-recent-name" title={clip.name}>
+                <div
+                  className="home-recent-name"
+                  data-tooltip={clip.name}
+                  data-tooltip-variant="compact"
+                >
                   {clip.name}
                 </div>
               </button>
@@ -346,7 +350,11 @@ export const HomeView = memo(function HomeView({
                     </span>
                   )}
                 </div>
-                <div className="home-recent-name" title={shot.name}>
+                <div
+                  className="home-recent-name"
+                  data-tooltip={shot.name}
+                  data-tooltip-variant="compact"
+                >
                   <Image size={12} />
                   <span>{shot.name}</span>
                 </div>

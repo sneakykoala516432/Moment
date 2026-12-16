@@ -159,7 +159,8 @@ export function SetupScreen({
                   className="btn btn-danger btn-sm"
                   disabled={checking || downloading}
                   onClick={() => setConfirmUninstall(true)}
-                  title="Remove installed clip processing tools"
+                  data-tooltip="Remove installed clip processing tools"
+                  data-tooltip-variant="danger"
                 >
                   <Trash2 size={13} />
                   Uninstall Dependencies
@@ -199,13 +200,21 @@ export function SetupScreen({
                       <span className="check-name">
                         {check.name}
                         {check.required && (
-                          <span className="req-dot" title="Required" />
+                          <span
+                            className="req-dot"
+                            data-tooltip="Required"
+                            data-tooltip-variant="compact"
+                          />
                         )}
                       </span>
                     </div>
                     <div className="check-summary">{check.summary}</div>
                     {check.path ? (
-                      <div className="check-path" title={check.path}>
+                      <div
+                        className="check-path"
+                        data-tooltip={check.path}
+                        data-tooltip-variant="info"
+                      >
                         {check.path}
                       </div>
                     ) : (
@@ -219,7 +228,8 @@ export function SetupScreen({
                         className="btn btn-primary btn-sm"
                         onClick={onDownloadFfmpeg}
                         disabled={downloading || checking}
-                        title={`Download to ${report.app_bin_dir}`}
+                        data-tooltip={`Download to ${report.app_bin_dir}`}
+                        data-tooltip-variant="info"
                       >
                         <span
                           className={`icon-swap ${
