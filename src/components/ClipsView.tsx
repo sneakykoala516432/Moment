@@ -21,6 +21,7 @@ import {
   Bookmark,
   Copy,
   Share2,
+  Gamepad2,
 } from "lucide-react";
 import type {
   ClipDetails,
@@ -39,6 +40,48 @@ import {
   useClampedSubmenuRef,
   useDismissContextMenu,
 } from "../hooks/useViewportMenu";
+
+function ClipGameLogo({
+  gameName,
+  iconPath,
+  compact = false,
+}: {
+  gameName: string;
+  iconPath?: string | null;
+  compact?: boolean;
+}) {
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    setFailed(false);
+  }, [iconPath]);
+
+  if (iconPath && !failed) {
+    return (
+      <img
+        src={convertFileSrc(iconPath)}
+        alt={gameName}
+        title={gameName}
+        className={`clip-game-icon ${compact ? "is-compact" : ""}`}
+        loading="lazy"
+        draggable={false}
+        onError={() => setFailed(true)}
+      />
+    );
+  }
+
+  return (
+    <span
+      className={`clip-game-fallback ${compact ? "is-compact" : ""}`}
+      title={gameName}
+      aria-label={gameName}
+    >
+      <Gamepad2 size={compact ? 10 : 11} />
+    </span>
+  );
+}
+
+const GAME_VIEW_PREFIX = "game:";
 
 interface ClipsViewProps {
   report: EnvironmentReport | null;
@@ -62,6 +105,7 @@ interface ClipsViewProps {
   recordShortcut: string;
   bookmarkShortcut?: string;
   onRefreshClips: () => void;
+  onRequestClipPreviews?: (paths: string[]) => void;
   onStartRecording: () => Promise<void>;
   onStopRecording: () => Promise<void>;
   onStartBuffer: () => Promise<void>;
@@ -113,6 +157,7 @@ export const ClipsView = memo(function ClipsView({
   onClipExported,
   bookmarkShortcut,
   onRefreshClips,
+  onRequestClipPreviews,
   onRestartRecorder,
   onDeleteClips,
   onOpenFolder,
@@ -166,7 +211,11 @@ export const ClipsView = memo(function ClipsView({
   const [useRecycleBin, setUseRecycleBin] = useState<boolean>(
     () => localStorage.getItem("moment_use_recycle_bin") !== "0"
   );
+  const INITIAL_RENDER_BATCH = 24;
+  const RENDER_BATCH_STEP = 24;
+  const [renderCount, setRenderCount] = useState<number>(INITIAL_RENDER_BATCH);
   const gridRef = useRef<HTMLDivElement>(null);
+  const loadMoreRef = useRef<HTMLDivElement>(null);
 
   const favoriteSet = useMemo(
     () => new Set(libraryMeta.favorites),
@@ -182,16 +231,50 @@ export const ClipsView = memo(function ClipsView({
     return map;
   }, [clipFolders]);
 
+  const detectedGames = useMemo(() => {
+    const map = new Map<string, { name: string; count: number; iconPath: string | null }>();
+    for (const c of clips) {
+      const name = c.game_name?.trim();
+      if (!name) continue;
+      const existing = map.get(name);
+      if (existing) {
+        existing.count += 1;
+        if (!existing.iconPath && c.game_icon_path) {
+          existing.iconPath = c.game_icon_path;
+        }
+      } else {
+        map.set(name, {
+          name,
+          count: 1,
+          iconPath: c.game_icon_path ?? null,
+        });
+      }
+    }
+    return [...map.values()].sort(
+      (a, b) => b.count - a.count || a.name.localeCompare(b.name)
+    );
+  }, [clips]);
+
+  const activeGame = activeView.startsWith(GAME_VIEW_PREFIX)
+    ? activeView.slice(GAME_VIEW_PREFIX.length)
+    : null;
+
   const activeFolder =
-    activeView !== "all" && activeView !== "favorites"
+    activeView !== "all" && activeView !== "favorites" && !activeGame
       ? folderById.get(activeView) ?? null
       : null;
 
   useEffect(() => {
+    if (activeGame) {
+      if (!detectedGames.some((g) => g.name === activeGame)) {
+        setActiveView("all");
+      }
+      return;
+    }
     if (activeView !== "all" && activeView !== "favorites" && !folderById.has(activeView)) {
       setActiveView("all");
     }
-  }, [activeView, folderById]);
+  }, [activeView, activeGame, detectedGames, folderById]);
 
   const favCount = useMemo(
     () => clips.filter((c) => favoriteSet.has(c.path)).length,
@@ -213,11 +296,53 @@ export const ClipsView = memo(function ClipsView({
     if (activeView === "favorites") {
       return clips.filter((c) => favoriteSet.has(c.path));
     }
+    if (activeGame) {
+      return clips.filter((c) => c.game_name?.trim() === activeGame);
+    }
     if (activeFolder) {
       return clips.filter((c) => libraryMeta.folder_items[c.path] === activeFolder.id);
     }
     return clips;
-  }, [clips, activeView, activeFolder, favoriteSet, libraryMeta.folder_items]);
+  }, [clips, activeView, activeGame, activeFolder, favoriteSet, libraryMeta.folder_items]);
+
+  // Reset rendered batch when switching categories/folders so huge libraries stay instant
+  useEffect(() => {
+    setRenderCount(INITIAL_RENDER_BATCH);
+  }, [activeView]);
+
+  const renderedClips = useMemo(
+    () => visibleClips.slice(0, renderCount),
+    [visibleClips, renderCount]
+  );
+  const hasMoreClips = renderCount < visibleClips.length;
+
+  // Hydrate thumbnails & durations strictly for the currently rendered batch
+  useEffect(() => {
+    if (!onRequestClipPreviews || renderedClips.length === 0) return;
+    const needed = renderedClips
+      .filter((c) => !c.thumbnail_path || c.duration_seconds === null)
+      .map((c) => c.path);
+    if (needed.length > 0) {
+      onRequestClipPreviews(needed);
+    }
+  }, [renderedClips, onRequestClipPreviews]);
+
+  // Progressive infinite scroll: load the next batch smoothly before hitting the bottom
+  useEffect(() => {
+    if (!hasMoreClips) return;
+    const sentinel = loadMoreRef.current;
+    if (!sentinel) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setRenderCount((prev) => Math.min(prev + RENDER_BATCH_STEP, visibleClips.length));
+        }
+      },
+      { rootMargin: "600px 0px" }
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [hasMoreClips, visibleClips.length, renderCount]);
 
   const { marquee, justDraggedRef, handleMarqueeMouseDown } =
     useMarqueeSelection({
@@ -646,6 +771,8 @@ export const ClipsView = memo(function ClipsView({
                 <> in folder</>
               ) : activeView === "favorites" ? (
                 <> favorited</>
+              ) : activeGame ? (
+                <> from {activeGame}</>
               ) : (
                 <>
                   {" "}
@@ -736,6 +863,30 @@ export const ClipsView = memo(function ClipsView({
                 <Star size={12} fill={activeView === "favorites" ? "currentColor" : "none"} />
                 Favorites <span className="filter-pill-count">{favCount}</span>
               </button>
+              {detectedGames.length > 0 && <span className="filter-bar-divider" aria-hidden="true" />}
+              {detectedGames.map((game) => {
+                const viewKey = `${GAME_VIEW_PREFIX}${game.name}`;
+                const isActive = activeView === viewKey;
+                return (
+                  <button
+                    key={game.name}
+                    type="button"
+                    className={`filter-pill filter-pill-game ${isActive ? "is-active" : ""}`}
+                    onClick={() => {
+                      setActiveView(isActive ? "all" : viewKey);
+                      setSelectedPaths(new Set());
+                    }}
+                  >
+                    <ClipGameLogo
+                      gameName={game.name}
+                      iconPath={game.iconPath}
+                      compact
+                    />
+                    <span>{game.name}</span>
+                    <span className="filter-pill-count">{game.count}</span>
+                  </button>
+                );
+              })}
             </>
           )}
         </div>
@@ -827,8 +978,9 @@ export const ClipsView = memo(function ClipsView({
             )}
           </div>
         ) : (
+          <>
           <div className="clips-grid" ref={gridRef}>
-            {visibleClips.map((clip, index) => {
+            {renderedClips.map((clip, index) => {
               const isSelected = selectedPaths.has(clip.path);
               const isFav = favoriteSet.has(clip.path);
               const assignedFolderId = libraryMeta.folder_items[clip.path];
@@ -914,8 +1066,21 @@ export const ClipsView = memo(function ClipsView({
                     })()}
                   </div>
                   <div className="clip-meta">
-                    <div className="clip-name" title={clip.name}>
-                      {clip.name}
+                    <div
+                      className={`clip-name ${clip.game_name ? "has-game-logo" : ""}`}
+                      title={
+                        clip.game_name
+                          ? `${clip.game_name} — ${clip.name}`
+                          : clip.name
+                      }
+                    >
+                      {clip.game_name && (
+                        <ClipGameLogo
+                          gameName={clip.game_name}
+                          iconPath={clip.game_icon_path}
+                        />
+                      )}
+                      <span className="clip-name-text">{clip.name}</span>
                     </div>
                     <div className="clip-sub">
                       <span>{clip.created_at}</span>
@@ -926,6 +1091,27 @@ export const ClipsView = memo(function ClipsView({
               );
             })}
           </div>
+          {hasMoreClips && (
+            <div ref={loadMoreRef} className="library-load-more">
+              <span>
+                Showing {renderedClips.length.toLocaleString()} of{" "}
+                {visibleClips.length.toLocaleString()} clips
+              </span>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setRenderCount((prev) =>
+                    Math.min(prev + RENDER_BATCH_STEP, visibleClips.length)
+                  );
+                }}
+              >
+                Load more
+              </button>
+            </div>
+          )}
+          </>
         )}
       </section>
 

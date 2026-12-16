@@ -52,6 +52,7 @@ interface ScreenshotsViewProps {
   screenshotShortcut: string;
   colorPickerShortcut: string;
   onRefreshScreenshots: () => void;
+  onRequestScreenshotPreviews?: (paths: string[]) => void;
   onTakeScreenshot: () => Promise<void>;
   onPickColor: () => Promise<void>;
   onDeleteScreenshots: (paths: string[], useRecycleBin: boolean) => Promise<void>;
@@ -92,6 +93,7 @@ export const ScreenshotsView = memo(function ScreenshotsView({
   onAssignToFolder,
   screenshotsDir,
   onRefreshScreenshots,
+  onRequestScreenshotPreviews,
   onDeleteScreenshots,
   onOpenScreenshotsFolder,
   onCopyScreenshot,
@@ -134,7 +136,11 @@ export const ScreenshotsView = memo(function ScreenshotsView({
   const [useRecycleBin, setUseRecycleBin] = useState<boolean>(
     () => localStorage.getItem("moment_use_recycle_bin") !== "0"
   );
+  const INITIAL_RENDER_BATCH = 24;
+  const RENDER_BATCH_STEP = 24;
+  const [renderCount, setRenderCount] = useState<number>(INITIAL_RENDER_BATCH);
   const gridRef = useRef<HTMLDivElement>(null);
+  const loadMoreRef = useRef<HTMLDivElement>(null);
 
   const favoriteSet = useMemo(
     () => new Set(libraryMeta.favorites),
@@ -188,6 +194,45 @@ export const ScreenshotsView = memo(function ScreenshotsView({
     }
     return screenshots;
   }, [screenshots, activeView, activeFolder, favoriteSet, libraryMeta.folder_items]);
+
+  // Reset rendered batch when switching tabs/folders so huge screenshot folders stay instant
+  useEffect(() => {
+    setRenderCount(INITIAL_RENDER_BATCH);
+  }, [activeView]);
+
+  const renderedShots = useMemo(
+    () => visibleShots.slice(0, renderCount),
+    [visibleShots, renderCount]
+  );
+  const hasMoreShots = renderCount < visibleShots.length;
+
+  // Hydrate thumbnails & dimensions strictly for the currently rendered batch
+  useEffect(() => {
+    if (!onRequestScreenshotPreviews || renderedShots.length === 0) return;
+    const needed = renderedShots
+      .filter((s) => !s.thumbnail_path || s.width === 0 || s.height === 0)
+      .map((s) => s.path);
+    if (needed.length > 0) {
+      onRequestScreenshotPreviews(needed);
+    }
+  }, [renderedShots, onRequestScreenshotPreviews]);
+
+  // Progressive infinite scroll: load the next batch smoothly before hitting the bottom
+  useEffect(() => {
+    if (!hasMoreShots) return;
+    const sentinel = loadMoreRef.current;
+    if (!sentinel) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setRenderCount((prev) => Math.min(prev + RENDER_BATCH_STEP, visibleShots.length));
+        }
+      },
+      { rootMargin: "600px 0px" }
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [hasMoreShots, visibleShots.length, renderCount]);
 
   const { marquee, justDraggedRef, handleMarqueeMouseDown } =
     useMarqueeSelection({
@@ -762,8 +807,9 @@ export const ScreenshotsView = memo(function ScreenshotsView({
             )}
           </div>
         ) : (
+          <>
           <div className="clips-grid" ref={gridRef}>
-            {visibleShots.map((shot, idx) => {
+            {renderedShots.map((shot, idx) => {
               const isSelected = selectedPaths.has(shot.path);
               const isFav = favoriteSet.has(shot.path);
               const assignedFolderId = libraryMeta.folder_items[shot.path];
@@ -790,14 +836,20 @@ export const ScreenshotsView = memo(function ScreenshotsView({
                   onContextMenu={(e) => handleCardContextMenu(e, shot, idx)}
                 >
                   <div className="clip-thumb">
-                    <img
-                      src={`${convertFileSrc(shot.thumbnail_path || shot.path)}?v=${imgCacheBust}`}
-                      alt={shot.name}
-                      className="clip-thumb-img"
-                      loading="lazy"
-                      decoding="async"
-                      draggable={false}
-                    />
+                    {shot.thumbnail_path ? (
+                      <img
+                        src={`${convertFileSrc(shot.thumbnail_path)}?v=${imgCacheBust}`}
+                        alt={shot.name}
+                        className="clip-thumb-img"
+                        loading="lazy"
+                        decoding="async"
+                        draggable={false}
+                      />
+                    ) : (
+                      <div className="clip-thumb-placeholder">
+                        <Camera size={20} />
+                      </div>
+                    )}
                     <button
                       type="button"
                       className={`clip-fav-btn ${isFav ? "is-fav" : ""}`}
@@ -836,6 +888,27 @@ export const ScreenshotsView = memo(function ScreenshotsView({
               );
             })}
           </div>
+          {hasMoreShots && (
+            <div ref={loadMoreRef} className="library-load-more">
+              <span>
+                Showing {renderedShots.length.toLocaleString()} of{" "}
+                {visibleShots.length.toLocaleString()} screenshots
+              </span>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setRenderCount((prev) =>
+                    Math.min(prev + RENDER_BATCH_STEP, visibleShots.length)
+                  );
+                }}
+              >
+                Load more
+              </button>
+            </div>
+          )}
+          </>
         )}
       </section>
 

@@ -2798,8 +2798,6 @@ body.screenshot-mode #root {
   contain: layout style;
   content-visibility: auto;
   contain-intrinsic-size: 260px 210px;
-  content-visibility: auto;
-  contain-intrinsic-size: 260px 210px;
   transition: border-color 0.14s ease, box-shadow 0.14s ease;
 }
 
@@ -2905,6 +2903,52 @@ body.screenshot-mode #root {
   margin-bottom: 5px;
 }
 
+.clip-name.has-game-logo {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.clip-name-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.clip-game-icon {
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  object-fit: contain;
+  flex-shrink: 0;
+  display: block;
+}
+
+.clip-game-icon.is-compact {
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+}
+
+.clip-game-fallback {
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--accent);
+}
+
+.clip-game-fallback.is-compact {
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+}
+
 .clip-sub {
   display: flex;
   justify-content: space-between;
@@ -2928,6 +2972,26 @@ body.screenshot-mode #root {
 .clip-delete:hover {
   color: #f87171;
   background: rgba(239, 68, 68, 0.1);
+}
+
+.clip-thumb-placeholder {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+  opacity: 0.45;
+}
+
+.library-load-more {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 20px 12px 8px;
+  color: var(--muted);
+  font-size: 12.5px;
 }
 
 /* Settings Page */
@@ -3178,6 +3242,19 @@ body.screenshot-mode #root {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.storage-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.storage-migration-hint {
+  margin-top: 3px;
+  color: var(--accent);
+  font-size: 11.5px;
 }
 
 .name-format-input {
@@ -4120,6 +4197,14 @@ body.tray-menu-mode #root {
   flex-wrap: wrap;
   gap: 8px;
   margin-bottom: 14px;
+}
+
+.filter-bar-divider {
+  width: 1px;
+  height: 16px;
+  background: var(--border);
+  margin: 0 2px;
+  flex-shrink: 0;
 }
 
 .filter-pill {

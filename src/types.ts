@@ -50,6 +50,8 @@ export interface ClipItem {
   created_at: string;
   duration_seconds: number | null;
   thumbnail_path: string | null;
+  game_name?: string | null;
+  game_icon_path?: string | null;
 }
 
 export interface ScreenshotItem {
@@ -66,6 +68,13 @@ export interface ScreenshotItem {
 export interface ClipPreview {
   path: string;
   duration_seconds: number | null;
+  thumbnail_path: string | null;
+}
+
+export interface ScreenshotPreview {
+  path: string;
+  width: number;
+  height: number;
   thumbnail_path: string | null;
 }
 
@@ -176,6 +185,7 @@ export interface LibraryMeta {
   folders: LibraryFolder[];
   folder_items: Record<string, string>;
   bookmarks?: Record<string, number[]>;
+  clip_games?: Record<string, string>;
 }
 
 export interface ExportClipResult {
@@ -203,4 +213,25 @@ export interface ProfileStats {
   total_screenshots_captured: number;
   total_usage_seconds: number;
   first_used_epoch: number;
+}
+
+export interface PendingMigrationInfo {
+  source_dir: string;
+  target_dir: string;
+  file_count: number;
+  folder_count: number;
+}
+
+export interface PendingMigrations {
+  clips: PendingMigrationInfo | null;
+  screenshots: PendingMigrationInfo | null;
+}
+
+export interface MigrationResult {
+  moved_files: number;
+  moved_folders: number;
+  failed_files: number;
+  source_dir: string;
+  target_dir: string;
+  error_sample: string | null;
 }
