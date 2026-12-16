@@ -564,7 +564,11 @@ fn get_startup_settings() -> StartupSettings {
     StartupSettings {
         start_with_windows: cfg.start_with_windows,
         start_minimized: cfg.start_minimized,
-        minimize_to_tray_on_exit: cfg.minimize_to_tray_on_exit,
+        minimize_to_tray_on_exit: if cfg!(debug_assertions) {
+            false
+        } else {
+            cfg.minimize_to_tray_on_exit
+        },
     }
 }
 
@@ -578,12 +582,19 @@ fn set_startup_settings(
     apply_windows_autostart(start_with_windows)?;
     cfg.start_with_windows = start_with_windows;
     cfg.start_minimized = start_minimized;
-    cfg.minimize_to_tray_on_exit = minimize_to_tray_on_exit;
+    // In Debug builds, never allow Minimize to Tray on Exit to be enabled (and keep
+    // any saved Release preference in config.json untouched).
+    let effective_minimize = if cfg!(debug_assertions) {
+        false
+    } else {
+        cfg.minimize_to_tray_on_exit = minimize_to_tray_on_exit;
+        minimize_to_tray_on_exit
+    };
     save_config(&cfg)?;
     Ok(StartupSettings {
         start_with_windows,
         start_minimized,
-        minimize_to_tray_on_exit,
+        minimize_to_tray_on_exit: effective_minimize,
     })
 }
 
@@ -1119,7 +1130,11 @@ fn build_factory_reset_result(
         notification_filters: cfg.notification_filters,
         start_with_windows: cfg.start_with_windows,
         start_minimized: cfg.start_minimized,
-        minimize_to_tray_on_exit: cfg.minimize_to_tray_on_exit,
+        minimize_to_tray_on_exit: if cfg!(debug_assertions) {
+            false
+        } else {
+            cfg.minimize_to_tray_on_exit
+        },
         clip_sound: cfg.clip_sound,
         clip_sound_enabled: cfg.clip_sound_enabled,
         custom_sound_path: cfg.custom_sound_path,
@@ -3345,7 +3360,7 @@ pub fn run() {
                 if let WindowEvent::CloseRequested { api, .. } = event {
                     api.prevent_close();
                     let cfg = load_config();
-                    if cfg.minimize_to_tray_on_exit {
+                    if !cfg!(debug_assertions) && cfg.minimize_to_tray_on_exit {
                         let _ = window.emit("main-window-visibility", false);
                         let _ = window.hide();
                         let app_h = window.app_handle().clone();
