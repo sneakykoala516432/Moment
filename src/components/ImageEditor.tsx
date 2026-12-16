@@ -528,11 +528,13 @@ export function ImageEditor({
   const stageRef = useRef<HTMLDivElement | null>(null);
   const panCleanupRef = useRef<(() => void) | null>(null);
 
-  // Release full-resolution offscreen/display canvas GPU buffers & active pan listeners on unmount
+  // Release full-resolution offscreen/display canvas GPU buffers & active pan/resize listeners on unmount
   useEffect(() => {
     return () => {
       panCleanupRef.current?.();
       panCleanupRef.current = null;
+      resizeCleanupRef.current?.();
+      resizeCleanupRef.current = null;
       if (sourceCanvasRef.current) {
         sourceCanvasRef.current.width = 0;
         sourceCanvasRef.current.height = 0;
@@ -554,6 +556,16 @@ export function ImageEditor({
 
   // Inspector & inline resize state
   const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [inspectorWidth, setInspectorWidth] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem("moment_image_inspector_w"));
+      if (Number.isFinite(saved) && saved >= 240 && saved <= 520) return saved;
+    } catch {}
+    return 310;
+  });
+  const [resizingInspector, setResizingInspector] = useState(false);
+  const workspaceRef = useRef<HTMLDivElement | null>(null);
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
   const [openSections, setOpenSections] = useState<{
     appearance: boolean;
     transform: boolean;
@@ -566,6 +578,51 @@ export function ImageEditor({
   const [resizeW, setResizeW] = useState<number>(screenshot.width || 1280);
   const [resizeH, setResizeH] = useState<number>(screenshot.height || 720);
   const [resizeLock, setResizeLock] = useState(true);
+
+  const startInspectorResize = (e: React.MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    resizeCleanupRef.current?.();
+    const startX = e.clientX;
+    const startW = inspectorWidth;
+    const minW = 240;
+    const workspaceW = workspaceRef.current?.getBoundingClientRect().width ?? 1200;
+    const maxW = Math.max(minW, Math.min(520, workspaceW - 360));
+    let latestW = startW;
+
+    setResizingInspector(true);
+    document.body.style.cursor = "col-resize";
+    document.body.style.userSelect = "none";
+
+    const onMove = (ev: MouseEvent) => {
+      const next = Math.round(Math.max(minW, Math.min(maxW, startW - (ev.clientX - startX))));
+      latestW = next;
+      setInspectorWidth(next);
+    };
+
+    const cleanup = () => {
+      setResizingInspector(false);
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", cleanup);
+      resizeCleanupRef.current = null;
+      try {
+        localStorage.setItem("moment_image_inspector_w", String(latestW));
+      } catch {}
+    };
+
+    resizeCleanupRef.current = cleanup;
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", cleanup);
+  };
+
+  const resetInspectorWidth = () => {
+    setInspectorWidth(310);
+    try {
+      localStorage.setItem("moment_image_inspector_w", "310");
+    } catch {}
+  };
 
   // Interactive draft / selection state
   const [draft, setDraft] = useState<Annotation | null>(null);
@@ -1512,7 +1569,13 @@ export function ImageEditor({
           <ArrowLeft size={13} /> Back to Screenshots
         </button>
         <div className="editor-title-meta">
-          <h3 title={screenshot.name}>{screenshot.name}</h3>
+          <h3
+            data-tooltip={screenshot.name}
+            data-tooltip-pos="bottom"
+            data-tooltip-variant="compact"
+          >
+            {screenshot.name}
+          </h3>
           <span className="nle-meta-pill">
             {displayW} × {displayH}
           </span>
@@ -1528,7 +1591,9 @@ export function ImageEditor({
             className="btn btn-ghost btn-sm"
             disabled={!canUndo}
             onClick={handleUndo}
-            title="Undo (Ctrl+Z)"
+            data-tooltip="Undo"
+            data-tooltip-kbd="Ctrl+Z"
+            data-tooltip-pos="bottom"
           >
             <Undo2 size={13} />
           </button>
@@ -1537,7 +1602,9 @@ export function ImageEditor({
             className="btn btn-ghost btn-sm"
             disabled={!canRedo}
             onClick={handleRedo}
-            title="Redo (Ctrl+Y)"
+            data-tooltip="Redo"
+            data-tooltip-kbd="Ctrl+Y"
+            data-tooltip-pos="bottom"
           >
             <Redo2 size={13} />
           </button>
@@ -1551,7 +1618,9 @@ export function ImageEditor({
                 setMarqueeBox(null);
                 commitSnapshot([], null, null);
               }}
-              title="Reset all image edits"
+              data-tooltip="Reset all image edits"
+              data-tooltip-pos="bottom"
+              data-tooltip-variant="danger"
             >
               <RotateCcw size={13} /> Reset
             </button>
@@ -1561,7 +1630,9 @@ export function ImageEditor({
             className="btn btn-secondary btn-sm"
             disabled={loadingImg}
             onClick={handleCopyEdited}
-            title="Copy edited image to clipboard (Ctrl+C)"
+            data-tooltip="Copy edited image"
+            data-tooltip-kbd="Ctrl+C"
+            data-tooltip-pos="bottom"
           >
             <Copy size={13} /> Copy
           </button>
@@ -1570,7 +1641,9 @@ export function ImageEditor({
             className="btn btn-secondary btn-sm"
             disabled={saving || loadingImg || !hasEdits}
             onClick={() => handleSave(true)}
-            title="Overwrite the original image"
+            data-tooltip="Overwrite the original image"
+            data-tooltip-pos="bottom"
+            data-tooltip-variant="danger"
           >
             <Check size={13} /> {saving ? "Saving..." : "Replace"}
           </button>
@@ -1579,7 +1652,9 @@ export function ImageEditor({
             className="btn btn-primary btn-sm"
             disabled={saving || loadingImg || !hasEdits}
             onClick={() => handleSave(false)}
-            title="Save as a new edited image"
+            data-tooltip="Save as a new edited image"
+            data-tooltip-pos="bottom"
+            data-tooltip-variant="accent"
           >
             <Save size={13} /> {saving ? "Saving..." : "Save Copy"}
           </button>
@@ -1589,7 +1664,7 @@ export function ImageEditor({
       {errorMsg && <div className="error-inline">{errorMsg}</div>}
 
       {/* Premiere / Adobe Docked Studio Workspace: Tool Rail (Left) + Canvas Monitor (Center) + Properties (Right) */}
-      <div className="nle-workspace nle-image-workspace">
+      <div className="nle-workspace nle-image-workspace" ref={workspaceRef}>
         {/* Far Left: Vertical Tool Rail */}
         <aside className="nle-panel nle-tool-rail" aria-label="Tools">
           {tools.map((t) => (
@@ -1597,7 +1672,10 @@ export function ImageEditor({
               key={t.id}
               type="button"
               className={`nle-rail-btn ${tool === t.id ? "is-active" : ""}`}
-              title={`${t.label} (${t.kbd})`}
+              data-tooltip={t.label}
+              data-tooltip-kbd={t.kbd}
+              data-tooltip-pos="right"
+              data-tooltip-variant={tool === t.id ? "accent" : "default"}
               aria-label={`${t.label} (${t.kbd})`}
               onClick={() => {
                 setTool(t.id);
@@ -1648,7 +1726,9 @@ export function ImageEditor({
                   type="button"
                   className="nle-panel-icon-btn"
                   onClick={() => setInspectorOpen(true)}
-                  title="Show Properties & Layers"
+                  data-tooltip="Show Properties & Layers"
+                  data-tooltip-pos="left"
+                  data-tooltip-variant="compact"
                 >
                   <PanelRightOpen size={13} />
                 </button>
@@ -1760,7 +1840,8 @@ export function ImageEditor({
                 type="button"
                 className="nle-tbtn"
                 onClick={() => setZoom((z) => Math.max(0.25, Number((z / 1.25).toFixed(2))))}
-                title="Zoom out"
+                data-tooltip="Zoom out"
+                data-tooltip-variant="compact"
               >
                 <ZoomOut size={13} />
               </button>
@@ -1768,7 +1849,8 @@ export function ImageEditor({
                 type="button"
                 className="nle-zoom-readout"
                 onClick={resetView}
-                title="Reset zoom & pan to Fit"
+                data-tooltip="Reset zoom & pan to Fit"
+                data-tooltip-variant="compact"
               >
                 {Math.round(zoom * 100)}%
               </button>
@@ -1776,7 +1858,8 @@ export function ImageEditor({
                 type="button"
                 className="nle-tbtn"
                 onClick={() => setZoom((z) => Math.min(8, Number((z * 1.25).toFixed(2))))}
-                title="Zoom in"
+                data-tooltip="Zoom in"
+                data-tooltip-variant="compact"
               >
                 <ZoomIn size={13} />
               </button>
@@ -1786,7 +1869,25 @@ export function ImageEditor({
 
         {/* Right: Docked Properties & Layers Inspector */}
         {inspectorOpen && (
-          <aside className="nle-panel nle-inspector" aria-label="Properties and Layers">
+          <>
+            <div
+              className={`nle-splitter ${resizingInspector ? "is-resizing" : ""}`}
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize Properties panel"
+              onMouseDown={startInspectorResize}
+              onDoubleClick={resetInspectorWidth}
+              data-tooltip="Drag to resize • Double-click to reset"
+              data-tooltip-pos="left"
+              data-tooltip-variant="compact"
+            >
+              <span className="nle-splitter-pill" />
+            </div>
+            <aside
+              className="nle-panel nle-inspector"
+              style={{ width: inspectorWidth }}
+              aria-label="Properties and Layers"
+            >
             <div className="nle-panel-header">
               <div className="nle-panel-tab is-active">
                 <SlidersHorizontal size={12} />
@@ -1796,7 +1897,9 @@ export function ImageEditor({
                 type="button"
                 className="nle-panel-icon-btn"
                 onClick={() => setInspectorOpen(false)}
-                title="Collapse Properties"
+                data-tooltip="Collapse Properties"
+                data-tooltip-pos="left"
+                data-tooltip-variant="compact"
               >
                 <PanelRightClose size={13} />
               </button>
@@ -1834,7 +1937,9 @@ export function ImageEditor({
                               className={`image-swatch ${color === c ? "is-active" : ""}`}
                               style={{ backgroundColor: c }}
                               onClick={() => applyColorChange(c)}
-                              title={selectedIds.size > 0 ? `Set selected color to ${c}` : c}
+                              data-tooltip={selectedIds.size > 0 ? `Set selected → ${c.toUpperCase()}` : c.toUpperCase()}
+                              data-tooltip-variant="swatch"
+                              data-tooltip-color={c}
                             />
                           ))}
                           <CustomColorPicker
@@ -1903,7 +2008,9 @@ export function ImageEditor({
                                 setFontSearch("");
                                 setFontMenuOpen((v) => !v);
                               }}
-                              title="Choose text font"
+                              data-tooltip="Choose text font"
+                              data-tooltip-pos="left"
+                              data-tooltip-variant="compact"
                             >
                               <span style={{ fontFamily: `"${fontFamily}", Inter, sans-serif` }}>
                                 {fontFamily}
@@ -2085,7 +2192,8 @@ export function ImageEditor({
                       <button
                         type="button"
                         className={`btn btn-ghost btn-sm ${resizeLock ? "is-active-btn" : ""}`}
-                        title={resizeLock ? "Aspect ratio locked" : "Aspect ratio unlocked"}
+                        data-tooltip={resizeLock ? "Aspect ratio locked" : "Aspect ratio unlocked"}
+                        data-tooltip-variant={resizeLock ? "accent" : "default"}
                         onClick={() => setResizeLock((v) => !v)}
                       >
                         {resizeLock ? <Link2 size={12} /> : <Unlink2 size={12} />}
@@ -2162,7 +2270,9 @@ export function ImageEditor({
                           );
                           setSelectedIds(new Set());
                         }}
-                        title="Delete selected item(s) (Del)"
+                        data-tooltip="Delete selected item(s)"
+                        data-tooltip-kbd="Del"
+                        data-tooltip-variant="danger"
                       >
                         <Trash2 size={12} /> Delete Selected
                         {selectedIds.size > 1 ? ` (${selectedIds.size})` : ""}
@@ -2205,7 +2315,9 @@ export function ImageEditor({
                               <button
                                 type="button"
                                 className="nle-panel-icon-btn"
-                                title="Delete layer"
+                                data-tooltip="Delete layer"
+                                data-tooltip-pos="left"
+                                data-tooltip-variant="danger"
                                 onClick={() => {
                                   commitSnapshot(
                                     current.items.filter((a) => a.id !== item.id),
@@ -2229,7 +2341,16 @@ export function ImageEditor({
                 )}
               </div>
             </div>
+            <div
+              className={`nle-corner-grip is-left ${resizingInspector ? "is-resizing" : ""}`}
+              onMouseDown={startInspectorResize}
+              onDoubleClick={resetInspectorWidth}
+              data-tooltip="Drag to resize width • Double-click to reset"
+              data-tooltip-pos="top"
+              data-tooltip-variant="compact"
+            />
           </aside>
+          </>
         )}
       </div>
     </section>

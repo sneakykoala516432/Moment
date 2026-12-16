@@ -31,7 +31,6 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   X,
-  Video,
 } from "lucide-react";
 
 const SPEED_OPTIONS = [0.25, 0.5, 0.75, 1, 1.5, 2, 4] as const;
@@ -231,21 +230,99 @@ export function VideoPlayer({
   const [aspectMode, setAspectMode] = useState<AspectMode>("original");
   const [shareMenuOpen, setShareMenuOpen] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(true);
-  const [openSections, setOpenSections] = useState<{
-    framing: boolean;
-    speed: boolean;
-    effects: boolean;
-    text: boolean;
-    markers: boolean;
-  }>({
-    framing: true,
-    speed: true,
-    effects: true,
-    text: true,
-    markers: false,
+  const [inspectorTab, setInspectorTab] = useState<"adjust" | "effects" | "markers">("adjust");
+  const [inspectorWidth, setInspectorWidth] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem("moment_video_inspector_w"));
+      if (Number.isFinite(saved) && saved >= 230 && saved <= 520) return saved;
+    } catch {}
+    return 310;
   });
+  const [timelineSidebarWidth, setTimelineSidebarWidth] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem("moment_timeline_sidebar_w"));
+      if (Number.isFinite(saved) && saved >= 176 && saved <= 360) return saved;
+    } catch {}
+    return 224;
+  });
+  const [resizingPanel, setResizingPanel] = useState<"inspector" | "timeline" | null>(null);
+  const workspaceRef = useRef<HTMLDivElement | null>(null);
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
   const [audioCollapsed, setAudioCollapsed] = useState(false);
   const [hoverTime, setHoverTime] = useState<{ pct: number; time: number } | null>(null);
+
+  useEffect(() => {
+    return () => {
+      resizeCleanupRef.current?.();
+      resizeCleanupRef.current = null;
+    };
+  }, []);
+
+  const startPanelResize = (
+    panel: "inspector" | "timeline",
+    e: React.MouseEvent
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    resizeCleanupRef.current?.();
+    const startX = e.clientX;
+    const startW = panel === "inspector" ? inspectorWidth : timelineSidebarWidth;
+    const minW = panel === "inspector" ? 230 : 176;
+    const workspaceW = workspaceRef.current?.getBoundingClientRect().width ?? 1200;
+    const maxW =
+      panel === "inspector"
+        ? Math.max(minW, Math.min(520, workspaceW - 320))
+        : Math.max(minW, Math.min(360, workspaceW - 280));
+    let latestW = startW;
+
+    setResizingPanel(panel);
+    document.body.style.cursor = "col-resize";
+    document.body.style.userSelect = "none";
+
+    const onMove = (ev: MouseEvent) => {
+      const next = Math.round(Math.max(minW, Math.min(maxW, startW + (ev.clientX - startX))));
+      latestW = next;
+      if (panel === "inspector") {
+        setInspectorWidth(next);
+      } else {
+        setTimelineSidebarWidth(next);
+      }
+    };
+
+    const cleanup = () => {
+      setResizingPanel(null);
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", cleanup);
+      resizeCleanupRef.current = null;
+      try {
+        localStorage.setItem(
+          panel === "inspector" ? "moment_video_inspector_w" : "moment_timeline_sidebar_w",
+          String(latestW)
+        );
+      } catch {}
+    };
+
+    resizeCleanupRef.current = cleanup;
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", cleanup);
+  };
+
+  const resetPanelWidth = (panel: "inspector" | "timeline") => {
+    const def = panel === "inspector" ? 310 : 224;
+    if (panel === "inspector") {
+      setInspectorWidth(def);
+    } else {
+      setTimelineSidebarWidth(def);
+    }
+    try {
+      localStorage.setItem(
+        panel === "inspector" ? "moment_video_inspector_w" : "moment_timeline_sidebar_w",
+        String(def)
+      );
+    } catch {}
+  };
 
   // Undo / Redo history for video edits
   type VideoEditSnapshot = {
@@ -336,10 +413,6 @@ export function VideoPlayer({
     window.addEventListener("mousedown", onDown);
     return () => window.removeEventListener("mousedown", onDown);
   }, [shareMenuOpen]);
-
-  const toggleSection = (key: keyof typeof openSections) => {
-    setOpenSections((prev) => ({ ...prev, [key]: !prev[key] }));
-  };
 
   const canUndo = editHistoryIdx > 0;
   const canRedo = editHistoryIdx >= 0 && editHistoryIdx < editHistory.length - 1;
@@ -934,27 +1007,30 @@ export function VideoPlayer({
       className="player-panel editor-compact nle-editor"
       onClick={(e) => e.stopPropagation()}
     >
-      {/* Premiere-Style Workspace Header */}
+      {/* Workspace Top Bar */}
       <div className="editor-topbar nle-topbar">
         <button type="button" className="btn btn-secondary btn-sm" onClick={onClose}>
           <ArrowLeft size={13} /> Back to Clips
         </button>
+        <button
+          type="button"
+          className={`btn btn-ghost btn-sm ${inspectorOpen ? "is-panel-open" : ""}`}
+          onClick={() => setInspectorOpen((v) => !v)}
+          data-tooltip={inspectorOpen ? "Hide Effect Controls" : "Show Effect Controls"}
+          data-tooltip-pos="bottom"
+          data-tooltip-variant="compact"
+        >
+          {inspectorOpen ? <PanelLeftClose size={14} /> : <PanelLeftOpen size={14} />}
+        </button>
         <div className="editor-title-meta">
-          <h3 title={clip.name}>{clip.name}</h3>
-          <span className="nle-meta-pill">
-            {hasTrim
-              ? `${formatTime(trimStart, true)} – ${formatTime(trimEnd, true)} (${outputDuration.toFixed(1)}s)`
-              : duration > 0
-              ? `${formatTime(outputDuration, true)}`
-              : "Loading..."}
-          </span>
-          <span>
-            {tracks.length > 0
-              ? `V1 + ${tracks.length}A`
-              : loadingTracks
-              ? "Loading tracks..."
-              : "V1"}
-          </span>
+          <h3 data-tooltip={clip.name} data-tooltip-pos="bottom" data-tooltip-variant="compact">
+            {clip.name}
+          </h3>
+          {hasTrim && (
+            <span className="nle-meta-pill">
+              {formatTime(trimStart, true)} – {formatTime(trimEnd, true)} ({outputDuration.toFixed(1)}s)
+            </span>
+          )}
         </div>
         <div className="snip-controls">
           <button
@@ -962,7 +1038,9 @@ export function VideoPlayer({
             className="btn btn-ghost btn-sm"
             disabled={!canUndo || savingSnip}
             onClick={handleUndo}
-            title="Undo (Ctrl+Z)"
+            data-tooltip="Undo"
+            data-tooltip-kbd="Ctrl+Z"
+            data-tooltip-pos="bottom"
           >
             <Undo2 size={13} />
           </button>
@@ -971,7 +1049,9 @@ export function VideoPlayer({
             className="btn btn-ghost btn-sm"
             disabled={!canRedo || savingSnip}
             onClick={handleRedo}
-            title="Redo (Ctrl+Y)"
+            data-tooltip="Redo"
+            data-tooltip-kbd="Ctrl+Y"
+            data-tooltip-pos="bottom"
           >
             <Redo2 size={13} />
           </button>
@@ -995,7 +1075,9 @@ export function VideoPlayer({
                 });
                 setMix(resetMix);
               }}
-              title="Reset trim, speed, effects, caption & audio edits"
+              data-tooltip="Reset all video edits"
+              data-tooltip-pos="bottom"
+              data-tooltip-variant="danger"
             >
               <RotateCcw size={13} /> Reset
             </button>
@@ -1009,7 +1091,9 @@ export function VideoPlayer({
                 e.stopPropagation();
                 setShareMenuOpen((v) => !v);
               }}
-              title="Compress for Discord, export GIF, or copy file to clipboard"
+              data-tooltip="Compress for Discord, export GIF, or copy file"
+              data-tooltip-pos="bottom"
+              data-tooltip-variant="info"
             >
               <Share2 size={13} />
               <span>{exportingLabel ?? "Export"}</span>
@@ -1109,7 +1193,9 @@ export function VideoPlayer({
             className="btn btn-secondary btn-sm"
             disabled={savingSnip || Boolean(exportingLabel) || !hasEdits}
             onClick={() => handleSaveSnip(true)}
-            title="Overwrite the original video"
+            data-tooltip="Overwrite the original video"
+            data-tooltip-pos="bottom"
+            data-tooltip-variant="danger"
           >
             <Check size={13} /> {savingSnip ? "Saving..." : "Replace"}
           </button>
@@ -1118,7 +1204,9 @@ export function VideoPlayer({
             className="btn btn-primary btn-sm"
             disabled={savingSnip || Boolean(exportingLabel) || !hasEdits}
             onClick={() => handleSaveSnip(false)}
-            title="Save as a new file in /Edits"
+            data-tooltip="Save as a new file in /Edits"
+            data-tooltip-pos="bottom"
+            data-tooltip-variant="accent"
           >
             <Save size={13} /> {savingSnip ? "Saving..." : "Save Copy"}
           </button>
@@ -1127,47 +1215,57 @@ export function VideoPlayer({
 
       {snipError && <div className="error-inline">{snipError}</div>}
 
-      {/* Main Docked Workspace: Effect Controls (Left) + Program Monitor (Center) */}
-      <div className="nle-workspace">
+      {/* Main Docked Workspace: Tabbed Effect Controls (Left) + Program Monitor (Center) */}
+      <div className="nle-workspace" ref={workspaceRef}>
         {inspectorOpen && (
-          <aside className="nle-panel nle-inspector" aria-label="Effect Controls">
-            <div className="nle-panel-header">
-              <div className="nle-panel-tab is-active">
-                <SlidersHorizontal size={12} />
-                <span>Effect Controls</span>
-              </div>
+          <>
+            <aside
+              className="nle-panel nle-inspector"
+              style={{ width: inspectorWidth }}
+              aria-label="Effect Controls"
+            >
+            <div className="nle-panel-header nle-tabs-header">
               <button
                 type="button"
-                className="nle-panel-icon-btn"
-                onClick={() => setInspectorOpen(false)}
-                title="Collapse Effect Controls"
+                className={`nle-panel-tab ${inspectorTab === "adjust" ? "is-active" : ""}`}
+                onClick={() => setInspectorTab("adjust")}
               >
-                <PanelLeftClose size={13} />
+                <SlidersHorizontal size={12} />
+                <span>Adjust</span>
+                {(aspectMode !== "original" || hasSpeed) && <span className="nle-tab-dot" />}
               </button>
-            </div>
-
-            <div className="nle-inspector-body">
-              {/* Section 1: Framing & Aspect */}
-              <div className="nle-section">
+              <button
+                type="button"
+                className={`nle-panel-tab ${inspectorTab === "effects" ? "is-active" : ""}`}
+                onClick={() => setInspectorTab("effects")}
+              >
+                <Sparkles size={12} />
+                <span>Effects</span>
+                {hasFx && <span className="nle-tab-dot" />}
+              </button>
+              {onUpdateBookmarks && (
                 <button
                   type="button"
-                  className="nle-section-head"
-                  onClick={() => toggleSection("framing")}
+                  className={`nle-panel-tab ${inspectorTab === "markers" ? "is-active" : ""}`}
+                  onClick={() => setInspectorTab("markers")}
                 >
-                  <ChevronDown
-                    size={12}
-                    className={`nle-chevron ${openSections.framing ? "is-open" : ""}`}
-                  />
-                  <Ratio size={12} />
-                  <span>Framing &amp; Aspect</span>
-                  {aspectMode !== "original" && (
-                    <span className="nle-active-tag">
-                      {ASPECT_MODES.find((m) => m.id === aspectMode)?.short}
-                    </span>
+                  <Bookmark size={12} />
+                  <span>Markers</span>
+                  {sortedBookmarks.length > 0 && (
+                    <span className="nle-tab-count">{sortedBookmarks.length}</span>
                   )}
                 </button>
-                {openSections.framing && (
-                  <div className="nle-section-content">
+              )}
+            </div>
+
+            <div className="nle-inspector-body nle-inspector-padded">
+              {inspectorTab === "adjust" && (
+                <>
+                  <div className="nle-group">
+                    <div className="nle-group-head">
+                      <Ratio size={12} />
+                      <span>Framing &amp; Aspect</span>
+                    </div>
                     <div className="nle-chip-grid">
                       {ASPECT_MODES.map((m) => (
                         <button
@@ -1175,35 +1273,22 @@ export function VideoPlayer({
                           type="button"
                           className={`nle-choice-btn ${aspectMode === m.id ? "is-active" : ""}`}
                           onClick={() => setAspectMode(m.id)}
-                          title={m.desc}
+                          data-tooltip={m.desc}
+                          data-tooltip-pos="right"
+                          data-tooltip-variant="info"
                         >
                           {m.short}
                         </button>
                       ))}
                     </div>
                   </div>
-                )}
-              </div>
 
-              {/* Section 2: Speed / Duration */}
-              <div className="nle-section">
-                <button
-                  type="button"
-                  className="nle-section-head"
-                  onClick={() => toggleSection("speed")}
-                >
-                  <ChevronDown
-                    size={12}
-                    className={`nle-chevron ${openSections.speed ? "is-open" : ""}`}
-                  />
-                  <Gauge size={12} />
-                  <span>Speed / Duration</span>
-                  <span className={`nle-active-tag ${hasSpeed ? "" : "is-muted"}`}>
-                    {rate}x
-                  </span>
-                </button>
-                {openSections.speed && (
-                  <div className="nle-section-content">
+                  <div className="nle-group">
+                    <div className="nle-group-head">
+                      <Gauge size={12} />
+                      <span>Playback Speed</span>
+                      <strong className="nle-group-val">{rate}x</strong>
+                    </div>
                     <div className="nle-seg-row">
                       {SPEED_OPTIONS.map((r) => (
                         <button
@@ -1221,94 +1306,25 @@ export function VideoPlayer({
                       <strong>{formatTime(outputDuration, true)}</strong>
                     </div>
                   </div>
-                )}
-              </div>
+                </>
+              )}
 
-              {/* Section 3: Video Effects */}
-              <div className="nle-section">
-                <button
-                  type="button"
-                  className="nle-section-head"
-                  onClick={() => toggleSection("effects")}
-                >
-                  <ChevronDown
-                    size={12}
-                    className={`nle-chevron ${openSections.effects ? "is-open" : ""}`}
-                  />
-                  <Sparkles size={12} />
-                  <span>Video Effects</span>
-                  {(hasFade || motionBlur !== "off") && (
-                    <span className="nle-active-tag">On</span>
-                  )}
-                </button>
-                {openSections.effects && (
-                  <div className="nle-section-content">
-                    <div className="nle-field">
-                      <span className="nle-field-label">Fade In</span>
-                      <div className="nle-seg-row">
-                        {FADE_OPTIONS.map((sec) => (
-                          <button
-                            key={`in-${sec}`}
-                            type="button"
-                            className={`nle-seg-btn ${fadeIn === sec ? "is-active" : ""}`}
-                            onClick={() => setFadeIn(sec)}
-                          >
-                            {sec === 0 ? "Off" : `${sec}s`}
-                          </button>
-                        ))}
-                      </div>
+              {inspectorTab === "effects" && (
+                <>
+                  <div className="nle-group">
+                    <div className="nle-group-head">
+                      <Type size={12} />
+                      <span>Text Overlay</span>
+                      {captionText && (
+                        <button
+                          type="button"
+                          className="fx-clear-link"
+                          onClick={() => setCaptionText("")}
+                        >
+                          Clear
+                        </button>
+                      )}
                     </div>
-                    <div className="nle-field">
-                      <span className="nle-field-label">Fade Out</span>
-                      <div className="nle-seg-row">
-                        {FADE_OPTIONS.map((sec) => (
-                          <button
-                            key={`out-${sec}`}
-                            type="button"
-                            className={`nle-seg-btn ${fadeOut === sec ? "is-active" : ""}`}
-                            onClick={() => setFadeOut(sec)}
-                          >
-                            {sec === 0 ? "Off" : `${sec}s`}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                    <div className="nle-field">
-                      <span className="nle-field-label">Motion Blur</span>
-                      <div className="nle-seg-row">
-                        {(["off", "light", "strong"] as const).map((mb) => (
-                          <button
-                            key={mb}
-                            type="button"
-                            className={`nle-seg-btn ${motionBlur === mb ? "is-active" : ""}`}
-                            onClick={() => setMotionBlur(mb)}
-                          >
-                            {mb[0].toUpperCase() + mb.slice(1)}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              {/* Section 4: Essential Graphics (Text Overlay) */}
-              <div className="nle-section">
-                <button
-                  type="button"
-                  className="nle-section-head"
-                  onClick={() => toggleSection("text")}
-                >
-                  <ChevronDown
-                    size={12}
-                    className={`nle-chevron ${openSections.text ? "is-open" : ""}`}
-                  />
-                  <Type size={12} />
-                  <span>Text Overlay</span>
-                  {hasCaption && <span className="nle-active-tag">On</span>}
-                </button>
-                {openSections.text && (
-                  <div className="nle-section-content">
                     <input
                       type="text"
                       className="fx-text-input"
@@ -1358,119 +1374,133 @@ export function VideoPlayer({
                           aria-label={`Caption color ${c}`}
                         />
                       ))}
-                      {captionText && (
-                        <button
-                          type="button"
-                          className="fx-clear-link"
-                          onClick={() => setCaptionText("")}
-                        >
-                          Clear
-                        </button>
-                      )}
                     </div>
                   </div>
-                )}
-              </div>
 
-              {/* Section 5: Markers */}
-              {onUpdateBookmarks && (
-                <div className="nle-section">
+                  <div className="nle-group">
+                    <div className="nle-group-head">
+                      <Sparkles size={12} />
+                      <span>Transitions &amp; Blur</span>
+                    </div>
+                    <div className="nle-field">
+                      <span className="nle-field-label">Fade In</span>
+                      <div className="nle-seg-row">
+                        {FADE_OPTIONS.map((sec) => (
+                          <button
+                            key={`in-${sec}`}
+                            type="button"
+                            className={`nle-seg-btn ${fadeIn === sec ? "is-active" : ""}`}
+                            onClick={() => setFadeIn(sec)}
+                          >
+                            {sec === 0 ? "Off" : `${sec}s`}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="nle-field">
+                      <span className="nle-field-label">Fade Out</span>
+                      <div className="nle-seg-row">
+                        {FADE_OPTIONS.map((sec) => (
+                          <button
+                            key={`out-${sec}`}
+                            type="button"
+                            className={`nle-seg-btn ${fadeOut === sec ? "is-active" : ""}`}
+                            onClick={() => setFadeOut(sec)}
+                          >
+                            {sec === 0 ? "Off" : `${sec}s`}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="nle-field">
+                      <span className="nle-field-label">Motion Blur</span>
+                      <div className="nle-seg-row">
+                        {(["off", "light", "strong"] as const).map((mb) => (
+                          <button
+                            key={mb}
+                            type="button"
+                            className={`nle-seg-btn ${motionBlur === mb ? "is-active" : ""}`}
+                            onClick={() => setMotionBlur(mb)}
+                          >
+                            {mb[0].toUpperCase() + mb.slice(1)}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                </>
+              )}
+
+              {inspectorTab === "markers" && onUpdateBookmarks && (
+                <div className="nle-group">
                   <button
                     type="button"
-                    className="nle-section-head"
-                    onClick={() => toggleSection("markers")}
+                    className="btn btn-secondary btn-sm nle-full-btn"
+                    onClick={addBookmarkAtPlayhead}
                   >
-                    <ChevronDown
-                      size={12}
-                      className={`nle-chevron ${openSections.markers ? "is-open" : ""}`}
-                    />
-                    <Bookmark size={12} />
-                    <span>Markers</span>
-                    {sortedBookmarks.length > 0 && (
-                      <span className="nle-active-tag">{sortedBookmarks.length}</span>
-                    )}
+                    <Bookmark size={12} /> Add Marker at {formatTime(displayTime, true)} (M)
                   </button>
-                  {openSections.markers && (
-                    <div className="nle-section-content">
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-sm nle-full-btn"
-                        onClick={addBookmarkAtPlayhead}
-                      >
-                        <Bookmark size={12} /> Add Marker at {formatTime(displayTime, true)} (M)
-                      </button>
-                      {sortedBookmarks.length === 0 ? (
-                        <div className="nle-empty-note">
-                          No markers yet. Press <code>M</code> to drop one at the playhead.
+                  {sortedBookmarks.length === 0 ? (
+                    <div className="nle-empty-note">
+                      No markers yet. Press <code>M</code> while watching to mark highlights.
+                    </div>
+                  ) : (
+                    <div className="nle-marker-list">
+                      {sortedBookmarks.map((bm, idx) => (
+                        <div key={bm} className="nle-marker-row">
+                          <button
+                            type="button"
+                            className="nle-marker-jump"
+                            onClick={() => seekToTime(bm)}
+                          >
+                            <Bookmark size={11} />
+                            <span>Marker {idx + 1}</span>
+                            <code>{formatTime(bm, true)}</code>
+                          </button>
+                          <button
+                            type="button"
+                            className="nle-panel-icon-btn"
+                            onClick={() => removeBookmarkAt(bm)}
+                            data-tooltip="Delete marker"
+                            data-tooltip-pos="left"
+                            data-tooltip-variant="danger"
+                          >
+                            <X size={11} />
+                          </button>
                         </div>
-                      ) : (
-                        <div className="nle-marker-list">
-                          {sortedBookmarks.map((bm, idx) => (
-                            <div key={bm} className="nle-marker-row">
-                              <button
-                                type="button"
-                                className="nle-marker-jump"
-                                onClick={() => seekToTime(bm)}
-                              >
-                                <Bookmark size={11} />
-                                <span>Marker {idx + 1}</span>
-                                <code>{formatTime(bm, true)}</code>
-                              </button>
-                              <button
-                                type="button"
-                                className="nle-panel-icon-btn"
-                                onClick={() => removeBookmarkAt(bm)}
-                                title="Delete marker"
-                              >
-                                <X size={11} />
-                              </button>
-                            </div>
-                          ))}
-                        </div>
-                      )}
+                      ))}
                     </div>
                   )}
                 </div>
               )}
             </div>
+            <div
+              className={`nle-corner-grip is-right ${resizingPanel === "inspector" ? "is-resizing" : ""}`}
+              onMouseDown={(e) => startPanelResize("inspector", e)}
+              onDoubleClick={() => resetPanelWidth("inspector")}
+              data-tooltip="Drag to resize width • Double-click to reset"
+              data-tooltip-pos="top"
+              data-tooltip-variant="compact"
+            />
           </aside>
+          <div
+            className={`nle-splitter ${resizingPanel === "inspector" ? "is-resizing" : ""}`}
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize Effect Controls panel"
+            onMouseDown={(e) => startPanelResize("inspector", e)}
+            onDoubleClick={() => resetPanelWidth("inspector")}
+            data-tooltip="Drag to resize • Double-click to reset"
+            data-tooltip-pos="right"
+            data-tooltip-variant="compact"
+          >
+            <span className="nle-splitter-pill" />
+          </div>
+          </>
         )}
 
-        {/* Center/Right: Program Monitor Panel */}
+        {/* Center/Right: Clean Program Monitor */}
         <div className="nle-panel nle-monitor">
-          <div className="nle-panel-header">
-            <div className="nle-panel-header-left">
-              {!inspectorOpen && (
-                <button
-                  type="button"
-                  className="nle-panel-icon-btn"
-                  onClick={() => setInspectorOpen(true)}
-                  title="Show Effect Controls"
-                >
-                  <PanelLeftOpen size={13} />
-                </button>
-              )}
-              <div className="nle-panel-tab is-active">
-                <Video size={12} />
-                <span>Program</span>
-              </div>
-              <span className="nle-panel-subtitle">
-                {ASPECT_MODES.find((m) => m.id === aspectMode)?.short ?? "Original"}
-                {hasSpeed ? ` • ${rate}x` : ""}
-              </span>
-            </div>
-            <div className="nle-panel-header-right">
-              <button
-                type="button"
-                className="nle-panel-icon-btn"
-                title={isFullscreen ? "Exit Fullscreen (F)" : "Fullscreen (F)"}
-                onClick={toggleFullscreen}
-              >
-                {isFullscreen ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
-              </button>
-            </div>
-          </div>
-
           {/* Video Canvas */}
           <div
             className="player-stage nle-monitor-stage"
@@ -1589,9 +1619,13 @@ export function VideoPlayer({
               ))}
           </div>
 
-          {/* Premiere-style Monitor Transport Footer */}
+          {/* Monitor Transport Footer */}
           <div className="nle-monitor-footer">
-            <span className="nle-timecode is-current" title="Current playhead time">
+            <span
+              className="nle-timecode is-current"
+              data-tooltip="Current playhead time"
+              data-tooltip-variant="compact"
+            >
               {formatTime(displayTime, true)}
             </span>
 
@@ -1600,7 +1634,8 @@ export function VideoPlayer({
                 type="button"
                 className="nle-tbtn nle-tbtn-mark"
                 onClick={markInAtPlayhead}
-                title="Mark In (I)"
+                data-tooltip="Mark In"
+                data-tooltip-kbd="I"
               >
                 {"{"}
               </button>
@@ -1608,7 +1643,8 @@ export function VideoPlayer({
                 type="button"
                 className="nle-tbtn nle-tbtn-mark"
                 onClick={markOutAtPlayhead}
-                title="Mark Out (O)"
+                data-tooltip="Mark Out"
+                data-tooltip-kbd="O"
               >
                 {"}"}
               </button>
@@ -1617,7 +1653,9 @@ export function VideoPlayer({
                 type="button"
                 className="nle-tbtn"
                 onClick={() => seekToTime((videoRef.current?.currentTime ?? 0) - 0.5)}
-                title="Step back 0.5s (Left Arrow / Shift+Left for 1 frame)"
+                data-tooltip="Step back 0.5s • Shift for 1 frame"
+                data-tooltip-kbd="←"
+                data-tooltip-variant="info"
               >
                 <SkipBack size={13} />
               </button>
@@ -1625,7 +1663,9 @@ export function VideoPlayer({
                 type="button"
                 className="nle-tbtn is-play"
                 onClick={togglePlay}
-                title={playing ? "Pause (Space)" : "Play (Space)"}
+                data-tooltip={playing ? "Pause" : "Play"}
+                data-tooltip-kbd="Space"
+                data-tooltip-variant="accent"
               >
                 {playing ? <Pause size={14} /> : <Play size={14} fill="currentColor" />}
               </button>
@@ -1633,7 +1673,9 @@ export function VideoPlayer({
                 type="button"
                 className="nle-tbtn"
                 onClick={() => seekToTime((videoRef.current?.currentTime ?? 0) + 0.5)}
-                title="Step forward 0.5s (Right Arrow / Shift+Right for 1 frame)"
+                data-tooltip="Step forward 0.5s • Shift for 1 frame"
+                data-tooltip-kbd="→"
+                data-tooltip-variant="info"
               >
                 <SkipForward size={13} />
               </button>
@@ -1642,7 +1684,9 @@ export function VideoPlayer({
                 type="button"
                 className={`nle-tbtn ${loopEnabled ? "is-active" : ""}`}
                 onClick={() => setLoopEnabled((v) => !v)}
-                title="Loop playback (L)"
+                data-tooltip={loopEnabled ? "Loop On" : "Loop Off"}
+                data-tooltip-kbd="L"
+                data-tooltip-variant={loopEnabled ? "accent" : "default"}
               >
                 <Repeat size={13} />
               </button>
@@ -1652,7 +1696,8 @@ export function VideoPlayer({
                     type="button"
                     className={`nle-tbtn ${sortedBookmarks.length > 0 ? "is-bookmark" : ""}`}
                     onClick={addBookmarkAtPlayhead}
-                    title="Add Marker at playhead (M)"
+                    data-tooltip="Add Marker at playhead"
+                    data-tooltip-kbd="M"
                   >
                     <Bookmark size={13} />
                   </button>
@@ -1662,7 +1707,8 @@ export function VideoPlayer({
                         type="button"
                         className="nle-tbtn"
                         onClick={() => jumpToBookmark(-1)}
-                        title="Previous Marker ([)"
+                        data-tooltip="Previous Marker"
+                        data-tooltip-kbd="["
                       >
                         <ChevronLeft size={13} />
                       </button>
@@ -1670,7 +1716,8 @@ export function VideoPlayer({
                         type="button"
                         className="nle-tbtn"
                         onClick={() => jumpToBookmark(1)}
-                        title="Next Marker (])"
+                        data-tooltip="Next Marker"
+                        data-tooltip-kbd="]"
                       >
                         <ChevronRight size={13} />
                       </button>
@@ -1680,299 +1727,310 @@ export function VideoPlayer({
               )}
             </div>
 
-            <span className="nle-timecode is-duration" title="Total clip duration">
-              {formatTime(duration, true)}
-            </span>
+            <div className="nle-monitor-footer-right">
+              <span
+                className="nle-timecode is-duration"
+                data-tooltip="Total clip duration"
+                data-tooltip-variant="compact"
+              >
+                {formatTime(duration, true)}
+              </span>
+              <button
+                type="button"
+                className="nle-tbtn"
+                data-tooltip={isFullscreen ? "Exit Fullscreen" : "Fullscreen"}
+                data-tooltip-kbd="F"
+                data-tooltip-pos="left"
+                onClick={toggleFullscreen}
+              >
+                {isFullscreen ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
+              </button>
+            </div>
           </div>
         </div>
       </div>
 
-      {/* Bottom Docked Panel: Premiere-Style Sequence Timeline (Ruler + V1 + A1..An) */}
-      <div className="nle-panel nle-timeline-panel">
-        <div className="nle-panel-header">
-          <div className="nle-panel-header-left">
-            <div className="nle-panel-tab is-active">
-              <Film size={12} />
-              <span>Timeline</span>
-            </div>
-            <span className="nle-panel-subtitle">
-              {clip.name}
-            </span>
-          </div>
-          <div className="nle-panel-header-right">
-            {tracks.length > 0 && (
-              <button
-                type="button"
-                className="lane-collapse-btn"
-                onClick={() => setAudioCollapsed((v) => !v)}
-                title={audioCollapsed ? "Show audio tracks" : "Hide audio tracks"}
-                aria-expanded={!audioCollapsed}
-              >
-                <span>Audio ({tracks.length})</span>
-                <ChevronDown
-                  size={12}
-                  className={`custom-select-chevron ${!audioCollapsed ? "is-open" : ""}`}
-                />
-              </button>
-            )}
-          </div>
-        </div>
-
-        <div className="timeline-shell nle-timeline-shell">
-          <div className={`timeline-split ${audioCollapsed ? "is-audio-collapsed" : ""}`}>
-            {/* Left: Premiere Track Headers (Ruler, V1, A1..An) */}
-            <div className="timeline-sidebars">
-              <div className="lane-sidebar lane-sidebar-scrubber">
-                <div className="lane-scrubber-row">
-                  <span className="nle-ruler-timecode">{formatTime(displayTime, true)}</span>
-                  <span className="nle-ruler-hint">I / O Trim</span>
-                </div>
-              </div>
-              <div className="lane-sidebar lane-sidebar-video">
-                <div className="lane-title-row">
-                  <span className="nle-track-badge is-video">V1</span>
-                  <span className="lane-label">Video</span>
-                </div>
-              </div>
-              {tracks.map((track, idx) => {
-                const state = mix[track.index] ?? {
-                  volume: 1,
-                  muted: false,
-                  solo: false,
-                };
-                const volPct = Math.round((state.muted ? 0 : state.volume) * 100);
-                return (
-                  <div key={track.index} className="lane-sidebar lane-sidebar-audio">
-                    <div className="lane-title-row">
-                      <span className="nle-track-badge is-audio">A{idx + 1}</span>
-                      <span className="lane-label" title={track.title}>
-                        {track.title}
-                      </span>
-                      <span className="lane-vol-pct">{volPct}%</span>
-                    </div>
-                    <div className="lane-controls">
-                      <button
-                        type="button"
-                        className={`lane-chip ${state.muted ? "is-muted" : ""}`}
-                        title="Mute track"
-                        onClick={() =>
-                          setMix((prev) => ({
-                            ...prev,
-                            [track.index]: { ...state, muted: !state.muted },
-                          }))
-                        }
-                      >
-                        {state.muted ? <VolumeX size={11} /> : <Volume2 size={11} />}
-                      </button>
-                      <button
-                        type="button"
-                        className={`lane-chip ${state.solo ? "is-solo" : ""}`}
-                        title="Solo track"
-                        onClick={() =>
-                          setMix((prev) => ({
-                            ...prev,
-                            [track.index]: { ...state, solo: !state.solo },
-                          }))
-                        }
-                      >
-                        S
-                      </button>
-                      <input
-                        type="range"
-                        min={0}
-                        max={2}
-                        step={0.02}
-                        value={state.volume}
-                        className="lane-volume"
-                        title="Volume (double-click to reset to 100%)"
-                        onDoubleClick={() =>
-                          setMix((prev) => ({
-                            ...prev,
-                            [track.index]: { ...state, volume: 1, muted: false },
-                          }))
-                        }
-                        onChange={(e) => {
-                          const vol = Number(e.target.value);
-                          setMix((prev) => ({
-                            ...prev,
-                            [track.index]: { ...state, volume: vol, muted: vol === 0 },
-                          }));
-                        }}
-                      />
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-
-            {/* Right: Unified Track Area with Ruler, V1 Clip Block, Audio Waveforms, Trim & Playhead */}
-            <div
-              className="timeline-tracks-area"
-              ref={timelineRef}
-              onMouseMove={(e) => {
-                const rect = timelineRef.current?.getBoundingClientRect();
-                if (!rect || rect.width <= 0 || duration <= 0) return;
-                const pct = Math.max(0, Math.min(100, ((e.clientX - rect.left) / rect.width) * 100));
-                setHoverTime({ pct, time: (pct / 100) * duration });
-              }}
-              onMouseLeave={() => setHoverTime(null)}
-              onMouseDown={(e) => {
-                setDragMode("scrub");
-                handleTimelinePointer(e.clientX, "scrub");
-              }}
-            >
-              {/* Timecode Ruler */}
-              <div className="lane-track scrubber-track">
-                <div
-                  ref={scrubberFillRef}
-                  className="scrubber-fill"
-                  style={{ width: "0%" }}
-                />
-                {duration > 0 && (
-                  <div className="ruler-ticks" aria-hidden="true">
-                    {(() => {
-                      const step =
-                        duration <= 15 ? 2 : duration <= 45 ? 5 : duration <= 120 ? 15 : 30;
-                      const marks: number[] = [];
-                      for (let t = step; t < duration - step * 0.35; t += step) {
-                        marks.push(t);
-                      }
-                      return marks.map((t) => (
-                        <span
-                          key={t}
-                          className="ruler-tick"
-                          style={{ left: `${(t / duration) * 100}%` }}
-                        >
-                          {formatTime(t)}
-                        </span>
-                      ));
-                    })()}
-                  </div>
+      {/* Bottom Docked Timeline: Timecode Ruler + Separated Audio Tracks */}
+      <div className="timeline-shell">
+        <div className={`timeline-split ${audioCollapsed ? "is-audio-collapsed" : ""}`}>
+          {/* Left: Track Headers (Ruler + A1..An) */}
+          <div
+            className="timeline-sidebars"
+            style={{ width: timelineSidebarWidth }}
+          >
+            <div className="lane-sidebar lane-sidebar-scrubber">
+              <div className="lane-scrubber-row">
+                <span className="nle-ruler-timecode">{formatTime(displayTime, true)}</span>
+                {tracks.length > 0 && (
+                  <button
+                    type="button"
+                    className="lane-collapse-btn"
+                    onClick={() => setAudioCollapsed((v) => !v)}
+                    data-tooltip={audioCollapsed ? "Show audio tracks" : "Hide audio tracks"}
+                    data-tooltip-pos="top"
+                    data-tooltip-variant="compact"
+                    aria-expanded={!audioCollapsed}
+                  >
+                    <span>Audio ({tracks.length})</span>
+                    <ChevronDown
+                      size={12}
+                      className={`custom-select-chevron ${!audioCollapsed ? "is-open" : ""}`}
+                    />
+                  </button>
                 )}
-                {duration > 0 &&
-                  sortedBookmarks.map((bm) => (
+              </div>
+            </div>
+            {tracks.map((track, idx) => {
+              const state = mix[track.index] ?? {
+                volume: 1,
+                muted: false,
+                solo: false,
+              };
+              const volPct = Math.round((state.muted ? 0 : state.volume) * 100);
+              return (
+                <div key={track.index} className="lane-sidebar lane-sidebar-audio">
+                  <div className="lane-title-row">
+                    <span className="nle-track-badge is-audio">A{idx + 1}</span>
+                    <span
+                      className="lane-label"
+                      data-tooltip={track.title}
+                      data-tooltip-pos="right"
+                      data-tooltip-variant="compact"
+                    >
+                      {track.title}
+                    </span>
+                    <span className="lane-vol-pct">{volPct}%</span>
+                  </div>
+                  <div className="lane-controls">
                     <button
-                      key={bm}
                       type="button"
-                      className="timeline-bookmark-pin"
-                      style={{ left: `${Math.min(100, Math.max(0, (bm / duration) * 100))}%` }}
-                      title={`Marker at ${formatTime(bm, true)} — Click to jump, right-click to delete`}
-                      onMouseDown={(e) => {
-                        e.stopPropagation();
-                      }}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        seekToTime(bm);
-                      }}
-                      onContextMenu={(e) => {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        removeBookmarkAt(bm);
+                      className={`lane-chip ${state.muted ? "is-muted" : ""}`}
+                      data-tooltip={state.muted ? "Unmute track" : "Mute track"}
+                      data-tooltip-variant={state.muted ? "danger" : "default"}
+                      onClick={() =>
+                        setMix((prev) => ({
+                          ...prev,
+                          [track.index]: { ...state, muted: !state.muted },
+                        }))
+                      }
+                    >
+                      {state.muted ? <VolumeX size={11} /> : <Volume2 size={11} />}
+                    </button>
+                    <button
+                      type="button"
+                      className={`lane-chip ${state.solo ? "is-solo" : ""}`}
+                      data-tooltip={state.solo ? "Unsolo track" : "Solo track"}
+                      data-tooltip-variant={state.solo ? "accent" : "default"}
+                      onClick={() =>
+                        setMix((prev) => ({
+                          ...prev,
+                          [track.index]: { ...state, solo: !state.solo },
+                        }))
+                      }
+                    >
+                      S
+                    </button>
+                    <input
+                      type="range"
+                      min={0}
+                      max={2}
+                      step={0.02}
+                      value={state.volume}
+                      className="lane-volume"
+                      data-tooltip="Track volume • Double-click to reset"
+                      data-tooltip-variant="info"
+                      onDoubleClick={() =>
+                        setMix((prev) => ({
+                          ...prev,
+                          [track.index]: { ...state, volume: 1, muted: false },
+                        }))
+                      }
+                      onChange={(e) => {
+                        const vol = Number(e.target.value);
+                        setMix((prev) => ({
+                          ...prev,
+                          [track.index]: { ...state, volume: vol, muted: vol === 0 },
+                        }));
                       }}
                     />
-                  ))}
-                {hoverTime && (
-                  <div
-                    className="timeline-hover-tip"
-                    style={{ left: `${hoverTime.pct}%` }}
-                  >
-                    {formatTime(hoverTime.time, true)}
                   </div>
-                )}
-              </div>
-
-              {/* V1 Video Track Block */}
-              <div className="lane-track nle-video-track">
-                <div className="nle-video-clip-bar">
-                  <span className="nle-clip-bar-label">{clip.name}</span>
-                  {hasSpeed && <span className="nle-clip-bar-tag">{rate}x</span>}
-                  {hasCaption && <span className="nle-clip-bar-tag">FX: Text</span>}
-                  {motionBlur !== "off" && <span className="nle-clip-bar-tag">FX: Blur</span>}
                 </div>
-              </div>
+              );
+            })}
+            <div
+              className={`nle-timeline-resizer ${resizingPanel === "timeline" ? "is-resizing" : ""}`}
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize track headers"
+              onMouseDown={(e) => startPanelResize("timeline", e)}
+              onDoubleClick={() => resetPanelWidth("timeline")}
+              data-tooltip="Drag to resize • Double-click to reset"
+              data-tooltip-pos="top"
+              data-tooltip-variant="compact"
+            />
+          </div>
 
-              {/* A1..An Separated Audio Waveform Rows */}
-              {tracks.map((track) => {
-                const state = mix[track.index] ?? {
-                  volume: 1,
-                  muted: false,
-                  solo: false,
-                };
-                const audible = !state.muted && (!anySolo || state.solo);
-
-                return (
-                  <div
-                    key={track.index}
-                    className={`lane-track waveform-track ${
-                      audible ? "" : "track-dimmed"
-                    }`}
-                  >
-                    <WaveformCanvas peaks={track.peaks} />
-                  </div>
-                );
-              })}
-
-              {/* Dimmed regions outside snip range across ALL tracks */}
+          {/* Right: Unified Track Area with Ruler, Audio Waveforms, Trim & Playhead */}
+          <div
+            className="timeline-tracks-area"
+            ref={timelineRef}
+            onMouseMove={(e) => {
+              const rect = timelineRef.current?.getBoundingClientRect();
+              if (!rect || rect.width <= 0 || duration <= 0) return;
+              const pct = Math.max(0, Math.min(100, ((e.clientX - rect.left) / rect.width) * 100));
+              setHoverTime({ pct, time: (pct / 100) * duration });
+            }}
+            onMouseLeave={() => setHoverTime(null)}
+            onMouseDown={(e) => {
+              setDragMode("scrub");
+              handleTimelinePointer(e.clientX, "scrub");
+            }}
+          >
+            {/* Timecode Ruler */}
+            <div className="lane-track scrubber-track">
               <div
-                className="trim-dim"
-                style={{ left: 0, width: `${trimStartPct}%` }}
+                ref={scrubberFillRef}
+                className="scrubber-fill"
+                style={{ width: "0%" }}
+              />
+              {duration > 0 && (
+                <div className="ruler-ticks" aria-hidden="true">
+                  {(() => {
+                    const step =
+                      duration <= 15 ? 2 : duration <= 45 ? 5 : duration <= 120 ? 15 : 30;
+                    const marks: number[] = [];
+                    for (let t = step; t < duration - step * 0.35; t += step) {
+                      marks.push(t);
+                    }
+                    return marks.map((t) => (
+                      <span
+                        key={t}
+                        className="ruler-tick"
+                        style={{ left: `${(t / duration) * 100}%` }}
+                      >
+                        {formatTime(t)}
+                      </span>
+                    ));
+                  })()}
+                </div>
+              )}
+              {duration > 0 &&
+                sortedBookmarks.map((bm) => (
+                  <button
+                    key={bm}
+                    type="button"
+                    className="timeline-bookmark-pin"
+                    style={{ left: `${Math.min(100, Math.max(0, (bm / duration) * 100))}%` }}
+                    data-tooltip={`Marker ${formatTime(bm, true)} — Click to jump, right-click to delete`}
+                    data-tooltip-variant="info"
+                    onMouseDown={(e) => {
+                      e.stopPropagation();
+                    }}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      seekToTime(bm);
+                    }}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      removeBookmarkAt(bm);
+                    }}
+                  />
+                ))}
+              {hoverTime && (
+                <div
+                  className="timeline-hover-tip"
+                  style={{ left: `${hoverTime.pct}%` }}
+                >
+                  {formatTime(hoverTime.time, true)}
+                </div>
+              )}
+            </div>
+
+            {/* A1..An Separated Audio Waveform Rows */}
+            {tracks.map((track) => {
+              const state = mix[track.index] ?? {
+                volume: 1,
+                muted: false,
+                solo: false,
+              };
+              const audible = !state.muted && (!anySolo || state.solo);
+
+              return (
+                <div
+                  key={track.index}
+                  className={`lane-track waveform-track ${
+                    audible ? "" : "track-dimmed"
+                  }`}
+                >
+                  <WaveformCanvas peaks={track.peaks} />
+                </div>
+              );
+            })}
+
+            {/* Dimmed regions outside snip range across ALL tracks */}
+            <div
+              className="trim-dim"
+              style={{ left: 0, width: `${trimStartPct}%` }}
+            />
+            <div
+              className="trim-dim"
+              style={{ left: `${trimEndPct}%`, right: 0 }}
+            />
+
+            {/* Full-height Snip Window & Draggable Side Bars inside the track */}
+            <div
+              className="trim-window"
+              style={{
+                left: `${trimStartPct}%`,
+                width: `${Math.max(0, trimEndPct - trimStartPct)}%`,
+              }}
+            >
+              <div
+                className="trim-window-mover"
+                data-tooltip="Drag to slide trimmed range"
+                data-tooltip-variant="compact"
+                onMouseDown={(e) => {
+                  e.stopPropagation();
+                  windowDragRef.current = {
+                    startClientX: e.clientX,
+                    initStart: trimStart,
+                    initEnd: trimEnd,
+                  };
+                  setDragMode("window");
+                }}
               />
               <div
-                className="trim-dim"
-                style={{ left: `${trimEndPct}%`, right: 0 }}
-              />
-
-              {/* Full-height Snip Window & Draggable Side Bars inside the track */}
-              <div
-                className="trim-window"
-                style={{
-                  left: `${trimStartPct}%`,
-                  width: `${Math.max(0, trimEndPct - trimStartPct)}%`,
+                className="trim-handle trim-handle-start"
+                data-tooltip={`In: ${formatTime(trimStart, true)}`}
+                data-tooltip-variant="accent"
+                onMouseDown={(e) => {
+                  e.stopPropagation();
+                  setDragMode("start");
                 }}
               >
-                <div
-                  className="trim-window-mover"
-                  title="Drag to slide trimmed range"
-                  onMouseDown={(e) => {
-                    e.stopPropagation();
-                    windowDragRef.current = {
-                      startClientX: e.clientX,
-                      initStart: trimStart,
-                      initEnd: trimEnd,
-                    };
-                    setDragMode("window");
-                  }}
-                />
-                <div
-                  className="trim-handle trim-handle-start"
-                  title={`Start: ${formatTime(trimStart, true)}`}
-                  onMouseDown={(e) => {
-                    e.stopPropagation();
-                    setDragMode("start");
-                  }}
-                >
-                  <span className="trim-grip" />
-                </div>
-                <div
-                  className="trim-handle trim-handle-end"
-                  title={`End: ${formatTime(trimEnd, true)}`}
-                  onMouseDown={(e) => {
-                    e.stopPropagation();
-                    setDragMode("end");
-                  }}
-                >
-                  <span className="trim-grip" />
-                </div>
+                <span className="trim-grip" />
               </div>
-
-              {/* Full-height Playhead */}
               <div
-                ref={playheadRef}
-                className="playhead-line"
-                style={{ left: "0%" }}
+                className="trim-handle trim-handle-end"
+                data-tooltip={`Out: ${formatTime(trimEnd, true)}`}
+                data-tooltip-variant="accent"
+                onMouseDown={(e) => {
+                  e.stopPropagation();
+                  setDragMode("end");
+                }}
               >
-                <span className="playhead-knob" />
+                <span className="trim-grip" />
               </div>
+            </div>
+
+            {/* Full-height Playhead */}
+            <div
+              ref={playheadRef}
+              className="playhead-line"
+              style={{ left: "0%" }}
+            >
+              <span className="playhead-knob" />
             </div>
           </div>
         </div>
