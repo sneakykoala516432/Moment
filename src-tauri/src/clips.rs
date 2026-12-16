@@ -1335,7 +1335,7 @@ fn build_video_filter_complex(
     }
     let has_speed = (speed - 1.0).abs() > 0.01;
     if has_speed {
-        post_filters.push(format!("setpts=PTS/{speed:.4}"));
+        post_filters.push(format!("setpts=(PTS-STARTPTS)/{speed:.4}"));
     }
     if fade_in > 0.05 {
         let d = fade_in.min(out_duration * 0.45);
@@ -1353,7 +1353,14 @@ fn build_video_filter_complex(
         format!(",{}", post_filters.join(","))
     };
 
-    let prefix = blur_filter.map(|bf| format!("{bf},")).unwrap_or_default();
+    let prefix = if has_speed {
+        blur_filter.map(|bf| format!("{bf},")).unwrap_or_default()
+    } else {
+        match blur_filter {
+            Some(bf) => format!("setpts=PTS-STARTPTS,{bf},"),
+            None => "setpts=PTS-STARTPTS,".to_string(),
+        }
+    };
     match aspect_mode.unwrap_or("original") {
         "9:16_crop" => Some(format!(
             "[0:v]{prefix}crop=trunc(min(iw\\,ih*9/16)/2)*2:trunc(min(ih\\,iw*16/9)/2)*2,scale=1080:1920:flags=fast_bilinear,setsar=1{post_suffix}[vout]"
@@ -1388,6 +1395,9 @@ fn build_video_filter_complex(
             if chain.is_empty() {
                 None
             } else {
+                if !has_speed {
+                    chain.insert(0, "setpts=PTS-STARTPTS".to_string());
+                }
                 Some(format!("[0:v]{}[vout]", chain.join(",")))
             }
         }
@@ -1740,24 +1750,47 @@ fn trim_clip_sync(
 
     let ffprobe = locate_binary("ffprobe", cfg.custom_ffmpeg_dir.as_deref());
     let source_duration = probe_duration(ffprobe.as_deref(), &canon_target);
+    let trimmed_from_start = start_seconds > 0.05;
     let is_trimmed = match source_duration {
-        Some(total) => start_seconds > 0.05 || end_seconds < (total - 0.05),
+        Some(total) => trimmed_from_start || end_seconds < (total - 0.05),
         None => true,
     };
 
-    let audio_titles = if needs_audio_reencode {
-        ffprobe
-            .as_deref()
-            .map(|fp| probe_audio_stream_titles(fp, &canon_target))
-            .unwrap_or_default()
+    // Always probe audio stream layout so multi-track clips (including manual recordings
+    // without an "All Audio" default track) always export a playable combined stream 0.
+    let audio_titles = ffprobe
+        .as_deref()
+        .map(|fp| probe_audio_stream_titles(fp, &canon_target))
+        .unwrap_or_default();
+    let has_all_audio_stream = audio_titles.len() > 1 && audio_titles[0] == "All Audio";
+    let source_audio_indices: Vec<usize> = if has_all_audio_stream {
+        (1..audio_titles.len()).collect()
     } else {
-        Vec::new()
+        (0..audio_titles.len()).collect()
     };
-    let rebuild_all_audio =
-        needs_audio_reencode && audio_titles.len() > 1 && audio_titles[0] == "All Audio";
+    let build_all_audio_mix = source_audio_indices.len() > 1
+        && (!has_all_audio_stream || has_audio_edits || has_speed || has_fade || is_trimmed);
+    let needs_audio_reencode =
+        needs_audio_reencode || is_trimmed || build_all_audio_mix;
+
+    // Trimming from a non-zero start time with `-c:v copy` snaps video to an earlier keyframe,
+    // creating negative-PTS MP4 edit lists that cause external players to stutter, repeat, or
+    // blank the opening audio. Re-encoding on GPU (~0.5-1.5s) makes cuts frame-exact at 0.000s.
+    let video_fc = if video_fc.is_some() {
+        video_fc
+    } else if trimmed_from_start {
+        Some("[0:v]setpts=PTS-STARTPTS[vout]".to_string())
+    } else {
+        None
+    };
 
     let build_audio_fx_chain = |vol: Option<f64>| -> String {
-        let mut parts: Vec<String> = Vec::new();
+        // Normalize timestamps and AAC priming samples to exact 0.000s so audio never
+        // repeats, stutters, or starts blank in Windows Media Player, Discord, or browsers.
+        let mut parts: Vec<String> = vec![
+            "aresample=async=1:first_pts=0".to_string(),
+            "asetpts=PTS-STARTPTS".to_string(),
+        ];
         if let Some(v) = vol {
             if (v - 1.0).abs() > 0.01 {
                 parts.push(format!("volume={v:.3}"));
@@ -1791,13 +1824,15 @@ fn trim_clip_sync(
             args.extend(["-hwaccel".to_string(), "auto".to_string()]);
         }
         if is_trimmed {
+            // Place both -ss and -t before -i so exact input bounds are sliced cleanly
+            // before speed/fade/amix filters run.
             args.extend([
                 "-ss".to_string(),
                 format!("{start_seconds:.3}"),
-                "-i".to_string(),
-                canon_target.to_string_lossy().to_string(),
                 "-t".to_string(),
                 format!("{duration:.3}"),
+                "-i".to_string(),
+                canon_target.to_string_lossy().to_string(),
             ]);
         } else {
             args.extend([
@@ -1806,7 +1841,8 @@ fn trim_clip_sync(
             ]);
         }
 
-        if video_fc.is_some() || rebuild_all_audio {
+        let mut out_audio_labels: Vec<String> = Vec::new();
+        if video_fc.is_some() || build_all_audio_mix {
             let mut filter_parts: Vec<String> = Vec::new();
             let video_map = if let Some(ref vfc) = video_fc {
                 filter_parts.push(vfc.clone());
@@ -1815,42 +1851,42 @@ fn trim_clip_sync(
                 "0:v?".to_string()
             };
 
-            if rebuild_all_audio {
-                let track_count = audio_titles.len() - 1;
-                for idx in 1..audio_titles.len() {
+            if build_all_audio_mix {
+                let track_count = source_audio_indices.len();
+                for (slot, &src_idx) in source_audio_indices.iter().enumerate() {
                     let vol = mix_list
                         .iter()
-                        .find(|m| m.index == idx)
+                        .find(|m| m.index == src_idx)
                         .map(|m| m.volume.clamp(0.0, 2.0))
                         .unwrap_or(1.0);
                     let fx = build_audio_fx_chain(Some(vol));
-                    let fx_prefix = if fx.is_empty() {
-                        String::new()
-                    } else {
-                        format!("{fx},")
-                    };
                     filter_parts.push(format!(
-                        "[0:a:{idx}]{fx_prefix}asplit=2[a{idx}_mix][a{idx}_out]"
+                        "[0:a:{src_idx}]{fx},asplit=2[a{slot}_mix][a{slot}_out]"
                     ));
                 }
-                if track_count > 1 {
-                    let mix_inputs: String = (1..audio_titles.len())
-                        .map(|idx| format!("[a{idx}_mix]"))
-                        .collect();
-                    filter_parts.push(format!(
-                        "{mix_inputs}amix=inputs={track_count}:duration=longest:normalize=0[amix]"
-                    ));
-                } else {
-                    filter_parts.push("[a1_mix]anull[amix]".to_string());
+                let mix_inputs: String = (0..track_count)
+                    .map(|slot| format!("[a{slot}_mix]"))
+                    .collect();
+                filter_parts.push(format!(
+                    "{mix_inputs}amix=inputs={track_count}:duration=longest:dropout_transition=0:normalize=0,alimiter=limit=0.98[amix]"
+                ));
+                out_audio_labels.push("All Audio".to_string());
+                for &src_idx in &source_audio_indices {
+                    out_audio_labels.push(
+                        audio_titles
+                            .get(src_idx)
+                            .cloned()
+                            .unwrap_or_else(|| format!("Audio {}", src_idx + 1)),
+                    );
                 }
             }
 
             args.extend(["-filter_complex".to_string(), filter_parts.join(";")]);
             args.extend(["-map".to_string(), video_map]);
-            if rebuild_all_audio {
+            if build_all_audio_mix {
                 args.extend(["-map".to_string(), "[amix]".to_string()]);
-                for idx in 1..audio_titles.len() {
-                    args.extend(["-map".to_string(), format!("[a{idx}_out]")]);
+                for slot in 0..source_audio_indices.len() {
+                    args.extend(["-map".to_string(), format!("[a{slot}_out]")]);
                 }
             } else {
                 args.extend(["-map".to_string(), "0:a?".to_string()]);
@@ -1860,14 +1896,14 @@ fn trim_clip_sync(
         }
 
         if !needs_video_reencode {
-            // Instant lossless stream copy for plain trims / audio-only edits (~0.1-0.3s!)
+            // Instant lossless stream copy for untrimmed or end-only trims with no video FX
             args.extend(["-c:v".to_string(), "copy".to_string()]);
         } else {
             push_video_encode_args(&mut args, if use_hw { hw_encoder } else { None });
         }
 
-        if needs_audio_reencode {
-            if !rebuild_all_audio {
+        if needs_audio_reencode && (!audio_titles.is_empty() || ffprobe.is_none()) {
+            if !build_all_audio_mix {
                 if !audio_titles.is_empty() {
                     for idx in 0..audio_titles.len() {
                         let vol = mix_list
@@ -1896,8 +1932,8 @@ fn trim_clip_sync(
                 "-b:a".to_string(),
                 "192k".to_string(),
             ]);
-            if rebuild_all_audio {
-                for (idx, label) in audio_titles.iter().enumerate() {
+            if build_all_audio_mix {
+                for (idx, label) in out_audio_labels.iter().enumerate() {
                     args.extend([
                         format!("-disposition:a:{idx}"),
                         if idx == 0 {
@@ -1914,13 +1950,6 @@ fn trim_clip_sync(
             }
         } else {
             args.extend(["-c:a".to_string(), "copy".to_string()]);
-        }
-
-        if is_trimmed && !needs_video_reencode {
-            args.extend([
-                "-avoid_negative_ts".to_string(),
-                "make_zero".to_string(),
-            ]);
         }
 
         args.extend([
@@ -2080,9 +2109,12 @@ pub async fn export_clip_for_discord(
             .map(|fp| probe_audio_stream_titles(fp, &canon_target))
             .unwrap_or_default();
         let mix_list = audio_mix.unwrap_or_default();
-        let has_audio_edits = mix_list.iter().any(|m| (m.volume - 1.0).abs() > 0.01);
-        let rebuild_all_audio =
-            has_audio_edits && audio_titles.len() > 1 && audio_titles[0] == "All Audio";
+        let has_all_audio_stream = audio_titles.len() > 1 && audio_titles[0] == "All Audio";
+        let source_audio_indices: Vec<usize> = if has_all_audio_stream {
+            (1..audio_titles.len()).collect()
+        } else {
+            (0..audio_titles.len()).collect()
+        };
 
         let edits_dir = clips_root.join("Edits");
         fs::create_dir_all(&edits_dir)
@@ -2104,10 +2136,10 @@ pub async fn export_clip_for_discord(
                 args.extend([
                     "-ss".to_string(),
                     format!("{start:.3}"),
-                    "-i".to_string(),
-                    canon_target.to_string_lossy().to_string(),
                     "-t".to_string(),
                     format!("{duration:.3}"),
+                    "-i".to_string(),
+                    canon_target.to_string_lossy().to_string(),
                 ]);
             } else {
                 args.extend([
@@ -2119,6 +2151,9 @@ pub async fn export_clip_for_discord(
             let mut filter_parts: Vec<String> = Vec::new();
             let video_map = if let Some(ref vfc) = video_fc {
                 filter_parts.push(vfc.clone());
+                "[vout]".to_string()
+            } else if is_trimmed {
+                filter_parts.push("[0:v]setpts=PTS-STARTPTS[vout]".to_string());
                 "[vout]".to_string()
             } else {
                 "0:v:0".to_string()
@@ -2139,12 +2174,14 @@ pub async fn export_clip_for_discord(
             }
             let audio_fx_str = audio_fx.join(",");
 
-            let audio_map = if rebuild_all_audio {
-                let track_count = audio_titles.len() - 1;
-                for idx in 1..audio_titles.len() {
+            // Always mix all source tracks into a single stereo track for Discord so every
+            // app/mic track (e.g. Spotify + Discord + Mic) is heard together with clean 0.000s PTS.
+            let audio_map = if source_audio_indices.len() > 1 {
+                let track_count = source_audio_indices.len();
+                for (slot, &src_idx) in source_audio_indices.iter().enumerate() {
                     let vol = mix_list
                         .iter()
-                        .find(|m| m.index == idx)
+                        .find(|m| m.index == src_idx)
                         .map(|m| m.volume.clamp(0.0, 2.0))
                         .unwrap_or(1.0);
                     let extra = if audio_fx_str.is_empty() {
@@ -2152,41 +2189,37 @@ pub async fn export_clip_for_discord(
                     } else {
                         format!(",{audio_fx_str}")
                     };
-                    filter_parts.push(format!("[0:a:{idx}]volume={vol:.3}{extra}[ad{idx}]"));
-                }
-                if track_count > 1 {
-                    let inputs: String = (1..audio_titles.len())
-                        .map(|idx| format!("[ad{idx}]"))
-                        .collect();
                     filter_parts.push(format!(
-                        "{inputs}amix=inputs={track_count}:duration=longest:normalize=0[aout]"
+                        "[0:a:{src_idx}]aresample=async=1:first_pts=0,asetpts=PTS-STARTPTS,volume={vol:.3}{extra}[ad{slot}]"
                     ));
-                } else {
-                    filter_parts.push("[ad1]anull[aout]".to_string());
                 }
+                let inputs: String = (0..track_count)
+                    .map(|slot| format!("[ad{slot}]"))
+                    .collect();
+                filter_parts.push(format!(
+                    "{inputs}amix=inputs={track_count}:duration=longest:dropout_transition=0:normalize=0,alimiter=limit=0.98[aout]"
+                ));
                 Some("[aout]".to_string())
-            } else if !audio_titles.is_empty() {
-                // Export a single stereo mix track (track 0) for Discord to maximize video bitrate.
+            } else if let Some(&src_idx) = source_audio_indices.first() {
                 let vol = mix_list
                     .iter()
-                    .find(|m| m.index == 0)
+                    .find(|m| m.index == src_idx)
                     .map(|m| m.volume.clamp(0.0, 2.0))
                     .unwrap_or(1.0);
-                let mut parts: Vec<String> = Vec::new();
+                let mut parts: Vec<String> = vec![
+                    "aresample=async=1:first_pts=0".to_string(),
+                    "asetpts=PTS-STARTPTS".to_string(),
+                ];
                 if (vol - 1.0).abs() > 0.01 {
                     parts.push(format!("volume={vol:.3}"));
                 }
                 if !audio_fx_str.is_empty() {
                     parts.push(audio_fx_str.clone());
                 }
-                if parts.is_empty() {
-                    Some("0:a:0?".to_string())
-                } else {
-                    filter_parts.push(format!("[0:a:0]{}[aout]", parts.join(",")));
-                    Some("[aout]".to_string())
-                }
+                filter_parts.push(format!("[0:a:{src_idx}]{}[aout]", parts.join(",")));
+                Some("[aout]".to_string())
             } else {
-                Some("0:a:0?".to_string())
+                None
             };
 
             if !filter_parts.is_empty() {

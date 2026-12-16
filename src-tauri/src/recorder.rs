@@ -810,7 +810,7 @@ pub fn save_replay_clip_inner(
             fc.push_str(&format!("[{}:a]", idx + 1));
         }
         fc.push_str(&format!(
-            "amix=inputs={}:duration=longest:normalize=0[amix]",
+            "amix=inputs={}:duration=longest:dropout_transition=0:normalize=0,alimiter=limit=0.98[amix]",
             wav_paths.len()
         ));
         args.push("-filter_complex".to_string());
