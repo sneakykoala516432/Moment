@@ -557,7 +557,7 @@ impl PcmAudioStream {
     pub fn start_game_auto() -> Self {
         let sample_rate = 48000u32;
         let channels = 2u16;
-        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(128);
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(256);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = Arc::clone(&stop);
 
@@ -578,9 +578,11 @@ impl PcmAudioStream {
         });
 
         let handle = thread::spawn(move || {
-            // 5ms tight mixing quantum when 2+ games are running simultaneously.
-            let chunk_frames = (sample_rate / 200).max(1) as usize;
+            // 10ms mixing quantum matching WASAPI's native engine period when 2+ games run simultaneously.
+            let chunk_frames = (sample_rate / 100).max(1) as usize;
             let chunk_floats = chunk_frames * (channels as usize);
+            let max_queue_floats = chunk_floats * 8; // 80ms overflow guard (never truncates 10ms WASAPI packets)
+            let trim_target_floats = chunk_floats * 2;
             let chunk_bytes = chunk_floats * 4;
 
             let mut active: std::collections::HashMap<
@@ -624,8 +626,8 @@ impl PcmAudioStream {
                     continue;
                 }
 
-                // Case 1 (fast path — 99% of sessions): single game active.
-                // Forward WASAPI process-loopback packets directly with ZERO sleep hop and ZERO FIFO queue!
+                // Case 1 (fast path — single game process tree): forward WASAPI packets directly
+                // with zero mixer hop and zero extra FIFO latency.
                 if active.len() == 1 {
                     let only_stream = active.values_mut().next().map(|(s, q)| {
                         q.clear();
@@ -651,39 +653,45 @@ impl PcmAudioStream {
                     continue;
                 }
 
-                // Case 2: 2+ games running simultaneously — tight 5ms low-latency mix.
-                mix_buf.fill(0.0);
-                let mut any_data = false;
+                // Case 2: 2+ independent game process trees active — lossless 10ms quantum mix.
                 for (stream, q) in active.values_mut() {
                     while let Ok(bytes) = stream.rx.try_recv() {
+                        q.reserve(bytes.len() / 4);
                         for c in bytes.chunks_exact(4) {
                             q.push_back(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
                         }
                     }
-                    // Cap queue to 1 quantum (5ms) so multi-game mix never builds FIFO lag.
-                    if q.len() > chunk_floats {
-                        let excess = q.len() - chunk_floats;
+                    // Only discard genuinely stale backlog (>80ms), never normal 10ms-20ms WASAPI packets.
+                    if q.len() > max_queue_floats {
+                        let excess = q.len() - trim_target_floats;
                         q.drain(..excess);
-                    }
-                    let take = q.len().min(chunk_floats);
-                    if take > 0 {
-                        any_data = true;
-                        for (i, sample) in q.drain(..take).enumerate() {
-                            mix_buf[i] += sample;
-                        }
                     }
                 }
 
-                if any_data {
+                // Emit complete 10ms quanta whenever any active stream has a full quantum ready
+                // (never zero-pad partial packets, which creates periodic clicks/robotization).
+                let mut emitted = 0usize;
+                while emitted < 2
+                    && active.values().any(|(_, q)| q.len() >= chunk_floats)
+                {
+                    mix_buf.fill(0.0);
+                    for (_, q) in active.values_mut() {
+                        if q.len() >= chunk_floats {
+                            for (i, sample) in q.drain(..chunk_floats).enumerate() {
+                                mix_buf[i] += sample;
+                            }
+                        }
+                    }
                     for (i, &s) in mix_buf.iter().enumerate() {
                         let b = s.clamp(-1.0, 1.0).to_le_bytes();
                         out_bytes[i * 4..i * 4 + 4].copy_from_slice(&b);
                     }
                     let _ = tx.try_send(out_bytes.clone());
+                    emitted += 1;
                 }
 
                 multi_tick += 1;
-                let next_tick = multi_start + Duration::from_millis(multi_tick * 5);
+                let next_tick = multi_start + Duration::from_millis(multi_tick * 10);
                 let now = std::time::Instant::now();
                 if next_tick > now {
                     thread::sleep(next_tick - now);
@@ -707,12 +715,26 @@ impl PcmAudioStream {
         let sample_rate = 48000u32;
         let channels = 2u16;
 
-        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(128);
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(256);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = Arc::clone(&stop);
 
         let handle = thread::spawn(move || {
             let _ = wasapi::initialize_mta();
+
+            // Keep per-process WASAPI loopback capture prioritized so heavy gaming CPU load
+            // never starves packet reads and causes kernel buffer overruns / discontinuities.
+            #[cfg(target_os = "windows")]
+            let mmcss_handle = unsafe {
+                use windows::Win32::System::Threading::{
+                    AvSetMmThreadCharacteristicsW, GetCurrentThread, SetThreadPriority,
+                    THREAD_PRIORITY_ABOVE_NORMAL,
+                };
+                use windows::core::w;
+                let mut task_idx = 0u32;
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                AvSetMmThreadCharacteristicsW(w!("Audio"), &mut task_idx).ok()
+            };
 
             let desired_format = wasapi::WaveFormat::new(
                 32,
@@ -723,8 +745,9 @@ impl PcmAudioStream {
                 None,
             );
 
-            // Request minimum default engine period (0 hns) to match Desktop Audio's WASAPI
-            // cadence; fall back to 10ms (100_000 hns) if a driver requires an explicit duration.
+            // In WASAPI Shared Mode, `buffer_duration_hns` sets the ring capacity (not latency —
+            // the engine still signals `h_event` every ~10ms period). Using 100ms gives 10x headroom
+            // against scheduling jitter/overruns with zero added latency.
             let try_init = |dur_hns: i64| {
                 let mode = wasapi::StreamMode::EventsShared {
                     autoconvert: true,
@@ -745,23 +768,33 @@ impl PcmAudioStream {
                 )
             };
 
-            let init_result = try_init(0).or_else(|_| try_init(100_000));
+            let init_result = try_init(1_000_000)
+                .or_else(|_| try_init(200_000))
+                .or_else(|_| try_init(0));
             let Ok((audio_client, h_event, capture_client)) = init_result else {
                 // Keep thread idle cleanly until stop; mf_recorder handles silent gaps.
                 while !stop_thread.load(Ordering::Relaxed) {
                     thread::sleep(Duration::from_millis(40));
                 }
+                #[cfg(target_os = "windows")]
+                if let Some(h) = mmcss_handle {
+                    unsafe {
+                        let _ = windows::Win32::System::Threading::AvRevertMmThreadCharacteristics(h);
+                    }
+                }
                 return;
             };
 
             let block_align = desired_format.get_blockalign() as usize;
-            let mut sample_queue = std::collections::VecDeque::new();
+            let mut scratch = vec![0u8; 4800 * block_align]; // 100ms scratch buffer, grows if needed
+            let mut batch: Vec<u8> = Vec::with_capacity(960 * block_align);
 
             while !stop_thread.load(Ordering::Relaxed) {
                 if h_event.wait_for_event(20).is_err() {
                     continue;
                 }
 
+                batch.clear();
                 // Drain ALL ready WASAPI packets per wakeup so the capture ring never
                 // accumulates multi-packet lag behind Desktop Audio.
                 loop {
@@ -769,25 +802,45 @@ impl PcmAudioStream {
                     if next_frames == Some(0) {
                         break;
                     }
-                    if capture_client
-                        .read_from_device_to_deque(&mut sample_queue)
-                        .is_err()
-                    {
-                        break;
+                    if let Some(nf) = next_frames {
+                        let needed = (nf as usize) * block_align;
+                        if scratch.len() < needed {
+                            scratch.resize(needed, 0);
+                        }
+                    }
+                    match capture_client.read_from_device(&mut scratch) {
+                        Ok((frames, flags)) => {
+                            if frames == 0 {
+                                break;
+                            }
+                            let bytes_read = (frames as usize) * block_align;
+                            if flags.silent {
+                                // Per WASAPI spec, AUDCLNT_BUFFERFLAGS_SILENT buffers may contain
+                                // stale/uninitialized audio memory and must be zeroed explicitly.
+                                batch.resize(batch.len() + bytes_read, 0u8);
+                            } else {
+                                batch.extend_from_slice(&scratch[..bytes_read]);
+                            }
+                        }
+                        Err(_) => break,
                     }
                     if next_frames.is_none() {
                         break;
                     }
                 }
 
-                let available_bytes = (sample_queue.len() / block_align) * block_align;
-                if available_bytes > 0 {
-                    let buf: Vec<u8> = sample_queue.drain(..available_bytes).collect();
-                    let _ = tx.try_send(buf);
+                if !batch.is_empty() {
+                    let _ = tx.try_send(batch.clone());
                 }
             }
 
             let _ = audio_client.stop_stream();
+            #[cfg(target_os = "windows")]
+            if let Some(h) = mmcss_handle {
+                unsafe {
+                    let _ = windows::Win32::System::Threading::AvRevertMmThreadCharacteristics(h);
+                }
+            }
         });
 
         Ok(Self {
@@ -885,21 +938,57 @@ fn find_process_pid(process_name: &str) -> Option<u32> {
     }
 }
 
+fn dedupe_game_root_pids(procs: &[(String, u32, u32)]) -> Vec<u32> {
+    let parent_of: std::collections::HashMap<u32, u32> = procs
+        .iter()
+        .map(|(_, pid, ppid)| (*pid, *ppid))
+        .collect();
+
+    let matched: Vec<u32> = procs
+        .iter()
+        .filter(|(name, _, _)| {
+            GAME_PROCESS_CANDIDATES
+                .iter()
+                .any(|&(cand, _)| name.eq_ignore_ascii_case(cand))
+        })
+        .map(|(_, pid, _)| *pid)
+        .collect();
+    let matched_set: HashSet<u32> = matched.iter().copied().collect();
+
+    let mut roots = Vec::new();
+    let mut seen = HashSet::new();
+    for pid in matched {
+        if !seen.insert(pid) {
+            continue;
+        }
+        // Skip any matched game PID that already has a matched ancestor, because
+        // `include_tree = true` on the root PID already captures all child audio.
+        let mut has_matched_ancestor = false;
+        let mut cur = pid;
+        for _ in 0..32 {
+            let Some(&ppid) = parent_of.get(&cur) else {
+                break;
+            };
+            if ppid == 0 || ppid == cur || ppid == pid {
+                break;
+            }
+            if matched_set.contains(&ppid) {
+                has_matched_ancestor = true;
+                break;
+            }
+            cur = ppid;
+        }
+        if !has_matched_ancestor {
+            roots.push(pid);
+        }
+    }
+    roots
+}
+
 pub fn find_all_game_pids() -> Vec<u32> {
     #[cfg(target_os = "windows")]
     {
-        let mut pids = Vec::new();
-        let mut seen = HashSet::new();
-        for (name, pid, _) in snapshot_processes() {
-            if GAME_PROCESS_CANDIDATES
-                .iter()
-                .any(|&(cand, _)| name.eq_ignore_ascii_case(cand))
-                && seen.insert(pid)
-            {
-                pids.push(pid);
-            }
-        }
-        return pids;
+        return dedupe_game_root_pids(&snapshot_processes());
     }
     #[cfg(not(target_os = "windows"))]
     Vec::new()
@@ -1393,5 +1482,50 @@ ForEach-Object { "$($_.ProcessName)|$($_.Id)" }
         })
         .await
         .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dedupe_game_root_pids;
+
+    #[test]
+    fn dedupes_valorant_parent_and_shipping_child() {
+        let procs = vec![
+            ("RiotClientServices".to_string(), 100, 1),
+            ("VALORANT".to_string(), 200, 100),
+            ("VALORANT-Win64-Shipping".to_string(), 300, 200),
+        ];
+        assert_eq!(dedupe_game_root_pids(&procs), vec![200]);
+    }
+
+    #[test]
+    fn dedupes_grandchild_through_non_game_helper() {
+        let procs = vec![
+            ("VALORANT".to_string(), 200, 100),
+            ("UnrealCEFSubProcess".to_string(), 250, 200),
+            ("VALORANT-Win64-Shipping".to_string(), 300, 250),
+        ];
+        assert_eq!(dedupe_game_root_pids(&procs), vec![200]);
+    }
+
+    #[test]
+    fn keeps_independent_games_separate() {
+        let procs = vec![
+            ("explorer".to_string(), 10, 1),
+            ("cs2".to_string(), 400, 10),
+            ("RobloxPlayerBeta".to_string(), 500, 10),
+            ("RobloxPlayerBeta".to_string(), 501, 500),
+        ];
+        assert_eq!(dedupe_game_root_pids(&procs), vec![400, 500]);
+    }
+
+    #[test]
+    fn handles_pid_cycles_without_hanging() {
+        let procs = vec![
+            ("cs2".to_string(), 10, 20),
+            ("helper".to_string(), 20, 10),
+        ];
+        assert_eq!(dedupe_game_root_pids(&procs), vec![10]);
     }
 }
