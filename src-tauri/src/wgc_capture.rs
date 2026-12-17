@@ -71,7 +71,7 @@ fn make_texture(
     }
 }
 
-pub fn list_capture_gpus() -> Vec<(u32, String)> {
+pub fn list_capture_gpus() -> Vec<(u32, String, u64)> {
     let mut out = Vec::new();
     unsafe {
         let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
@@ -89,8 +89,9 @@ pub fn list_capture_gpus() -> Vec<(u32, String)> {
                     let name = String::from_utf16_lossy(&desc.Description[..end])
                         .trim()
                         .to_string();
+                    let vram_mb = (desc.DedicatedVideoMemory as u64) / (1024 * 1024);
                     if !name.is_empty() {
-                        out.push((idx, name));
+                        out.push((idx, name, vram_mb));
                     }
                 }
             }
@@ -100,7 +101,7 @@ pub fn list_capture_gpus() -> Vec<(u32, String)> {
     out
 }
 
-pub fn list_capture_monitors() -> Vec<(usize, String, u32, u32)> {
+pub fn list_capture_monitors() -> Vec<(usize, String, u32, u32, u32)> {
     let Ok(monitors) = Monitor::enumerate() else {
         return Vec::new();
     };
@@ -117,7 +118,8 @@ pub fn list_capture_monitors() -> Vec<(usize, String, u32, u32)> {
                 .unwrap_or_else(|| format!("Display {idx}"));
             let w = m.width().unwrap_or(0);
             let h = m.height().unwrap_or(0);
-            (idx, name, w, h)
+            let hz = m.refresh_rate().unwrap_or(60);
+            (idx, name, w, h, hz)
         })
         .collect()
 }

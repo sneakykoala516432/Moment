@@ -749,12 +749,14 @@ struct HardwareMonitorInfo {
     name: String,
     width: u32,
     height: u32,
+    refresh_rate: u32,
 }
 
 #[derive(Debug, Clone, Serialize)]
 struct HardwareGpuInfo {
     index: u32,
     name: String,
+    vram_mb: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -763,6 +765,49 @@ struct HardwareDevicesInfo {
     inputs: Vec<String>,
     gpus: Vec<HardwareGpuInfo>,
     monitors: Vec<HardwareMonitorInfo>,
+    cpu_threads: u32,
+    ram_gb: u32,
+}
+
+#[cfg(target_os = "windows")]
+fn detect_system_ram_gb() -> u32 {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    }
+    let mut status = MemoryStatusEx {
+        dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        dw_memory_load: 0,
+        ull_total_phys: 0,
+        ull_avail_phys: 0,
+        ull_total_page_file: 0,
+        ull_avail_page_file: 0,
+        ull_total_virtual: 0,
+        ull_avail_virtual: 0,
+        ull_avail_extended_virtual: 0,
+    };
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+    if ok != 0 && status.ull_total_phys > 0 {
+        ((status.ull_total_phys as f64) / (1024.0 * 1024.0 * 1024.0)).round() as u32
+    } else {
+        16
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn detect_system_ram_gb() -> u32 {
+    16
 }
 
 #[tauri::command]
@@ -771,22 +816,33 @@ async fn list_hardware_devices() -> HardwareDevicesInfo {
         let (outputs, inputs) = desktop_audio::list_cpal_audio_devices();
         let gpus = wgc_capture::list_capture_gpus()
             .into_iter()
-            .map(|(index, name)| HardwareGpuInfo { index, name })
+            .map(|(index, name, vram_mb)| HardwareGpuInfo {
+                index,
+                name,
+                vram_mb,
+            })
             .collect();
         let monitors = wgc_capture::list_capture_monitors()
             .into_iter()
-            .map(|(index, name, width, height)| HardwareMonitorInfo {
+            .map(|(index, name, width, height, refresh_rate)| HardwareMonitorInfo {
                 index,
                 name,
                 width,
                 height,
+                refresh_rate,
             })
             .collect();
+        let cpu_threads = std::thread::available_parallelism()
+            .map(|n| n.get() as u32)
+            .unwrap_or(8);
+        let ram_gb = detect_system_ram_gb();
         HardwareDevicesInfo {
             outputs,
             inputs,
             gpus,
             monitors,
+            cpu_threads,
+            ram_gb,
         }
     })
     .await
@@ -795,6 +851,8 @@ async fn list_hardware_devices() -> HardwareDevicesInfo {
         inputs: Vec::new(),
         gpus: Vec::new(),
         monitors: Vec::new(),
+        cpu_threads: 8,
+        ram_gb: 16,
     })
 }
 

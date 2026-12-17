@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from "react";
-import { Check, ChevronDown } from "lucide-react";
+import { Check, ChevronDown, Sparkles } from "lucide-react";
 
 export interface SelectOption {
   value: string;
   label: string;
   tag?: string;
+  recommended?: boolean;
 }
 
 interface CustomSelectProps {
@@ -94,6 +95,11 @@ export function CustomSelect({
                     {isSelected && <Check size={12} strokeWidth={2.5} />}
                   </span>
                   <span className="option-label">{opt.label}</span>
+                  {opt.recommended && (
+                    <span className="select-tag is-recommended">
+                      <Sparkles size={10} /> Recommended
+                    </span>
+                  )}
                   {opt.tag && <span className="select-tag">{opt.tag}</span>}
                 </button>
               );

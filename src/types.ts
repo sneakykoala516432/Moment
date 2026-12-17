@@ -128,8 +128,16 @@ export interface CaptureSettings {
 export interface HardwareDevicesInfo {
   outputs: string[];
   inputs: string[];
-  gpus: { index: number; name: string }[];
-  monitors: { index: number; name: string; width: number; height: number }[];
+  gpus: { index: number; name: string; vram_mb?: number }[];
+  monitors: {
+    index: number;
+    name: string;
+    width: number;
+    height: number;
+    refresh_rate?: number;
+  }[];
+  cpu_threads?: number;
+  ram_gb?: number;
 }
 
 export interface DownloadProgressEvent {
