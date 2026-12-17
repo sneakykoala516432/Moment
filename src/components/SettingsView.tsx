@@ -22,10 +22,12 @@ import {
   RotateCcw,
   ShieldCheck,
   Sliders,
+  Sparkles,
   Star,
   Tag,
   Trash2,
   Volume2,
+  Wrench,
 } from "lucide-react";
 import type {
   AudioAppInfo,
@@ -413,8 +415,22 @@ export const SettingsView = memo(function SettingsView({
       });
     }
   }, [availableUpdate, updateResult]);
-  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(true);
   const [notifTypesOpen, setNotifTypesOpen] = useState(false);
+  const [activeCategory, setActiveCategory] = useState<
+    | "capture"
+    | "devices"
+    | "storage"
+    | "screenshots"
+    | "keybinds"
+    | "appearance"
+    | "notifications"
+    | "startup"
+    | "advanced"
+    | "privacy"
+    | "about"
+  >("capture");
+  const settingsContentRef = useRef<HTMLDivElement>(null);
   const advancedCardRef = useRef<HTMLElement>(null);
   const clipFmtInputRef = useRef<HTMLInputElement>(null);
   const recFmtInputRef = useRef<HTMLInputElement>(null);
@@ -662,48 +678,301 @@ export const SettingsView = memo(function SettingsView({
   }, [durationMenuOpen]);
 
   const encoders = report?.encoders ?? [];
+
+  // Derive tailored Capture & Audio recommendations from detected PC hardware specs.
+  const pcSpecs = (() => {
+    const activeGpu =
+      hwDevices.gpus.find((g) => String(g.index) === gpuIndex) ?? hwDevices.gpus[0];
+    const activeMon =
+      hwDevices.monitors.find((m) => String(m.index) === monitorIndex) ?? hwDevices.monitors[0];
+    const gpuName = activeGpu?.name || report?.gpus?.[0] || "";
+    const shortGpuName = gpuName
+      .replace(/^NVIDIA GeForce\s+/i, "")
+      .replace(/^AMD Radeon(\(TM\))?\s+/i, "Radeon ")
+      .replace(/^Intel(\(R\))?\s+/i, "Intel ")
+      .trim();
+    const vramMb = activeGpu?.vram_mb ?? 0;
+    const vramGb = vramMb >= 512 ? Math.round(vramMb / 1024) : 0;
+    const monW = activeMon?.width || 1920;
+    const monH = activeMon?.height || 1080;
+    const monHz = activeMon?.refresh_rate || 60;
+    const ramGb = hwDevices.ram_gb || 16;
+    const cpuThreads = hwDevices.cpu_threads || 8;
+    const hasHwEnc = encoders.some((e) => e.hardware);
+    const isIntegrated =
+      /intel.*(uhd|hd|iris)|radeon\s*\(tm\)\s*graphics|vega\s*\d|microsoft basic/i.test(
+        gpuName
+      ) && vramMb < 4096;
+
+    const tier: "high" | "mid" | "low" =
+      hasHwEnc &&
+      !isIntegrated &&
+      ramGb >= 16 &&
+      (vramMb >= 10_000 ||
+        /rtx\s*(40[789]0|50[789]0|30[89]0)|rx\s*(7[89]00|9070|6[89]00)/i.test(gpuName))
+        ? "high"
+        : hasHwEnc && !isIntegrated && (vramMb >= 3800 || /rtx|gtx|rx\s*\d|arc/i.test(gpuName))
+        ? "mid"
+        : "low";
+
+    const hasEnc = (id: string) => encoders.some((e) => e.id === id);
+    let recEncoder = encoders.find((e) => e.hardware)?.id ?? "h264_sw";
+    let recEncoderReason = "Uses your hardware GPU encoder for minimal gaming FPS impact";
+    if (
+      tier === "high" &&
+      hasEnc("av1_mf") &&
+      /rtx\s*(40|50)|rx\s*(7|9)|arc/i.test(gpuName)
+    ) {
+      recEncoder = "av1_mf";
+      recEncoderReason = `${shortGpuName || "Your GPU"} has hardware AV1 for best quality per MB`;
+    } else if (hasEnc("hevc_mf") && (tier === "high" || monH >= 1440)) {
+      recEncoder = "hevc_mf";
+      recEncoderReason = `Hardware H.265 handles ${monH}p smoothly on ${shortGpuName || "your GPU"}`;
+    } else if (hasEnc("h264_mf")) {
+      recEncoder = "h264_mf";
+      recEncoderReason = `Fast hardware H.264 on ${shortGpuName || "your GPU"} with universal playback support`;
+    } else if (!hasHwEnc) {
+      recEncoder = "h264_sw";
+      recEncoderReason = "No hardware GPU encoder detected — falling back to CPU software encoding";
+    }
+    const recEncoderLabel =
+      encoders.find((e) => e.id === recEncoder)?.label ?? "H.264 Software";
+
+    let recResolution = "";
+    let recResolutionLabel = "Source";
+    let recResolutionReason = `Captures your native ${monW}×${monH} display cleanly`;
+    if (tier === "high") {
+      recResolution = "";
+      recResolutionLabel = "Source";
+      recResolutionReason = `${shortGpuName || "Your GPU"}${vramGb ? ` (${vramGb} GB VRAM)` : ""} handles native ${monW}×${monH} effortlessly`;
+    } else if (tier === "mid") {
+      if (monH > 1440) {
+        recResolution = "1440";
+        recResolutionLabel = "1440p";
+        recResolutionReason = `Downscaling ${monH}p to 1440p keeps frame times smooth on ${shortGpuName || "your GPU"}`;
+      } else {
+        recResolution = "";
+        recResolutionLabel = "Source";
+        recResolutionReason = `Native ${monW}×${monH} runs smoothly on ${shortGpuName || "your GPU"}`;
+      }
+    } else if (monH > 1080) {
+      recResolution = "1080";
+      recResolutionLabel = "1080p";
+      recResolutionReason = "1080p keeps encoding lightweight on your system";
+    } else if (!hasHwEnc && cpuThreads < 8) {
+      recResolution = "720";
+      recResolutionLabel = "720p";
+      recResolutionReason = `720p prevents CPU bottlenecks on ${cpuThreads} threads without a GPU encoder`;
+    }
+
+    const recFraming = "original";
+    const recFramingLabel = "Original";
+    const recFramingReason = `Matches your native ${monW}×${monH} monitor without cropping or stretching`;
+
+    let recFps = 60;
+    let recFpsReason = "Smooth 60 FPS capture with low GPU overhead";
+    if (tier === "high" && monHz >= 120) {
+      recFps = 120;
+      recFpsReason = `Matches your ${monHz}Hz display with ${shortGpuName || "high-end GPU"} headroom`;
+    } else if (tier === "low" && !hasHwEnc && cpuThreads < 8) {
+      recFps = 30;
+      recFpsReason = `30 FPS keeps gameplay responsive on ${cpuThreads} CPU threads`;
+    }
+
+    let recVideoQuality = "high";
+    let recVideoQualityLabel = "High";
+    let recVideoQualityReason = "Sharp gameplay detail with balanced clip file sizes";
+    if (tier === "high" && vramGb >= 12 && ramGb >= 32) {
+      recVideoQuality = "ultra";
+      recVideoQualityLabel = "Ultra";
+      recVideoQualityReason = `${vramGb} GB VRAM & ${ramGb} GB RAM easily sustain Ultra bitrate`;
+    } else if (tier === "low") {
+      recVideoQuality = "medium";
+      recVideoQualityLabel = "Balanced";
+      recVideoQualityReason = "Balances visual clarity with lower encoder & disk load";
+    }
+
+    const recCustomBitrate =
+      tier === "high" ? (fps >= 120 ? 75 : 55) : tier === "mid" ? 40 : 20;
+    const recCustomBitrateReason = `Ideal target bitrate for ${recResolutionLabel} @ ${fps} FPS on your PC`;
+
+    let recDuration = 30;
+    let recDurationReason = `Balanced 30s replay buffer for ${ramGb} GB RAM`;
+    if (ramGb >= 32) {
+      recDuration = 60;
+      recDurationReason = `${ramGb} GB RAM easily supports 1m instant replays`;
+    } else if (ramGb < 16) {
+      recDuration = 15;
+      recDurationReason = `15s replay buffer keeps memory & disk light on ${ramGb} GB RAM`;
+    }
+
+    const hasMic = hwDevices.inputs.length > 0;
+    const recAudioTrackIds = hasMic
+      ? ["__desktop__", "__game__", "__mic__"]
+      : ["__desktop__", "__game__"];
+    const recAudioTracks: AudioTrackInput[] = hasMic
+      ? [
+          { id: "__desktop__", label: "Desktop Audio" },
+          { id: "__game__", label: "Game Audio" },
+          { id: "__mic__", label: "Microphone" },
+        ]
+      : [
+          { id: "__desktop__", label: "Desktop Audio" },
+          { id: "__game__", label: "Game Audio" },
+        ];
+    const recAudioLabel = hasMic ? "Desktop + Game + Mic" : "Desktop + Game";
+    const recAudioReason = hasMic
+      ? "Separates desktop, game, and detected mic into independently editable tracks"
+      : "Separates desktop and game audio for independent volume control in the editor";
+
+    const recAudioBitrate = tier === "high" ? 256 : tier === "mid" ? 192 : 128;
+    const recAudioBitrateReason =
+      tier === "high"
+        ? "High-bitrate 256 kbps AAC for studio-clean gameplay & voice"
+        : tier === "mid"
+        ? "Transparent 192 kbps AAC with minimal file size impact"
+        : "Lightweight 128 kbps AAC encoding";
+
+    const specBadges: string[] = [];
+    if (shortGpuName) {
+      specBadges.push(vramGb > 0 ? `${shortGpuName} (${vramGb} GB)` : shortGpuName);
+    }
+    if (activeMon && monW > 0 && monH > 0) {
+      specBadges.push(`${monW}×${monH} @ ${monHz}Hz`);
+    }
+    if (hwDevices.ram_gb) {
+      specBadges.push(`${ramGb} GB RAM`);
+    }
+
+    return {
+      specBadges,
+      recEncoder,
+      recEncoderLabel,
+      recEncoderReason,
+      recResolution,
+      recResolutionLabel,
+      recResolutionReason,
+      recFraming,
+      recFramingLabel,
+      recFramingReason,
+      recFps,
+      recFpsReason,
+      recVideoQuality,
+      recVideoQualityLabel,
+      recVideoQualityReason,
+      recCustomBitrate,
+      recCustomBitrateReason,
+      recDuration,
+      recDurationReason,
+      recAudioTrackIds,
+      recAudioTracks,
+      recAudioLabel,
+      recAudioReason,
+      recAudioBitrate,
+      recAudioBitrateReason,
+    };
+  })();
+
+  const hasAllRecommendedAudio = pcSpecs.recAudioTrackIds.every((id) =>
+    audioTracks.some((t) => t.id === id)
+  );
+  const allCaptureRecommended =
+    selectedEncoder === pcSpecs.recEncoder &&
+    resolution === pcSpecs.recResolution &&
+    captureFraming === pcSpecs.recFraming &&
+    fps === pcSpecs.recFps &&
+    videoQuality === pcSpecs.recVideoQuality &&
+    bufferSeconds === pcSpecs.recDuration &&
+    hasAllRecommendedAudio &&
+    audioBitrateKbps === pcSpecs.recAudioBitrate;
+
+  const applyAllRecommendedCapture = () => {
+    if (isRecording) return;
+    onChangeEncoder(pcSpecs.recEncoder);
+    onChangeResolution(pcSpecs.recResolution);
+    onChangeCaptureFraming(pcSpecs.recFraming);
+    onChangeFps(pcSpecs.recFps);
+    onChangeVideoQuality(pcSpecs.recVideoQuality);
+    onChangeBufferSeconds(pcSpecs.recDuration);
+    if (!hasAllRecommendedAudio) {
+      const merged = [...audioTracks];
+      for (const t of pcSpecs.recAudioTracks) {
+        if (!merged.some((x) => x.id === t.id)) merged.push(t);
+      }
+      onChangeAudioTracks(merged);
+    }
+    onChangeAudioBitrateKbps(pcSpecs.recAudioBitrate);
+  };
+
+  const renderRecPointer = (
+    matched: boolean,
+    label: string,
+    reason: string,
+    onApply: () => void
+  ) =>
+    matched ? null : (
+      <button
+        type="button"
+        className="rec-pointer"
+        disabled={isRecording}
+        onClick={onApply}
+        data-tooltip={`${reason} — Click to apply`}
+        data-tooltip-variant="info"
+      >
+        <Sparkles size={10} /> Recommended: {label}
+      </button>
+    );
+
   const encoderOptions: SelectOption[] =
     encoders.length > 0
       ? encoders.map((enc) => ({
           value: enc.id,
           label: enc.label,
           tag: enc.hardware ? "GPU" : "CPU",
+          recommended: enc.id === pcSpecs.recEncoder,
         }))
-      : [{ value: "h264_sw", label: "H.264 Software", tag: "CPU" }];
+      : [
+          {
+            value: "h264_sw",
+            label: "H.264 Software",
+            tag: "CPU",
+            recommended: pcSpecs.recEncoder === "h264_sw",
+          },
+        ];
 
   const qualityOptions: SelectOption[] = [
-    { value: "", label: "Source", tag: "Native" },
-    { value: "1440", label: "1440p" },
-    { value: "1080", label: "1080p" },
-    { value: "720", label: "720p" },
-    { value: "480", label: "480p" },
+    { value: "", label: "Source", tag: "Native", recommended: pcSpecs.recResolution === "" },
+    { value: "1440", label: "1440p", recommended: pcSpecs.recResolution === "1440" },
+    { value: "1080", label: "1080p", recommended: pcSpecs.recResolution === "1080" },
+    { value: "720", label: "720p", recommended: pcSpecs.recResolution === "720" },
+    { value: "480", label: "480p", recommended: pcSpecs.recResolution === "480" },
   ];
 
   const fpsOptions: SelectOption[] = [
-    { value: "30", label: "30 FPS" },
-    { value: "60", label: "60 FPS" },
-    { value: "120", label: "120 FPS" },
-    { value: "144", label: "144 FPS" },
+    { value: "30", label: "30 FPS", recommended: pcSpecs.recFps === 30 },
+    { value: "60", label: "60 FPS", recommended: pcSpecs.recFps === 60 },
+    { value: "120", label: "120 FPS", recommended: pcSpecs.recFps === 120 },
+    { value: "144", label: "144 FPS", recommended: pcSpecs.recFps === 144 },
   ];
 
   const videoQualityOptions: SelectOption[] = [
-    { value: "low", label: "Compact", tag: "Small" },
-    { value: "medium", label: "Balanced" },
-    { value: "high", label: "High", tag: "Default" },
-    { value: "ultra", label: "Ultra" },
-    { value: "studio", label: "Near-Lossless", tag: "Max" },
+    { value: "low", label: "Compact", tag: "Small", recommended: pcSpecs.recVideoQuality === "low" },
+    { value: "medium", label: "Balanced", recommended: pcSpecs.recVideoQuality === "medium" },
+    { value: "high", label: "High", recommended: pcSpecs.recVideoQuality === "high" },
+    { value: "ultra", label: "Ultra", recommended: pcSpecs.recVideoQuality === "ultra" },
+    { value: "studio", label: "Near-Lossless", tag: "Max", recommended: pcSpecs.recVideoQuality === "studio" },
     { value: "custom", label: "Custom Bitrate" },
   ];
 
   const audioBitrateOptions: SelectOption[] = [
-    { value: "128", label: "128 kbps" },
-    { value: "192", label: "192 kbps", tag: "Default" },
-    { value: "256", label: "256 kbps" },
-    { value: "320", label: "320 kbps", tag: "Studio" },
+    { value: "128", label: "128 kbps", recommended: pcSpecs.recAudioBitrate === 128 },
+    { value: "192", label: "192 kbps", recommended: pcSpecs.recAudioBitrate === 192 },
+    { value: "256", label: "256 kbps", recommended: pcSpecs.recAudioBitrate === 256 },
+    { value: "320", label: "320 kbps", tag: "Studio", recommended: pcSpecs.recAudioBitrate === 320 },
   ];
 
   const captureFramingOptions: SelectOption[] = [
-    { value: "original", label: "Original (Native)", tag: "Default" },
+    { value: "original", label: "Original (Native)", recommended: pcSpecs.recFraming === "original" },
     { value: "16:9_stretch", label: "Stretch to 16:9" },
     { value: "16:9_crop", label: "Crop to 16:9" },
     { value: "16:9_fit", label: "Fit to 16:9 (Letterbox)" },
@@ -893,26 +1162,236 @@ export const SettingsView = memo(function SettingsView({
       : []),
   ];
 
-  return (
-    <div className="settings-page">
-      <div className="stub-header">
-        <h2>Settings</h2>
-        <p>Configure video encoding, replay duration, separated audio tracks, and shortcuts.</p>
-      </div>
+  const settingsCategoryGroups: {
+    group: string;
+    items: {
+      id:
+        | "capture"
+        | "devices"
+        | "storage"
+        | "screenshots"
+        | "keybinds"
+        | "appearance"
+        | "notifications"
+        | "startup"
+        | "advanced"
+        | "privacy"
+        | "about";
+      label: string;
+      title: string;
+      desc: string;
+      icon: React.ReactNode;
+      dot?: "danger" | "accent";
+    }[];
+  }[] = [
+    {
+      group: "Capture",
+      items: [
+        {
+          id: "capture",
+          label: "Capture & Audio",
+          title: "Capture & Audio",
+          desc: "Configure video encoding, resolution, frame rate, clip duration, and separated audio tracks.",
+          icon: <Sliders size={14} />,
+          dot: hasUnsavedCaptureChanges ? "accent" : undefined,
+        },
+        {
+          id: "devices",
+          label: "Devices",
+          title: "Devices & Hardware",
+          desc: "Choose your audio output, microphone input, capture GPU, and target display.",
+          icon: <Cpu size={14} />,
+        },
+        {
+          id: "storage",
+          label: "Storage",
+          title: "Storage",
+          desc: "Manage clips and screenshots folders, file naming formats, and Storage Sense limits.",
+          icon: <HardDrive size={14} />,
+          dot:
+            pendingMigrations.clips || pendingMigrations.screenshots ? "accent" : undefined,
+        },
+        {
+          id: "screenshots",
+          label: "Screenshots",
+          title: "Screenshots",
+          desc: "Customize clipboard behavior, image quality, selection box style, and color picker format.",
+          icon: <Camera size={14} />,
+        },
+        {
+          id: "keybinds",
+          label: "Keybinds",
+          title: "Global Keybinds",
+          desc: "Set system-wide shortcuts for clipping, recording, screenshots, color picking, and bookmarks.",
+          icon: <Keyboard size={14} />,
+        },
+      ],
+    },
+    {
+      group: "Preferences",
+      items: [
+        {
+          id: "appearance",
+          label: "Appearance",
+          title: "Appearance & Theme",
+          desc: "Pick a color theme, match your desktop wallpaper, adjust UI scale, and configure the sidebar.",
+          icon: <Palette size={14} />,
+        },
+        {
+          id: "notifications",
+          label: "Notifications",
+          title: "Notifications & Sounds",
+          desc: "Control screen overlay alerts, notification filters, and clip sound effects.",
+          icon: <Bell size={14} />,
+        },
+        {
+          id: "startup",
+          label: "Startup",
+          title: "Startup & Tray",
+          desc: "Choose how Moment launches with Windows and behaves when closing the window.",
+          icon: <Power size={14} />,
+        },
+      ],
+    },
+    {
+      group: "System",
+      items: [
+        {
+          id: "advanced",
+          label: "Advanced",
+          title: "Advanced & Reset",
+          desc: "Restart the capture engine, manage dependencies, re-run setup, or reset settings.",
+          icon: <Wrench size={14} />,
+          dot: report && !report.all_required_ready ? "danger" : undefined,
+        },
+        {
+          id: "privacy",
+          label: "Privacy",
+          title: "Privacy & Telemetry",
+          desc: "Review and control optional anonymous error reporting.",
+          icon: <ShieldCheck size={14} />,
+        },
+        {
+          id: "about",
+          label: "About & Updates",
+          title: "About & Updates",
+          desc: "Check for updates, report bugs, request features, or uninstall Moment.",
+          icon: <Info size={14} />,
+          dot: availableUpdate ? "danger" : undefined,
+        },
+      ],
+    },
+  ];
 
-      <section className="settings-card">
+  const activeCategoryMeta =
+    settingsCategoryGroups
+      .flatMap((g) => g.items)
+      .find((item) => item.id === activeCategory) ?? settingsCategoryGroups[0].items[0];
+
+  const handleSelectCategory = (id: typeof activeCategory) => {
+    setActiveCategory(id);
+    if (id !== "keybinds") setListeningFor(null);
+    if (id === "advanced") setAdvancedOpen(true);
+    settingsContentRef.current?.scrollTo({ top: 0 });
+  };
+
+  return (
+    <div className="settings-layout">
+      <aside className="settings-sidebar" aria-label="Settings categories">
+        <div className="settings-sidebar-title">Settings</div>
+        <nav className="settings-sidebar-nav">
+          {settingsCategoryGroups.map((grp) => (
+            <div key={grp.group} className="settings-sidebar-group">
+              <div className="settings-sidebar-group-label">{grp.group}</div>
+              {grp.items.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  className={`settings-cat-item ${activeCategory === item.id ? "is-active" : ""}`}
+                  onClick={() => handleSelectCategory(item.id)}
+                >
+                  {item.icon}
+                  <span>{item.label}</span>
+                  {item.dot && (
+                    <span
+                      className={`settings-cat-dot ${
+                        item.dot === "danger" ? "is-danger" : "is-accent"
+                      }`}
+                    />
+                  )}
+                </button>
+              ))}
+            </div>
+          ))}
+        </nav>
+      </aside>
+
+      <div className="settings-content-pane" ref={settingsContentRef}>
+        <div className="settings-page">
+          <div className="stub-header">
+            <h2>{activeCategoryMeta.title}</h2>
+            <p>{activeCategoryMeta.desc}</p>
+          </div>
+
+          {activeCategory === "capture" && (
+            <section className="settings-card">
         <div className="settings-card-title">
           <Sliders size={15} />
           <span>Capture &amp; Audio</span>
-          {isRecording && (
+          {isRecording ? (
             <span className="settings-lock-note">Stop recording to edit</span>
+          ) : (
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              style={{ marginLeft: "auto" }}
+              disabled={allCaptureRecommended}
+              onClick={applyAllRecommendedCapture}
+              data-tooltip={
+                allCaptureRecommended
+                  ? "All capture settings match your PC specs"
+                  : "Apply all hardware-recommended capture & audio settings"
+              }
+              data-tooltip-variant="info"
+            >
+              {allCaptureRecommended ? (
+                <>
+                  <Check size={12} /> Recommended Applied
+                </>
+              ) : (
+                <>
+                  <Sparkles size={12} /> Apply Recommended
+                </>
+              )}
+            </button>
           )}
         </div>
+
+        {pcSpecs.specBadges.length > 0 && (
+          <div className="pc-specs-strip">
+            <Cpu size={13} />
+            <span className="pc-specs-label">Detected PC:</span>
+            {pcSpecs.specBadges.map((badge, idx) => (
+              <span key={badge} className="pc-specs-item">
+                {idx > 0 && <span className="capture-quality-dot">•</span>}
+                <strong>{badge}</strong>
+              </span>
+            ))}
+          </div>
+        )}
 
         <div className="keybinds-list">
           <div className="keybind-row">
             <div>
-              <div className="keybind-name">Encoder</div>
+              <div className="keybind-name-row">
+                <span className="keybind-name">Encoder</span>
+                {renderRecPointer(
+                  selectedEncoder === pcSpecs.recEncoder,
+                  pcSpecs.recEncoderLabel,
+                  pcSpecs.recEncoderReason,
+                  () => onChangeEncoder(pcSpecs.recEncoder)
+                )}
+              </div>
               <div className="keybind-desc">
                 Hardware GPU encoders deliver smoother performance with lower CPU usage
               </div>
@@ -928,7 +1407,15 @@ export const SettingsView = memo(function SettingsView({
 
           <div className="keybind-row">
             <div>
-              <div className="keybind-name">Resolution</div>
+              <div className="keybind-name-row">
+                <span className="keybind-name">Resolution</span>
+                {renderRecPointer(
+                  resolution === pcSpecs.recResolution,
+                  pcSpecs.recResolutionLabel,
+                  pcSpecs.recResolutionReason,
+                  () => onChangeResolution(pcSpecs.recResolution)
+                )}
+              </div>
               <div className="keybind-desc">
                 Output video resolution; Source captures at your monitor&apos;s native resolution
               </div>
@@ -944,7 +1431,15 @@ export const SettingsView = memo(function SettingsView({
 
           <div className="keybind-row">
             <div>
-              <div className="keybind-name">Aspect / Framing</div>
+              <div className="keybind-name-row">
+                <span className="keybind-name">Aspect / Framing</span>
+                {renderRecPointer(
+                  captureFraming === pcSpecs.recFraming,
+                  pcSpecs.recFramingLabel,
+                  pcSpecs.recFramingReason,
+                  () => onChangeCaptureFraming(pcSpecs.recFraming)
+                )}
+              </div>
               <div className="keybind-desc">
                 Crop, stretch, or letterbox captured video to a target aspect ratio
               </div>
@@ -960,7 +1455,15 @@ export const SettingsView = memo(function SettingsView({
 
           <div className="keybind-row">
             <div>
-              <div className="keybind-name">Frame Rate (FPS)</div>
+              <div className="keybind-name-row">
+                <span className="keybind-name">Frame Rate (FPS)</span>
+                {renderRecPointer(
+                  fps === pcSpecs.recFps,
+                  `${pcSpecs.recFps} FPS`,
+                  pcSpecs.recFpsReason,
+                  () => onChangeFps(pcSpecs.recFps)
+                )}
+              </div>
               <div className="keybind-desc">
                 Higher frame rates look smoother but use more GPU and disk space
               </div>
@@ -976,7 +1479,15 @@ export const SettingsView = memo(function SettingsView({
 
           <div className="keybind-row">
             <div>
-              <div className="keybind-name">Video Quality</div>
+              <div className="keybind-name-row">
+                <span className="keybind-name">Video Quality</span>
+                {renderRecPointer(
+                  videoQuality === pcSpecs.recVideoQuality,
+                  pcSpecs.recVideoQualityLabel,
+                  pcSpecs.recVideoQualityReason,
+                  () => onChangeVideoQuality(pcSpecs.recVideoQuality)
+                )}
+              </div>
               <div className="keybind-desc">
                 Choose a bitrate preset or configure a custom target bitrate
               </div>
@@ -993,7 +1504,15 @@ export const SettingsView = memo(function SettingsView({
           {videoQuality === "custom" && (
             <div className="keybind-row">
               <div>
-                <div className="keybind-name">Target Bitrate</div>
+                <div className="keybind-name-row">
+                  <span className="keybind-name">Target Bitrate</span>
+                  {renderRecPointer(
+                    customBitrateMbps === pcSpecs.recCustomBitrate,
+                    `${pcSpecs.recCustomBitrate} Mbps`,
+                    pcSpecs.recCustomBitrateReason,
+                    () => onChangeCustomBitrateMbps(pcSpecs.recCustomBitrate)
+                  )}
+                </div>
                 <div className="keybind-desc">
                   Fine-tune the target video bitrate in megabits per second
                 </div>
@@ -1020,7 +1539,15 @@ export const SettingsView = memo(function SettingsView({
 
           <div className="keybind-row">
             <div>
-              <div className="keybind-name">Clip Duration</div>
+              <div className="keybind-name-row">
+                <span className="keybind-name">Clip Duration</span>
+                {renderRecPointer(
+                  bufferSeconds === pcSpecs.recDuration,
+                  formatBufferDuration(pcSpecs.recDuration),
+                  pcSpecs.recDurationReason,
+                  () => onChangeBufferSeconds(pcSpecs.recDuration)
+                )}
+              </div>
               <div className="keybind-desc">
                 How much recent screen activity is saved whenever you trigger a clip
               </div>
@@ -1059,6 +1586,7 @@ export const SettingsView = memo(function SettingsView({
                   <div className="custom-select-menu duration-presets-menu" role="listbox">
                     {durationPresets.map((secs) => {
                       const isSelected = bufferSeconds === secs;
+                      const isRec = secs === pcSpecs.recDuration;
                       return (
                         <button
                           key={secs}
@@ -1080,6 +1608,11 @@ export const SettingsView = memo(function SettingsView({
                           <span className="option-label">
                             {formatBufferDuration(secs)}
                           </span>
+                          {isRec && (
+                            <span className="select-tag is-recommended">
+                              <Sparkles size={10} /> Recommended
+                            </span>
+                          )}
                         </button>
                       );
                     })}
@@ -1091,7 +1624,21 @@ export const SettingsView = memo(function SettingsView({
 
           <div className="keybind-row">
             <div>
-              <div className="keybind-name">Audio Tracks</div>
+              <div className="keybind-name-row">
+                <span className="keybind-name">Audio Tracks</span>
+                {renderRecPointer(
+                  hasAllRecommendedAudio,
+                  pcSpecs.recAudioLabel,
+                  pcSpecs.recAudioReason,
+                  () => {
+                    const merged = [...audioTracks];
+                    for (const t of pcSpecs.recAudioTracks) {
+                      if (!merged.some((x) => x.id === t.id)) merged.push(t);
+                    }
+                    onChangeAudioTracks(merged);
+                  }
+                )}
+              </div>
               <div className="keybind-desc">
                 Select which audio sources are captured as separate editable tracks
               </div>
@@ -1124,6 +1671,7 @@ export const SettingsView = memo(function SettingsView({
                         <div className="audio-group-label">{grp.group}</div>
                         {grp.items.map((item) => {
                           const checked = audioTracks.some((t) => t.id === item.id);
+                          const isRec = pcSpecs.recAudioTrackIds.includes(item.id);
                           return (
                             <button
                               key={item.id}
@@ -1147,7 +1695,12 @@ export const SettingsView = memo(function SettingsView({
                                 {checked && <Check size={11} strokeWidth={3} />}
                               </span>
                               <span className="option-label">{item.label}</span>
-                              {item.tag && (
+                              {isRec && (
+                                <span className="select-tag is-recommended">
+                                  <Sparkles size={10} /> Recommended
+                                </span>
+                              )}
+                              {item.tag && !isRec && (
                                 <span className="select-tag">{item.tag}</span>
                               )}
                             </button>
@@ -1163,7 +1716,15 @@ export const SettingsView = memo(function SettingsView({
 
           <div className="keybind-row">
             <div>
-              <div className="keybind-name">Audio Bitrate</div>
+              <div className="keybind-name-row">
+                <span className="keybind-name">Audio Bitrate</span>
+                {renderRecPointer(
+                  audioBitrateKbps === pcSpecs.recAudioBitrate,
+                  `${pcSpecs.recAudioBitrate} kbps`,
+                  pcSpecs.recAudioBitrateReason,
+                  () => onChangeAudioBitrateKbps(pcSpecs.recAudioBitrate)
+                )}
+              </div>
               <div className="keybind-desc">
                 Audio encoding quality for desktop, game, and microphone tracks
               </div>
@@ -1196,7 +1757,9 @@ export const SettingsView = memo(function SettingsView({
           </span>
         </div>
       </section>
+          )}
 
+          {activeCategory === "devices" && (
       <section className="settings-card">
         <div className="settings-card-title">
           <Cpu size={15} />
@@ -1280,7 +1843,9 @@ export const SettingsView = memo(function SettingsView({
           </div>
         </div>
       </section>
+          )}
 
+          {activeCategory === "storage" && (
       <section className="settings-card">
         <div className="settings-card-title">
           <HardDrive size={15} />
@@ -1696,7 +2261,9 @@ export const SettingsView = memo(function SettingsView({
           })()}
         </div>
       </section>
+          )}
 
+          {activeCategory === "screenshots" && (
       <section className="settings-card">
         <div className="settings-card-title">
           <Camera size={15} />
@@ -1839,7 +2406,9 @@ export const SettingsView = memo(function SettingsView({
           </div>
         </div>
       </section>
+          )}
 
+          {activeCategory === "keybinds" && (
       <section className="settings-card">
         <div className="settings-card-title">
           <Keyboard size={15} />
@@ -1932,7 +2501,9 @@ export const SettingsView = memo(function SettingsView({
         </div>
         {keybindError && <div className="error-inline">{keybindError}</div>}
       </section>
+          )}
 
+          {activeCategory === "appearance" && (
       <section className="settings-card">
         <div className="settings-card-title">
           <Palette size={15} />
@@ -2082,7 +2653,9 @@ export const SettingsView = memo(function SettingsView({
           </div>
         </div>
       </section>
+          )}
 
+          {activeCategory === "notifications" && (
       <section className="settings-card">
         <div className="settings-card-title">
           <Bell size={15} />
@@ -2281,7 +2854,9 @@ export const SettingsView = memo(function SettingsView({
           </div>
         </div>
       </section>
+          )}
 
+          {activeCategory === "startup" && (
       <section className="settings-card">
         <div className="settings-card-title">
           <Power size={15} />
@@ -2359,7 +2934,10 @@ export const SettingsView = memo(function SettingsView({
           })()}
         </div>
       </section>
+          )}
 
+          {activeCategory === "advanced" && (
+            <>
       <section className="settings-card advanced-card" ref={advancedCardRef}>
         <button
           type="button"
@@ -2514,7 +3092,10 @@ export const SettingsView = memo(function SettingsView({
           </div>
         </div>
       </section>
+            </>
+          )}
 
+          {activeCategory === "privacy" && (
       <section className="settings-card">
         <div className="settings-card-title">
           <ShieldCheck size={15} />
@@ -2561,7 +3142,9 @@ export const SettingsView = memo(function SettingsView({
           </p>
         </div>
       </section>
+          )}
 
+          {activeCategory === "about" && (
       <section className="settings-card">
         <div className="settings-card-title">
           <Info size={15} />
@@ -2757,6 +3340,7 @@ export const SettingsView = memo(function SettingsView({
           </div>
         </div>
       </section>
+          )}
 
       {hasUnsavedCaptureChanges && (
         <div className="unsaved-settings-bar" role="region" aria-label="Unsaved capture settings">
@@ -2811,6 +3395,8 @@ export const SettingsView = memo(function SettingsView({
           ))}
         </div>
       )}
+        </div>
+      </div>
     </div>
   );
 });
