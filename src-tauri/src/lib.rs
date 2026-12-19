@@ -3469,6 +3469,7 @@ pub fn run() {
             clips::open_clip_file,
             clips::show_clip_in_files,
             clips::get_clip_details,
+            clips::probe_clip_audio_tracks,
             clips::prepare_clip_audio_tracks,
             clips::trim_clip,
             clips::copy_clip_to_clipboard,

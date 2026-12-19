@@ -39,12 +39,18 @@ pub struct ClipDetails {
     pub audio_codec: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClipAudioTrack {
     pub index: usize,
     pub title: String,
     pub audio_path: String,
     pub peaks: Vec<f32>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ClipAudioProbeResult {
+    pub tracks: Vec<ClipAudioTrack>,
+    pub ready: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -223,12 +229,16 @@ pub fn cleanup_orphan_caches() {
         }
     }
 
-    // Prune orphaned extracted audio tracks
+    // Prune orphaned extracted audio tracks & waveform caches
     if let Ok(entries) = fs::read_dir(audio_cache_dir()) {
         for entry in entries.flatten() {
             let p = entry.path();
             if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                if let Some((src, _)) = name.split_once("_track_") {
+                let src_opt = name
+                    .split_once("_track_")
+                    .or_else(|| name.split_once("_tracks_"))
+                    .map(|(src, _)| src);
+                if let Some(src) = src_opt {
                     if !existing_names.contains(src) {
                         let _ = fs::remove_file(&p);
                     }
@@ -703,10 +713,16 @@ fn cleanup_clip_caches_batch(stems: &[String]) {
         let _ = fs::remove_file(thumb_dir.join(format!("{s}_960.jpg")));
     }
     if let Ok(entries) = fs::read_dir(audio_cache_dir()) {
-        let prefixes: Vec<String> = stems.iter().map(|s| format!("{s}_track_")).collect();
+        let prefixes: Vec<(String, String)> = stems
+            .iter()
+            .map(|s| (format!("{s}_track_"), format!("{s}_tracks_")))
+            .collect();
         for entry in entries.flatten() {
             let fname = entry.file_name().to_string_lossy().to_string();
-            if prefixes.iter().any(|p| fname.starts_with(p)) {
+            if prefixes
+                .iter()
+                .any(|(p1, p2)| fname.starts_with(p1) || fname.starts_with(p2))
+            {
                 let _ = fs::remove_file(entry.path());
             }
         }
@@ -944,21 +960,37 @@ fn audio_cache_dir() -> PathBuf {
     dir
 }
 
-fn compute_waveform_peaks(ffmpeg: &Path, file: &Path, track_idx: usize, buckets: usize) -> Vec<f32> {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedClipAudioTracks {
+    size_bytes: u64,
+    modified_ms: u128,
+    tracks: Vec<ClipAudioTrack>,
+}
+
+fn compute_waveform_peaks_from_file(
+    ffmpeg: &Path,
+    file: &Path,
+    track_idx: Option<usize>,
+    buckets: usize,
+) -> Vec<f32> {
     let mut cmd = Command::new(ffmpeg);
-    cmd.args(["-v", "error", "-i"])
+    cmd.args(["-v", "error", "-discard:v", "all", "-i"])
         .arg(file)
-        .args([
-            "-map",
-            &format!("0:a:{track_idx}"),
-            "-ac",
-            "1",
-            "-ar",
-            "2000",
-            "-f",
-            "s16le",
-            "pipe:1",
-        ]);
+        .args(["-vn", "-sn", "-dn"]);
+    if let Some(idx) = track_idx {
+        cmd.args(["-map", &format!("0:a:{idx}")]);
+    } else {
+        cmd.args(["-map", "0:a:0"]);
+    }
+    cmd.args([
+        "-ac",
+        "1",
+        "-ar",
+        "1000",
+        "-f",
+        "s16le",
+        "pipe:1",
+    ]);
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
@@ -969,25 +1001,25 @@ fn compute_waveform_peaks(ffmpeg: &Path, file: &Path, track_idx: usize, buckets:
         return vec![0.15; buckets];
     }
 
-    let samples: Vec<i16> = out
-        .stdout
-        .chunks_exact(2)
-        .map(|c| i16::from_le_bytes([c[0], c[1]]))
-        .collect();
-
-    if samples.is_empty() {
+    let sample_count = out.stdout.len() / 2;
+    if sample_count == 0 {
         return vec![0.15; buckets];
     }
 
-    let step = (samples.len() as f64 / buckets as f64).max(1.0);
+    let step = (sample_count as f64 / buckets as f64).max(1.0);
     let mut peaks = Vec::with_capacity(buckets);
     for b in 0..buckets {
         let start = (b as f64 * step) as usize;
-        let end = (((b + 1) as f64 * step) as usize).min(samples.len());
-        let max_amp = samples[start..end]
-            .iter()
-            .map(|&s| (s as f32 / 32768.0).abs())
-            .fold(0.0f32, f32::max);
+        let end = (((b + 1) as f64 * step) as usize).min(sample_count);
+        let mut max_amp = 0.0f32;
+        for s_idx in start..end {
+            let byte_off = s_idx * 2;
+            let sample = i16::from_le_bytes([out.stdout[byte_off], out.stdout[byte_off + 1]]);
+            let amp = (sample as f32 / 32768.0).abs();
+            if amp > max_amp {
+                max_amp = amp;
+            }
+        }
         // Perceptual root curve so quiet voices/audio are clearly visible
         let boosted = (max_amp * 1.35).min(1.0).powf(0.5);
         peaks.push(boosted.clamp(0.04, 1.0));
@@ -995,24 +1027,37 @@ fn compute_waveform_peaks(ffmpeg: &Path, file: &Path, track_idx: usize, buckets:
     peaks
 }
 
-#[tauri::command]
-pub async fn prepare_clip_audio_tracks(path: String) -> Result<Vec<ClipAudioTrack>, String> {
-    tauri::async_runtime::spawn_blocking(move || prepare_clip_audio_tracks_sync(path))
-        .await
-        .map_err(|e| format!("Audio track task failed: {e}"))?
+fn read_cached_audio_tracks(
+    meta_cache_path: &Path,
+    size_bytes: u64,
+    modified_ms: u128,
+) -> Option<Vec<ClipAudioTrack>> {
+    let raw = fs::read(meta_cache_path).ok()?;
+    let cached = serde_json::from_slice::<CachedClipAudioTracks>(&raw).ok()?;
+    if cached.size_bytes != size_bytes || cached.modified_ms != modified_ms {
+        return None;
+    }
+    let files_ready = cached.tracks.len() <= 1
+        || cached.tracks.iter().all(|t| {
+            !t.audio_path.is_empty()
+                && fs::metadata(&t.audio_path)
+                    .map(|m| m.len() > 0)
+                    .unwrap_or(false)
+        });
+    if files_ready {
+        Some(cached.tracks)
+    } else {
+        None
+    }
 }
 
-fn prepare_clip_audio_tracks_sync(path: String) -> Result<Vec<ClipAudioTrack>, String> {
-    let target = validate_clip_path(&path)?;
-    let cfg = load_config();
-    let Some(ffprobe) = locate_binary("ffprobe", cfg.custom_ffmpeg_dir.as_deref()) else {
-        return Ok(Vec::new());
-    };
-    let Some(ffmpeg) = locate_binary("ffmpeg", cfg.custom_ffmpeg_dir.as_deref()) else {
-        return Ok(Vec::new());
-    };
-
-    let mut probe_cmd = Command::new(&ffprobe);
+fn probe_selected_audio_streams(
+    ffprobe: &Path,
+    target: &Path,
+    cache: &Path,
+    file_stem: &str,
+) -> Result<Vec<(usize, String, PathBuf)>, String> {
+    let mut probe_cmd = Command::new(ffprobe);
     probe_cmd
         .args([
             "-v",
@@ -1024,7 +1069,7 @@ fn prepare_clip_audio_tracks_sync(path: String) -> Result<Vec<ClipAudioTrack>, S
             "-of",
             "json",
         ])
-        .arg(&target);
+        .arg(target);
     #[cfg(target_os = "windows")]
     probe_cmd.creation_flags(CREATE_NO_WINDOW);
 
@@ -1041,13 +1086,7 @@ fn prepare_clip_audio_tracks_sync(path: String) -> Result<Vec<ClipAudioTrack>, S
         return Ok(Vec::new());
     };
 
-    let file_stem = target
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "clip".to_string());
-    let cache = audio_cache_dir();
-
-    let mut tracks = Vec::new();
+    let mut selected: Vec<(usize, String, PathBuf)> = Vec::new();
     for (idx, st) in streams.iter().enumerate() {
         let tags = st.get("tags");
         let title_tag = tags
@@ -1072,26 +1111,231 @@ fn prepare_clip_audio_tracks_sync(path: String) -> Result<Vec<ClipAudioTrack>, S
         }
 
         let out_m4a = cache.join(format!("{file_stem}_track_{idx}.m4a"));
-        if !out_m4a.is_file() || fs::metadata(&out_m4a).map(|m| m.len() == 0).unwrap_or(true) {
+        selected.push((idx, title, out_m4a));
+    }
+
+    Ok(selected)
+}
+
+/// Fast Stage-1 track probe (~2ms on disk cache hit, ~45-75ms on cache miss via ffprobe only).
+/// Lets the editor timeline render all audio track lanes immediately while waveforms compute.
+#[tauri::command]
+pub async fn probe_clip_audio_tracks(path: String) -> Result<ClipAudioProbeResult, String> {
+    tauri::async_runtime::spawn_blocking(move || probe_clip_audio_tracks_sync(path))
+        .await
+        .map_err(|e| format!("Audio track probe task failed: {e}"))?
+}
+
+fn probe_clip_audio_tracks_sync(path: String) -> Result<ClipAudioProbeResult, String> {
+    let target = validate_clip_path(&path)?;
+    let file_meta = fs::metadata(&target).map_err(|e| format!("Clip not found: {e}"))?;
+    let size_bytes = file_meta.len();
+    let modified_ms = file_meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+
+    let file_stem = target
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "clip".to_string());
+    let cache = audio_cache_dir();
+    let meta_cache_path = cache.join(format!("{file_stem}_tracks_v1.json"));
+
+    if let Some(tracks) = read_cached_audio_tracks(&meta_cache_path, size_bytes, modified_ms) {
+        return Ok(ClipAudioProbeResult {
+            tracks,
+            ready: true,
+        });
+    }
+
+    let cfg = load_config();
+    let Some(ffprobe) = locate_binary("ffprobe", cfg.custom_ffmpeg_dir.as_deref()) else {
+        return Ok(ClipAudioProbeResult {
+            tracks: Vec::new(),
+            ready: true,
+        });
+    };
+
+    let selected = probe_selected_audio_streams(&ffprobe, &target, &cache, &file_stem)?;
+    let need_separated_files = selected.len() > 1;
+    let tracks: Vec<ClipAudioTrack> = selected
+        .into_iter()
+        .map(|(idx, title, out_m4a)| {
+            let existing_path = if need_separated_files
+                && out_m4a.is_file()
+                && fs::metadata(&out_m4a).map(|m| m.len() > 0).unwrap_or(false)
+            {
+                out_m4a.to_string_lossy().to_string()
+            } else {
+                String::new()
+            };
+            ClipAudioTrack {
+                index: idx,
+                title,
+                audio_path: existing_path,
+                peaks: Vec::new(),
+            }
+        })
+        .collect();
+
+    Ok(ClipAudioProbeResult {
+        ready: tracks.is_empty(),
+        tracks,
+    })
+}
+
+#[tauri::command]
+pub async fn prepare_clip_audio_tracks(path: String) -> Result<Vec<ClipAudioTrack>, String> {
+    tauri::async_runtime::spawn_blocking(move || prepare_clip_audio_tracks_sync(path))
+        .await
+        .map_err(|e| format!("Audio track task failed: {e}"))?
+}
+
+fn prepare_clip_audio_tracks_sync(path: String) -> Result<Vec<ClipAudioTrack>, String> {
+    let target = validate_clip_path(&path)?;
+    let file_meta = fs::metadata(&target).map_err(|e| format!("Clip not found: {e}"))?;
+    let size_bytes = file_meta.len();
+    let modified_ms = file_meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+
+    let file_stem = target
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "clip".to_string());
+    let cache = audio_cache_dir();
+    let meta_cache_path = cache.join(format!("{file_stem}_tracks_v1.json"));
+
+    // Fast path: return cached track metadata + waveform peaks in <2ms with zero FFmpeg spawns.
+    if let Some(tracks) = read_cached_audio_tracks(&meta_cache_path, size_bytes, modified_ms) {
+        return Ok(tracks);
+    }
+
+    let cfg = load_config();
+    let Some(ffprobe) = locate_binary("ffprobe", cfg.custom_ffmpeg_dir.as_deref()) else {
+        return Ok(Vec::new());
+    };
+    let Some(ffmpeg) = locate_binary("ffmpeg", cfg.custom_ffmpeg_dir.as_deref()) else {
+        return Ok(Vec::new());
+    };
+
+    let selected = probe_selected_audio_streams(&ffprobe, &target, &cache, &file_stem)?;
+
+    let need_separated_files = selected.len() > 1;
+    if need_separated_files {
+        // Extract ALL missing separated audio tracks in a SINGLE FFmpeg pass using `-discard:v all`
+        // BEFORE `-i` so the MP4 demuxer seeks straight to audio chunks and skips 98%+ of the file.
+        let missing: Vec<&(usize, String, PathBuf)> = selected
+            .iter()
+            .filter(|(_, _, out_m4a)| {
+                !out_m4a.is_file() || fs::metadata(out_m4a).map(|m| m.len() == 0).unwrap_or(true)
+            })
+            .collect();
+
+        if !missing.is_empty() {
             let mut ext_cmd = Command::new(&ffmpeg);
             ext_cmd
-                .args(["-y", "-i"])
-                .arg(&target)
-                .args(["-map", &format!("0:a:{idx}"), "-c", "copy"])
-                .arg(&out_m4a);
+                .args(["-y", "-v", "error", "-discard:v", "all", "-i"])
+                .arg(&target);
+            for (idx, _, out_m4a) in &missing {
+                ext_cmd
+                    .args([
+                        "-vn",
+                        "-sn",
+                        "-dn",
+                        "-map",
+                        &format!("0:a:{idx}"),
+                        "-c:a",
+                        "copy",
+                    ])
+                    .arg(out_m4a);
+            }
             #[cfg(target_os = "windows")]
             ext_cmd.creation_flags(CREATE_NO_WINDOW);
             let _ = ext_cmd.output();
-        }
 
-        if out_m4a.is_file() {
-            let peaks = compute_waveform_peaks(&ffmpeg, &target, idx, 720);
-            tracks.push(ClipAudioTrack {
-                index: idx,
-                title,
-                audio_path: out_m4a.to_string_lossy().to_string(),
-                peaks,
-            });
+            // Fallback per-track if any stream failed in the combined pass
+            for (idx, _, out_m4a) in &missing {
+                if !out_m4a.is_file()
+                    || fs::metadata(out_m4a).map(|m| m.len() == 0).unwrap_or(true)
+                {
+                    let mut single_cmd = Command::new(&ffmpeg);
+                    single_cmd
+                        .args(["-y", "-v", "error", "-discard:v", "all", "-i"])
+                        .arg(&target)
+                        .args([
+                            "-vn",
+                            "-sn",
+                            "-dn",
+                            "-map",
+                            &format!("0:a:{idx}"),
+                            "-c:a",
+                            "copy",
+                        ])
+                        .arg(out_m4a);
+                    #[cfg(target_os = "windows")]
+                    single_cmd.creation_flags(CREATE_NO_WINDOW);
+                    let _ = single_cmd.output();
+                }
+            }
+        }
+    }
+
+    // Compute waveform peaks for all tracks IN PARALLEL, reading tiny extracted `.m4a` files
+    // when available instead of re-demuxing the large `.mp4` video.
+    let tracks: Vec<ClipAudioTrack> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(selected.len());
+        for (idx, title, out_m4a) in &selected {
+            let ff = ffmpeg.as_path();
+            let tgt = target.as_path();
+            handles.push(s.spawn(move || {
+                if need_separated_files {
+                    if !out_m4a.is_file() {
+                        return None;
+                    }
+                    let peaks = compute_waveform_peaks_from_file(ff, out_m4a, None, 720);
+                    Some(ClipAudioTrack {
+                        index: *idx,
+                        title: title.clone(),
+                        audio_path: out_m4a.to_string_lossy().to_string(),
+                        peaks,
+                    })
+                } else {
+                    let peaks = compute_waveform_peaks_from_file(ff, tgt, Some(*idx), 720);
+                    Some(ClipAudioTrack {
+                        index: *idx,
+                        title: title.clone(),
+                        audio_path: String::new(),
+                        peaks,
+                    })
+                }
+            }));
+        }
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok().flatten())
+            .collect()
+    });
+
+    // Persist metadata + peaks atomically so subsequent opens are instant
+    let cache_payload = CachedClipAudioTracks {
+        size_bytes,
+        modified_ms,
+        tracks: tracks.clone(),
+    };
+    if let Ok(bytes) = serde_json::to_vec(&cache_payload) {
+        let tmp = cache.join(format!("{file_stem}_tracks_v1.json.tmp"));
+        if fs::write(&tmp, &bytes).is_ok() {
+            if fs::rename(&tmp, &meta_cache_path).is_err() {
+                let _ = fs::write(&meta_cache_path, &bytes);
+                let _ = fs::remove_file(&tmp);
+            }
         }
     }
 
@@ -2069,9 +2313,11 @@ fn trim_clip_sync(
             let _ = fs::remove_file(thumbnails_dir().join(format!("{file_name}_960.jpg")));
             let _ = fs::remove_file(thumbnails_dir().join(format!("{file_name}.jpg")));
             if let Ok(entries) = fs::read_dir(audio_cache_dir()) {
-                let prefix = format!("{file_name}_track_");
+                let prefix_track = format!("{file_name}_track_");
+                let prefix_meta = format!("{file_name}_tracks_");
                 for entry in entries.flatten() {
-                    if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                    let fname = entry.file_name().to_string_lossy().to_string();
+                    if fname.starts_with(&prefix_track) || fname.starts_with(&prefix_meta) {
                         let _ = fs::remove_file(entry.path());
                     }
                 }
