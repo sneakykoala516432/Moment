@@ -25,25 +25,62 @@ use windows_capture::settings::{
     MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
 };
 
+/// Shared keyed-mutex BGRA texture owned by `GpuContext` that can be dynamically resized
+/// whenever the captured display changes resolution mid-clip (e.g. launching a stretched game).
+pub struct SharedGpuTexture {
+    pub shared: ID3D11Texture2D,
+    pub keyed: IDXGIKeyedMutex,
+    pub handle: usize,
+    pub width: u32,
+    pub height: u32,
+    pub generation: u64,
+}
+unsafe impl Send for SharedGpuTexture {}
+
 /// Zero-copy GPU capture context: frames stay in VRAM and go straight to the hardware encoder.
 /// The WGC device copies each frame into a keyed-mutex shared texture owned by this
-/// (video-capable) device; the recorder copies it again into pool textures for the encoder.
+/// (video-capable) device; the recorder's D3D11 VideoProcessor converts & scales it into NV12.
 pub struct GpuContext {
     pub device: ID3D11Device,
     pub context: ID3D11DeviceContext,
-    pub shared: ID3D11Texture2D,
-    pub keyed: IDXGIKeyedMutex,
-    pub width: u32,
-    pub height: u32,
+    pub shared_slot: Mutex<SharedGpuTexture>,
 }
 unsafe impl Send for GpuContext {}
 unsafe impl Sync for GpuContext {}
 
 impl GpuContext {
-    pub fn new_texture(&self, shared: bool) -> windows::core::Result<ID3D11Texture2D> {
-        make_texture(&self.device, self.width, self.height, shared)
+    /// Ensures the shared VRAM texture matches `(w, h)`. If the display resolution changed
+    /// mid-capture, allocates a new keyed-mutex shared texture and increments `gen`.
+    pub fn ensure_shared_size(&self, w: u32, h: u32) -> windows::core::Result<(usize, u64)> {
+        let w = w.max(2);
+        let h = h.max(2);
+        let mut slot = self.shared_slot.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.width == w && slot.height == h {
+            return Ok((slot.handle, slot.generation));
+        }
+        let shared = make_texture(&self.device, w, h, true)?;
+        let keyed: IDXGIKeyedMutex = shared.cast()?;
+        let res: IDXGIResource = shared.cast()?;
+        let handle = unsafe { res.GetSharedHandle()? }.0 as usize;
+        slot.shared = shared;
+        slot.keyed = keyed;
+        slot.handle = handle;
+        slot.width = w;
+        slot.height = h;
+        slot.generation += 1;
+        Ok((handle, slot.generation))
     }
 
+    pub fn snapshot_shared(&self) -> (ID3D11Texture2D, IDXGIKeyedMutex, u32, u32, u64) {
+        let slot = self.shared_slot.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            slot.shared.clone(),
+            slot.keyed.clone(),
+            slot.width,
+            slot.height,
+            slot.generation,
+        )
+    }
 }
 
 fn make_texture(
@@ -128,7 +165,7 @@ fn create_gpu(
     width: u32,
     height: u32,
     gpu_index: Option<u32>,
-) -> windows::core::Result<(GpuContext, usize)> {
+) -> windows::core::Result<GpuContext> {
         unsafe {
             let chosen_adapter: Option<IDXGIAdapter> = gpu_index.and_then(|idx| {
                 CreateDXGIFactory1::<IDXGIFactory1>()
@@ -162,13 +199,23 @@ fn create_gpu(
             let shared = make_texture(&device, width, height, true)?;
             let keyed: IDXGIKeyedMutex = shared.cast()?;
             let res: IDXGIResource = shared.cast()?;
-            let handle = res.GetSharedHandle()?;
-            Ok((GpuContext { device, context, shared, keyed, width, height }, handle.0 as usize))
+            let handle = res.GetSharedHandle()?.0 as usize;
+            let shared_slot = Mutex::new(SharedGpuTexture {
+                shared,
+                keyed,
+                handle,
+                width,
+                height,
+                generation: 1,
+            });
+            Ok(GpuContext { device, context, shared_slot })
         }
 }
 
 pub struct SharedFrameSlot {
     pub front: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
     pub seq: u64,
 }
 
@@ -178,9 +225,16 @@ struct HandlerFlags {
     frame_ready: Arc<(Mutex<u64>, Condvar)>,
     stop: Arc<AtomicBool>,
     expected_bytes: usize,
-    row_bytes: usize,
-    height: usize,
-    gpu_handle: Option<usize>,
+    gpu_ctx: Option<Arc<GpuContext>>,
+}
+
+struct WgcGpuTarget {
+    ctx: ID3D11DeviceContext,
+    shared: ID3D11Texture2D,
+    keyed: IDXGIKeyedMutex,
+    width: u32,
+    height: u32,
+    generation: u64,
 }
 
 struct WgcHandler {
@@ -188,12 +242,9 @@ struct WgcHandler {
     frame_seq: Arc<AtomicU64>,
     frame_ready: Arc<(Mutex<u64>, Condvar)>,
     stop: Arc<AtomicBool>,
-    expected_bytes: usize,
-    row_bytes: usize,
-    height: usize,
     scratch: Vec<u8>,
-    gpu_handle: Option<usize>,
-    gpu_state: Option<(ID3D11DeviceContext, ID3D11Texture2D, IDXGIKeyedMutex)>,
+    gpu_ctx: Option<Arc<GpuContext>>,
+    gpu_state: Option<WgcGpuTarget>,
 }
 
 impl GraphicsCaptureApiHandler for WgcHandler {
@@ -207,15 +258,12 @@ impl GraphicsCaptureApiHandler for WgcHandler {
             frame_seq: ctx.flags.frame_seq,
             frame_ready: ctx.flags.frame_ready,
             stop: ctx.flags.stop,
-            expected_bytes: expected,
-            row_bytes: ctx.flags.row_bytes,
-            height: ctx.flags.height,
-            scratch: if ctx.flags.gpu_handle.is_some() {
+            scratch: if ctx.flags.gpu_ctx.is_some() {
                 Vec::new()
             } else {
                 vec![0u8; expected]
             },
-            gpu_handle: ctx.flags.gpu_handle,
+            gpu_ctx: ctx.flags.gpu_ctx,
             gpu_state: None,
         })
     }
@@ -230,40 +278,71 @@ impl GraphicsCaptureApiHandler for WgcHandler {
             return Ok(());
         }
 
-        if let Some(handle) = self.gpu_handle {
-            if self.gpu_state.is_none() {
-                let src = unsafe { frame.as_raw_texture() }.clone();
-                let dev = unsafe { src.GetDevice()? };
-                let ctx = unsafe { dev.GetImmediateContext()? };
-                let mut opened: Option<ID3D11Texture2D> = None;
-                unsafe { dev.OpenSharedResource(HANDLE(handle as *mut std::ffi::c_void), &mut opened)? };
-                let shared = opened.ok_or("open shared texture failed")?;
-                let keyed: IDXGIKeyedMutex = shared.cast()?;
-                self.gpu_state = Some((ctx, shared, keyed));
+        if let Some(gpu_ctx) = self.gpu_ctx.as_ref() {
+            let src = unsafe { frame.as_raw_texture() };
+            let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe {
+                src.GetDesc(&mut src_desc);
             }
-            if let Some((ctx, shared, keyed)) = self.gpu_state.as_ref() {
-                let src = unsafe { frame.as_raw_texture() };
-                let mut src_desc = D3D11_TEXTURE2D_DESC::default();
-                let mut dst_desc = D3D11_TEXTURE2D_DESC::default();
-                unsafe {
-                    src.GetDesc(&mut src_desc);
-                    shared.GetDesc(&mut dst_desc);
-                }
-                if src_desc.Width != dst_desc.Width || src_desc.Height != dst_desc.Height {
-                    // Display resolution changed mid-capture (e.g. stretched fullscreen game);
-                    // skip CopyResource to avoid D3D11 undefined behavior / device-removed fault.
+            if src_desc.Width < 2 || src_desc.Height < 2 {
+                return Ok(());
+            }
+
+            let needs_reopen = match self.gpu_state.as_ref() {
+                Some(st) => st.width != src_desc.Width || st.height != src_desc.Height,
+                None => true,
+            };
+
+            if needs_reopen {
+                // Display resolution changed mid-capture (e.g. stretched fullscreen game or
+                // Windows display settings change): resize the shared VRAM texture so we keep
+                // capturing live frames instead of dropping or faulting D3D11.
+                self.gpu_state = None;
+                let Ok((handle, generation)) = gpu_ctx.ensure_shared_size(src_desc.Width, src_desc.Height) else {
                     return Ok(());
+                };
+                let open_res = (|| -> windows::core::Result<WgcGpuTarget> {
+                    let dev = unsafe { src.GetDevice()? };
+                    let ctx = unsafe { dev.GetImmediateContext()? };
+                    let mut opened: Option<ID3D11Texture2D> = None;
+                    unsafe {
+                        dev.OpenSharedResource(
+                            HANDLE(handle as *mut std::ffi::c_void),
+                            &mut opened,
+                        )?;
+                    }
+                    let shared = opened.ok_or_else(|| {
+                        windows::core::Error::from(windows::Win32::Foundation::E_FAIL)
+                    })?;
+                    let keyed: IDXGIKeyedMutex = shared.cast()?;
+                    Ok(WgcGpuTarget {
+                        ctx,
+                        shared,
+                        keyed,
+                        width: src_desc.Width,
+                        height: src_desc.Height,
+                        generation,
+                    })
+                })();
+                match open_res {
+                    Ok(target) => self.gpu_state = Some(target),
+                    Err(_) => return Ok(()),
                 }
+            }
+
+            if let Some(target) = self.gpu_state.as_ref() {
+                let _ = target.generation;
                 unsafe {
-                    if keyed.AcquireSync(0, 20).is_ok() {
-                        ctx.CopyResource(shared, src);
-                        let _ = keyed.ReleaseSync(0);
-                        ctx.Flush();
+                    if target.keyed.AcquireSync(0, 20).is_ok() {
+                        target.ctx.CopyResource(&target.shared, src);
+                        let _ = target.keyed.ReleaseSync(0);
+                        target.ctx.Flush();
                     } else {
                         return Ok(());
                     }
                 }
             }
+
             let seq = self.frame_seq.fetch_add(1, Ordering::AcqRel) + 1;
             if let Ok(mut ready_seq) = self.frame_ready.0.lock() {
                 *ready_seq = seq;
@@ -272,40 +351,47 @@ impl GraphicsCaptureApiHandler for WgcHandler {
             return Ok(());
         }
 
-        let mut frame_buf = frame.buffer()?;
+        let fw = frame.width();
+        let fh = frame.height();
+        if fw < 2 || fh < 2 {
+            return Ok(());
+        }
+        let row_bytes = (fw as usize) * 4;
+        let expected_bytes = row_bytes * (fh as usize);
+        if self.scratch.len() != expected_bytes {
+            self.scratch.resize(expected_bytes, 0);
+        }
+
+        let Ok(mut frame_buf) = frame.buffer() else {
+            return Ok(());
+        };
         let has_padding = frame_buf.has_padding();
         let raw = frame_buf.as_raw_buffer();
 
-        // Copy into our pre-allocated scratch buffer (ZERO heap allocations per frame!)
-        if self.scratch.len() < self.expected_bytes {
-            return Ok(());
-        }
-        if !has_padding && raw.len() >= self.expected_bytes {
-            self.scratch[..self.expected_bytes].copy_from_slice(&raw[..self.expected_bytes]);
-        } else if self.height > 0 {
-            let stride = raw.len() / self.height;
-            if stride >= self.row_bytes {
-                for y in 0..self.height {
+        if !has_padding && raw.len() >= expected_bytes {
+            self.scratch[..expected_bytes].copy_from_slice(&raw[..expected_bytes]);
+        } else {
+            let stride = raw.len() / (fh as usize);
+            if stride >= row_bytes {
+                for y in 0..(fh as usize) {
                     let src_off = y * stride;
-                    let dst_off = y * self.row_bytes;
-                    if src_off + self.row_bytes > raw.len()
-                        || dst_off + self.row_bytes > self.scratch.len()
-                    {
+                    let dst_off = y * row_bytes;
+                    if src_off + row_bytes > raw.len() || dst_off + row_bytes > self.scratch.len() {
                         return Ok(());
                     }
-                    self.scratch[dst_off..dst_off + self.row_bytes]
-                        .copy_from_slice(&raw[src_off..src_off + self.row_bytes]);
+                    self.scratch[dst_off..dst_off + row_bytes]
+                        .copy_from_slice(&raw[src_off..src_off + row_bytes]);
                 }
             } else {
                 return Ok(());
             }
-        } else {
-            return Ok(());
         }
 
-        // O(1) pointer swap under lock (no 14.7MB memcpy under mutex!)
+        // O(1) pointer swap under lock (no multi-MB memcpy under mutex!)
         let new_seq = if let Ok(mut guard) = self.slot.lock() {
             std::mem::swap(&mut self.scratch, &mut guard.front);
+            guard.width = fw;
+            guard.height = fh;
             guard.seq += 1;
             self.frame_seq.store(guard.seq, Ordering::Release);
             Some(guard.seq)
@@ -322,7 +408,8 @@ impl GraphicsCaptureApiHandler for WgcHandler {
     }
 
     fn on_closed(&mut self) -> Result<(), Self::Error> {
-        self.stop.store(true, Ordering::Relaxed);
+        // Do NOT set `self.stop = true`: if Windows closes the WGC item during a resolution
+        // or fullscreen mode switch, the capture thread loop will automatically re-attach.
         self.frame_ready.1.notify_all();
         Ok(())
     }
@@ -372,55 +459,78 @@ impl WgcFrameSource {
             return Err("Selected monitor reported zero dimensions.".into());
         }
 
-        let (gpu, gpu_handle) = if want_gpu && width % 2 == 0 && height % 2 == 0 {
-            match create_gpu(width, height, gpu_index) {
-                Ok((g, h)) => (Some(Arc::new(g)), Some(h)),
-                Err(_) => (None, None),
-            }
+        let gpu = if want_gpu && width % 2 == 0 && height % 2 == 0 {
+            create_gpu(width, height, gpu_index).ok().map(Arc::new)
         } else {
-            (None, None)
+            None
         };
 
         let row_bytes = (width as usize) * 4;
         let expected_bytes = row_bytes * (height as usize);
         let slot = Arc::new(Mutex::new(SharedFrameSlot {
-            front: if gpu_handle.is_some() {
+            front: if gpu.is_some() {
                 Vec::new()
             } else {
                 vec![0u8; expected_bytes]
             },
+            width,
+            height,
             seq: 0,
         }));
         let frame_seq = Arc::new(AtomicU64::new(0));
         let frame_ready = Arc::new((Mutex::new(0u64), Condvar::new()));
         let stop = Arc::new(AtomicBool::new(false));
 
-        let flags = HandlerFlags {
-            slot: Arc::clone(&slot),
-            frame_seq: Arc::clone(&frame_seq),
-            frame_ready: Arc::clone(&frame_ready),
-            stop: Arc::clone(&stop),
-            expected_bytes,
-            row_bytes,
-            height: height as usize,
-            gpu_handle,
-        };
-
-        let settings = Settings::new(
-            monitor,
-            CursorCaptureSettings::Default,
-            DrawBorderSettings::WithoutBorder,
-            SecondaryWindowSettings::Default,
-            MinimumUpdateIntervalSettings::Default,
-            DirtyRegionSettings::Default,
-            ColorFormat::Bgra8,
-            flags,
-        );
-
+        let slot_cap = Arc::clone(&slot);
+        let seq_cap = Arc::clone(&frame_seq);
+        let ready_cap = Arc::clone(&frame_ready);
         let stop_cap = Arc::clone(&stop);
+        let gpu_cap = gpu.clone();
+        let mut initial_monitor = Some(monitor);
+
         let capture_thread = thread::spawn(move || {
-            if WgcHandler::start(settings).is_err() {
-                stop_cap.store(true, Ordering::Relaxed);
+            while !stop_cap.load(Ordering::Relaxed) {
+                let mon = initial_monitor.take().or_else(|| {
+                    monitor_index
+                        .and_then(|idx| Monitor::from_index(idx).ok())
+                        .or_else(|| Monitor::primary().ok())
+                });
+                let Some(mon) = mon else {
+                    thread::sleep(Duration::from_millis(150));
+                    continue;
+                };
+
+                let flags = HandlerFlags {
+                    slot: Arc::clone(&slot_cap),
+                    frame_seq: Arc::clone(&seq_cap),
+                    frame_ready: Arc::clone(&ready_cap),
+                    stop: Arc::clone(&stop_cap),
+                    expected_bytes,
+                    gpu_ctx: gpu_cap.clone(),
+                };
+
+                let settings = Settings::new(
+                    mon,
+                    CursorCaptureSettings::Default,
+                    DrawBorderSettings::WithoutBorder,
+                    SecondaryWindowSettings::Default,
+                    MinimumUpdateIntervalSettings::Default,
+                    DirtyRegionSettings::Default,
+                    ColorFormat::Bgra8,
+                    flags,
+                );
+
+                // If Windows invalidates/closes WGC during a display resolution or fullscreen
+                // mode switch, wait briefly for DWM to settle and automatically re-attach.
+                let _ = WgcHandler::start(settings);
+                if !stop_cap.load(Ordering::Relaxed) {
+                    for _ in 0..12 {
+                        if stop_cap.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(12));
+                    }
+                }
             }
         });
 

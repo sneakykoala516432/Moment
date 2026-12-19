@@ -579,8 +579,22 @@ fn write_gpu_sample(
     timestamp_100ns: i64,
     duration_100ns: i64,
 ) -> windows::core::Result<()> {
+    let tex = match conv.convert_cached(gpu, new_frame) {
+        Ok(t) => t,
+        Err(first_err) => {
+            // During a live display resolution / fullscreen mode switch, rebuild the D3D11
+            // video processor once or fall back to the last valid NV12 frame instead of crashing.
+            conv.invalidate();
+            match conv.convert_cached(gpu, true) {
+                Ok(t) => t,
+                Err(_) => match conv.last_texture() {
+                    Some(prev) => prev,
+                    None => return Err(first_err),
+                },
+            }
+        }
+    };
     unsafe {
-        let tex = conv.convert_cached(gpu, new_frame)?;
         let buffer = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &tex, 0, false)?;
         buffer.SetCurrentLength(conv.frame_bytes())?;
         let sample: IMFSample = MFCreateSample()?;
@@ -601,6 +615,7 @@ fn probe_gpu_writer(
     codec: VideoCodec,
     quality: EncodeQuality,
     gpu_index: Option<u32>,
+    capture_framing: &str,
 ) -> Option<GpuWriterCfg> {
     use std::collections::HashMap;
     use std::sync::OnceLock;
@@ -652,7 +667,7 @@ fn probe_gpu_writer(
                         let out_w = layout.out_w;
                         let out_h = layout.out_h;
                         let path = std::env::temp_dir().join("moment_gpu_probe.mp4");
-                        if let Ok(mut conv) = GpuNv12Converter::new(gpu, layout, fps) {
+                        if let Ok(mut conv) = GpuNv12Converter::new(gpu, layout, fps, capture_framing) {
                             if let Ok(sess) = create_mf_writer(
                                 Some(&cfg),
                                 &path,
@@ -907,11 +922,20 @@ impl NativeRecorderHandle {
 
         // Zero-copy GPU path (frames stay in VRAM -> hardware encoder). If the probe fails on this
         // machine, transparently fall back to the CPU readback path.
+        let capture_framing_owned = capture_framing.to_string();
         let mut gpu_ctx: Option<Arc<GpuContext>> = wgc.gpu.clone();
         let mut gpu_cfg: Option<GpuWriterCfg> = None;
         if codec.is_hardware() {
             if let Some(g) = gpu_ctx.as_ref() {
-                gpu_cfg = probe_gpu_writer(g, &frame_layout, clamped_fps, codec, quality, gpu_index);
+                gpu_cfg = probe_gpu_writer(
+                    g,
+                    &frame_layout,
+                    clamped_fps,
+                    codec,
+                    quality,
+                    gpu_index,
+                    capture_framing,
+                );
             }
         }
         if gpu_cfg.is_none() && gpu_ctx.is_some() {
@@ -1064,7 +1088,6 @@ impl NativeRecorderHandle {
             }
 
             let expected_bytes = (wgc.width as usize) * (wgc.height as usize) * 4;
-            let src_stride = (wgc.width as usize) * 4;
             let using_gpu_path = gpu_ctx.is_some();
             // CPU-path-only buffers: skip these multi-MB allocations entirely on the GPU path.
             let nv12_bytes = (in_w as usize) * (in_h as usize) * 3 / 2;
@@ -1072,7 +1095,7 @@ impl NativeRecorderHandle {
             let mut video_pool = BufferPool::new(nv12_bytes as u32);
             let mut gpu_conv: Option<GpuNv12Converter> = None;
             if let Some(g) = gpu_ctx.as_ref() {
-                match GpuNv12Converter::new(g, &frame_layout, clamped_fps) {
+                match GpuNv12Converter::new(g, &frame_layout, clamped_fps, &capture_framing_owned) {
                     Ok(c) => gpu_conv = Some(c),
                     Err(e) => {
                         if let Ok(mut gerr) = err_worker.lock() {
@@ -1105,7 +1128,10 @@ impl NativeRecorderHandle {
             }
 
             let mut local_video_frame = if using_gpu_path { Vec::new() } else { vec![0u8; expected_bytes] };
+            let mut local_frame_w = wgc.width;
+            let mut local_frame_h = wgc.height;
             let mut last_copied_seq = 0u64;
+            let mut consecutive_video_errs: u32 = 0;
 
             // Drain any stale audio buffered during MFStartup / writer creation / WGC warmup
             // so video frame 0 and audio sample 0 start at the exact same wall-clock instant.
@@ -1148,23 +1174,41 @@ impl NativeRecorderHandle {
                 } else if cur_seq != last_copied_seq {
                     if let Ok(mut guard) = wgc.slot.lock() {
                         std::mem::swap(&mut local_video_frame, &mut guard.front);
+                        local_frame_w = guard.width;
+                        local_frame_h = guard.height;
                         last_copied_seq = guard.seq;
                     }
                     // Convert only when a new frame arrived; duplicated frames reuse the last NV12.
-                    if local_video_frame.len() >= expected_bytes {
-                        if cpu_custom_framing {
-                            crate::color_convert::bgra_to_nv12_bt709_framed(
-                                &local_video_frame[..expected_bytes],
-                                src_stride,
-                                &frame_layout,
+                    let local_stride = (local_frame_w as usize) * 4;
+                    let local_needed = local_stride * (local_frame_h as usize);
+                    if local_frame_w >= 2
+                        && local_frame_h >= 2
+                        && local_video_frame.len() >= local_needed
+                    {
+                        let same_native =
+                            (local_frame_w & !1) == in_w && (local_frame_h & !1) == in_h;
+                        if !cpu_custom_framing && same_native {
+                            crate::color_convert::bgra_to_nv12_bt709(
+                                &local_video_frame[..local_needed],
+                                local_stride,
+                                in_w as usize,
+                                in_h as usize,
                                 &mut nv12_frame,
                             );
                         } else {
-                            crate::color_convert::bgra_to_nv12_bt709(
-                                &local_video_frame[..expected_bytes],
-                                src_stride,
-                                src_w as usize,
-                                src_h as usize,
+                            // Dynamically rescale any mid-clip display resolution change into the
+                            // fixed encoder dimensions so the clip keeps displaying uninterrupted.
+                            let dyn_layout = FrameLayout::for_fixed_output(
+                                local_frame_w,
+                                local_frame_h,
+                                in_w,
+                                in_h,
+                                &capture_framing_owned,
+                            );
+                            crate::color_convert::bgra_to_nv12_bt709_framed(
+                                &local_video_frame[..local_needed],
+                                local_stride,
+                                &dyn_layout,
                                 &mut nv12_frame,
                             );
                         }
@@ -1210,10 +1254,15 @@ impl NativeRecorderHandle {
                     )
                 };
                 if let Err(e) = write_res {
-                    if let Ok(mut g) = err_worker.lock() {
-                        *g = Some(format!("Write video sample failed: {e}"));
+                    consecutive_video_errs += 1;
+                    if consecutive_video_errs >= 30 {
+                        if let Ok(mut g) = err_worker.lock() {
+                            *g = Some(format!("Write video sample failed: {e}"));
+                        }
+                        break;
                     }
-                    break;
+                } else {
+                    consecutive_video_errs = 0;
                 }
                 seg_local_frame += 1;
                 seg_frames_worker.store(seg_local_frame as u64, Ordering::Release);

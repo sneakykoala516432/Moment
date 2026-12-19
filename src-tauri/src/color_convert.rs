@@ -133,6 +133,9 @@ pub struct GpuNv12Converter {
     /// Most recent converted frame; re-submitted as-is when the compositor delivered no new
     /// frame (static screen / game below capture FPS), saving a full GPU blit per duplicate.
     last: Option<ID3D11Texture2D>,
+    in_gen: u64,
+    fps: u32,
+    framing: String,
     out_w: u32,
     out_h: u32,
 }
@@ -256,6 +259,86 @@ impl FrameLayout {
             }
             _ => Self {
                 // "stretch"
+                out_w,
+                out_h,
+                src_x: 0,
+                src_y: 0,
+                src_w,
+                src_h,
+                dst_x: 0,
+                dst_y: 0,
+                dst_w: out_w,
+                dst_h: out_h,
+            },
+        }
+    }
+
+    /// Recompute source/destination rects for a new dynamic capture resolution `(src_w, src_h)`
+    /// while keeping the encoder's output resolution `(out_w, out_h)` fixed so replay segments
+    /// stay stream-compatible across mid-clip resolution switches.
+    pub fn for_fixed_output(
+        src_w: u32,
+        src_h: u32,
+        out_w: u32,
+        out_h: u32,
+        framing: &str,
+    ) -> Self {
+        let src_w = src_w.max(2);
+        let src_h = src_h.max(2);
+        let out_w = (out_w.max(2)) & !1;
+        let out_h = (out_h.max(2)) & !1;
+        let even = |v: f64| -> u32 { ((v.round() as u32).max(2)) & !1 };
+
+        let fit_kind = match framing.trim() {
+            "16:9_crop" | "9:16_crop" | "4:3_crop" | "1:1_crop" | "21:9_crop" => "crop",
+            "16:9_fit" | "9:16_fit" => "fit",
+            _ => "stretch",
+        };
+
+        match fit_kind {
+            "crop" => {
+                let src_ar = (src_w as f64) / (src_h as f64);
+                let out_ar = (out_w as f64) / (out_h as f64);
+                let (cx, cy, cw, ch) = if src_ar > out_ar {
+                    let cw = even((src_h as f64) * out_ar).min(src_w);
+                    (((src_w - cw) / 2) & !1, 0, cw, src_h)
+                } else {
+                    let ch = even((src_w as f64) / out_ar).min(src_h);
+                    (0, ((src_h - ch) / 2) & !1, src_w, ch)
+                };
+                Self {
+                    out_w,
+                    out_h,
+                    src_x: cx,
+                    src_y: cy,
+                    src_w: cw.max(2),
+                    src_h: ch.max(2),
+                    dst_x: 0,
+                    dst_y: 0,
+                    dst_w: out_w,
+                    dst_h: out_h,
+                }
+            }
+            "fit" => {
+                let scale = ((out_w as f64) / (src_w as f64)).min((out_h as f64) / (src_h as f64));
+                let dw = even((src_w as f64) * scale).min(out_w);
+                let dh = even((src_h as f64) * scale).min(out_h);
+                let dx = ((out_w - dw) / 2) & !1;
+                let dy = ((out_h - dh) / 2) & !1;
+                Self {
+                    out_w,
+                    out_h,
+                    src_x: 0,
+                    src_y: 0,
+                    src_w,
+                    src_h,
+                    dst_x: dx,
+                    dst_y: dy,
+                    dst_w: dw.max(2),
+                    dst_h: dh.max(2),
+                }
+            }
+            _ => Self {
                 out_w,
                 out_h,
                 src_x: 0,
@@ -397,18 +480,27 @@ pub fn bgra_to_nv12_bt709_framed(
 }
 
 impl GpuNv12Converter {
-    pub fn new(gpu: &GpuContext, layout: &FrameLayout, fps: u32) -> windows::core::Result<Self> {
+    fn build_pipeline(
+        video_device: &ID3D11VideoDevice,
+        video_ctx: &ID3D11VideoContext1,
+        shared: &ID3D11Texture2D,
+        in_w: u32,
+        in_h: u32,
+        layout: &FrameLayout,
+        fps: u32,
+    ) -> windows::core::Result<(
+        ID3D11VideoProcessorEnumerator,
+        ID3D11VideoProcessor,
+        ID3D11VideoProcessorInputView,
+    )> {
         let out_w = layout.out_w;
         let out_h = layout.out_h;
         unsafe {
-            let video_device: ID3D11VideoDevice = gpu.device.cast()?;
-            let video_ctx: ID3D11VideoContext1 = gpu.context.cast()?;
-
             let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
                 InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
                 InputFrameRate: DXGI_RATIONAL { Numerator: fps, Denominator: 1 },
-                InputWidth: gpu.width,
-                InputHeight: gpu.height,
+                InputWidth: in_w.max(2),
+                InputHeight: in_h.max(2),
                 OutputFrameRate: DXGI_RATIONAL { Numerator: fps, Denominator: 1 },
                 OutputWidth: out_w,
                 OutputHeight: out_h,
@@ -426,7 +518,7 @@ impl GpuNv12Converter {
             };
             let mut input_view = None;
             video_device.CreateVideoProcessorInputView(
-                &gpu.shared,
+                shared,
                 &enumerator,
                 &in_desc,
                 Some(&mut input_view),
@@ -481,14 +573,14 @@ impl GpuNv12Converter {
             let src_rect = RECT {
                 left: layout.src_x as i32,
                 top: layout.src_y as i32,
-                right: (layout.src_x + layout.src_w) as i32,
-                bottom: (layout.src_y + layout.src_h) as i32,
+                right: (layout.src_x + layout.src_w).min(in_w) as i32,
+                bottom: (layout.src_y + layout.src_h).min(in_h) as i32,
             };
             let dst_rect = RECT {
                 left: layout.dst_x as i32,
                 top: layout.dst_y as i32,
-                right: (layout.dst_x + layout.dst_w) as i32,
-                bottom: (layout.dst_y + layout.dst_h) as i32,
+                right: (layout.dst_x + layout.dst_w).min(out_w) as i32,
+                bottom: (layout.dst_y + layout.dst_h).min(out_h) as i32,
             };
             let target_rect = RECT {
                 left: 0,
@@ -500,18 +592,77 @@ impl GpuNv12Converter {
             video_ctx.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&dst_rect));
             video_ctx.VideoProcessorSetOutputTargetRect(&processor, true, Some(&target_rect));
 
-            Ok(Self {
-                video_ctx,
-                processor,
-                input_view,
-                video_device,
-                enumerator,
-                pool: Vec::new(),
-                last: None,
-                out_w,
-                out_h,
-            })
+            Ok((enumerator, processor, input_view))
         }
+    }
+
+    pub fn new(
+        gpu: &GpuContext,
+        layout: &FrameLayout,
+        fps: u32,
+        framing: &str,
+    ) -> windows::core::Result<Self> {
+        let out_w = layout.out_w;
+        let out_h = layout.out_h;
+        let (shared, _keyed, in_w, in_h, in_gen) = gpu.snapshot_shared();
+        let video_device: ID3D11VideoDevice = gpu.device.cast()?;
+        let video_ctx: ID3D11VideoContext1 = gpu.context.cast()?;
+        let (enumerator, processor, input_view) =
+            Self::build_pipeline(&video_device, &video_ctx, &shared, in_w, in_h, layout, fps)?;
+
+        Ok(Self {
+            video_ctx,
+            processor,
+            input_view,
+            video_device,
+            enumerator,
+            pool: Vec::new(),
+            last: None,
+            in_gen,
+            fps,
+            framing: framing.to_string(),
+            out_w,
+            out_h,
+        })
+    }
+
+    pub fn invalidate(&mut self) {
+        self.in_gen = 0;
+    }
+
+    pub fn last_texture(&self) -> Option<ID3D11Texture2D> {
+        self.last.clone()
+    }
+
+    fn sync_input_if_resized(
+        &mut self,
+        shared: &ID3D11Texture2D,
+        in_w: u32,
+        in_h: u32,
+        in_gen: u64,
+    ) -> windows::core::Result<bool> {
+        if self.in_gen == in_gen {
+            return Ok(false);
+        }
+        let layout =
+            FrameLayout::for_fixed_output(in_w, in_h, self.out_w, self.out_h, &self.framing);
+        let (enumerator, processor, input_view) = Self::build_pipeline(
+            &self.video_device,
+            &self.video_ctx,
+            shared,
+            in_w,
+            in_h,
+            &layout,
+            self.fps,
+        )?;
+        self.enumerator = enumerator;
+        self.processor = processor;
+        self.input_view = input_view;
+        // Output views must belong to the active enumerator; clear pool so fresh NV12 targets
+        // are allocated lazily on demand while keeping `self.last` intact until new blit succeeds.
+        self.pool.clear();
+        self.in_gen = in_gen;
+        Ok(true)
     }
 
     pub fn frame_bytes(&self) -> u32 {
@@ -557,26 +708,32 @@ impl GpuNv12Converter {
     }
 
     /// Returns the NV12 texture for the current tick. Only runs the GPU colour-convert/scale
-    /// blit when `new_frame` is true (or nothing has been converted yet).
+    /// blit when `new_frame` is true, when the capture resolution changed, or on the first frame.
     pub fn convert_cached(
         &mut self,
         gpu: &GpuContext,
         new_frame: bool,
     ) -> windows::core::Result<ID3D11Texture2D> {
-        if !new_frame {
+        let (shared, keyed, cur_w, cur_h, cur_gen) = gpu.snapshot_shared();
+        let resized = self.sync_input_if_resized(&shared, cur_w, cur_h, cur_gen)?;
+        if !new_frame && !resized {
             if let Some(prev) = self.last.as_ref() {
                 return Ok(prev.clone());
             }
         }
         // Release our hold on the previous frame so its pool slot can be recycled.
         self.last = None;
-        let tex = self.convert(gpu)?;
+        let tex = self.convert_with_keyed(gpu, &keyed)?;
         self.last = Some(tex.clone());
         Ok(tex)
     }
 
     /// Converts the current shared capture texture into a fresh (unused) NV12 texture.
-    pub fn convert(&mut self, gpu: &GpuContext) -> windows::core::Result<ID3D11Texture2D> {
+    fn convert_with_keyed(
+        &mut self,
+        gpu: &GpuContext,
+        keyed: &windows::Win32::Graphics::Dxgi::IDXGIKeyedMutex,
+    ) -> windows::core::Result<ID3D11Texture2D> {
         let idx = match self.pool.iter().position(|(t, _)| com_is_unshared(t)) {
             Some(i) => i,
             None => {
@@ -586,16 +743,20 @@ impl GpuNv12Converter {
                     self.pool.len() - 1
                 } else {
                     // Pool exhausted (encoder holding many frames): use a one-off target.
-                    return self.blt(gpu, &target.1).map(|_| target.0);
+                    return self.blt(keyed, &target.1).map(|_| target.0);
                 }
             }
         };
         let (tex, view) = (self.pool[idx].0.clone(), self.pool[idx].1.clone());
-        self.blt(gpu, &view)?;
+        self.blt(keyed, &view)?;
         Ok(tex)
     }
 
-    fn blt(&self, gpu: &GpuContext, view: &ID3D11VideoProcessorOutputView) -> windows::core::Result<()> {
+    fn blt(
+        &self,
+        keyed: &windows::Win32::Graphics::Dxgi::IDXGIKeyedMutex,
+        view: &ID3D11VideoProcessorOutputView,
+    ) -> windows::core::Result<()> {
         unsafe {
             let stream = D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
@@ -603,9 +764,9 @@ impl GpuNv12Converter {
                 ..Default::default()
             };
             let mut streams = [stream];
-            let res = if gpu.keyed.AcquireSync(0, 100).is_ok() {
+            let res = if keyed.AcquireSync(0, 100).is_ok() {
                 let r = self.video_ctx.VideoProcessorBlt(&self.processor, view, 0, &streams);
-                let _ = gpu.keyed.ReleaseSync(0);
+                let _ = keyed.ReleaseSync(0);
                 r
             } else {
                 Ok(())
@@ -623,5 +784,46 @@ fn com_is_unshared<T: Interface>(o: &T) -> bool {
         let n = ((*vt).AddRef)(raw);
         ((*vt).Release)(raw);
         n == 2 // pool reference + our probe
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{bgra_to_nv12_bt709_framed, FrameLayout};
+
+    #[test]
+    fn fixed_output_stretch_scales_4_3_into_16_9() {
+        let l = FrameLayout::for_fixed_output(1280, 960, 2560, 1440, "16:9_stretch");
+        assert_eq!((l.out_w, l.out_h), (2560, 1440));
+        assert_eq!((l.src_x, l.src_y, l.src_w, l.src_h), (0, 0, 1280, 960));
+        assert_eq!((l.dst_x, l.dst_y, l.dst_w, l.dst_h), (0, 0, 2560, 1440));
+    }
+
+    #[test]
+    fn fixed_output_fit_pillarboxes_4_3_into_16_9() {
+        let l = FrameLayout::for_fixed_output(1280, 960, 1920, 1080, "16:9_fit");
+        assert_eq!((l.out_w, l.out_h), (1920, 1080));
+        assert_eq!((l.dst_w, l.dst_h), (1440, 1080));
+        assert_eq!((l.dst_x, l.dst_y), (240, 0));
+    }
+
+    #[test]
+    fn fixed_output_crop_centers_4_3_into_16_9() {
+        let l = FrameLayout::for_fixed_output(1280, 960, 1920, 1080, "16:9_crop");
+        assert_eq!((l.out_w, l.out_h), (1920, 1080));
+        assert_eq!(l.src_w, 1280);
+        assert_eq!(l.src_h, 720);
+        assert_eq!(l.src_y, 120);
+    }
+
+    #[test]
+    fn cpu_framed_converter_handles_shrunk_and_grown_resolutions() {
+        for (sw, sh) in [(160u32, 120u32), (640, 360), (320, 240)] {
+            let src = vec![128u8; (sw as usize) * (sh as usize) * 4];
+            let mut dst = vec![0u8; 320 * 180 * 3 / 2];
+            let l = FrameLayout::for_fixed_output(sw, sh, 320, 180, "original");
+            bgra_to_nv12_bt709_framed(&src, (sw as usize) * 4, &l, &mut dst);
+            assert!(dst[0] > 0);
+        }
     }
 }
