@@ -32,7 +32,7 @@ import type {
   LibraryMeta,
   RecorderStatus,
 } from "../types";
-import { VideoPlayer } from "./VideoPlayer";
+import { VideoPlayer, prefetchClipTracks } from "./VideoPlayer";
 import { useMarqueeSelection } from "../hooks/useMarqueeSelection";
 import { useAnimatedMenu } from "../hooks/useAnimatedMenu";
 import {
@@ -1049,6 +1049,7 @@ export const ClipsView = memo(function ClipsView({
                       className="clip-play-badge"
                       data-tooltip="Play & Edit clip"
                       data-tooltip-variant="accent"
+                      onMouseDown={() => prefetchClipTracks(clip.path)}
                       onClick={(e) => {
                         e.stopPropagation();
                         setPlayingClip(clip);

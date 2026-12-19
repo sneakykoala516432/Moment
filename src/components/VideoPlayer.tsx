@@ -65,7 +65,44 @@ const ASPECT_MODES: { id: AspectMode; short: string; label: string; desc: string
   { id: "16:9_stretch", short: "16:9 Stretch", label: "16:9 Stretch", desc: "Stretch to widescreen 16:9" },
   { id: "21:9_crop", short: "21:9 Crop", label: "21:9 Cinema (Crop)", desc: "Ultrawide cinematic crop" },
 ];
-import type { ClipAudioTrack, ClipItem, ExportClipResult } from "../types";
+import type {
+  ClipAudioProbeResult,
+  ClipAudioTrack,
+  ClipItem,
+  ExportClipResult,
+} from "../types";
+
+const MAX_TRACK_CACHE_ENTRIES = 48;
+const trackPromiseCache = new Map<string, Promise<ClipAudioTrack[]>>();
+const trackResultCache = new Map<string, ClipAudioTrack[]>();
+
+export function prefetchClipTracks(path: string): Promise<ClipAudioTrack[]> {
+  const existing = trackPromiseCache.get(path);
+  if (existing) return existing;
+  const promise = invoke<ClipAudioTrack[]>("prepare_clip_audio_tracks", { path })
+    .then((res) => {
+      if (trackResultCache.size >= MAX_TRACK_CACHE_ENTRIES) {
+        const oldest = trackResultCache.keys().next().value;
+        if (oldest !== undefined) {
+          trackResultCache.delete(oldest);
+          trackPromiseCache.delete(oldest);
+        }
+      }
+      trackResultCache.set(path, res);
+      return res;
+    })
+    .catch(() => {
+      trackPromiseCache.delete(path);
+      return [];
+    });
+  trackPromiseCache.set(path, promise);
+  return promise;
+}
+
+export function invalidateClipTracksCache(path: string) {
+  trackPromiseCache.delete(path);
+  trackResultCache.delete(path);
+}
 
 interface VideoPlayerProps {
   clip: ClipItem;
@@ -96,11 +133,12 @@ function formatTime(secs: number, showTenths = false): string {
   return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
 }
 
-function WaveformCanvas({ peaks }: { peaks: number[] }) {
+function WaveformCanvas({ peaks, loading = false }: { peaks: number[]; loading?: boolean }) {
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   useEffect(() => {
+    if (loading && peaks.length === 0) return;
     const wrap = wrapRef.current;
     const canvas = canvasRef.current;
     if (!wrap || !canvas) return;
@@ -171,7 +209,15 @@ function WaveformCanvas({ peaks }: { peaks: number[] }) {
       ro.disconnect();
       mo.disconnect();
     };
-  }, [peaks]);
+  }, [peaks, loading]);
+
+  if (loading && peaks.length === 0) {
+    return (
+      <div className="waveform-canvas-wrap waveform-loading-wrap" aria-label="Loading waveform">
+        <div className="waveform-loading-shimmer" />
+      </div>
+    );
+  }
 
   return (
     <div ref={wrapRef} className="waveform-canvas-wrap">
@@ -210,9 +256,24 @@ export function VideoPlayer({
   const [captionPosition, setCaptionPosition] = useState<"top" | "center" | "bottom">("bottom");
   const [captionColor, setCaptionColor] = useState<string>("#FFFFFF");
   const [captionSize, setCaptionSize] = useState<number>(44);
-  const [tracks, setTracks] = useState<ClipAudioTrack[]>([]);
-  const [loadingTracks, setLoadingTracks] = useState(true);
-  const [mix, setMix] = useState<Record<number, TrackMix>>({});
+  const [tracks, setTracks] = useState<ClipAudioTrack[]>(
+    () => trackResultCache.get(clip.path) ?? []
+  );
+  const [loadingTracks, setLoadingTracks] = useState(
+    () => !trackResultCache.has(clip.path)
+  );
+  const [mix, setMix] = useState<Record<number, TrackMix>>(() => {
+    const cached = trackResultCache.get(clip.path);
+    if (!cached) return {};
+    const initial: Record<number, TrackMix> = {};
+    cached.forEach((t) => {
+      initial[t.index] = { volume: 1, muted: false, solo: false };
+    });
+    return initial;
+  });
+  const [videoReady, setVideoReady] = useState(false);
+  const [separatedAudioLatched, setSeparatedAudioLatched] = useState(false);
+  const userPausedRef = useRef(false);
   const [dragMode, setDragMode] = useState<"scrub" | "start" | "end" | "window" | null>(
     null
   );
@@ -448,9 +509,9 @@ export function VideoPlayer({
 
   useEffect(() => {
     let cancelled = false;
-    setLoadingTracks(true);
-    setTracks([]);
-    setMix({});
+    const cached = reloadVersion === 0 ? trackResultCache.get(clip.path) : undefined;
+    setVideoReady(false);
+    setSeparatedAudioLatched(false);
     setTrimStart(0);
     setTrimEnd(clip.duration_seconds ?? 0);
     setMotionBlur("off");
@@ -466,21 +527,90 @@ export function VideoPlayer({
     setEditHistoryIdx(-1);
     setSnipError(null);
 
-    invoke<ClipAudioTrack[]>("prepare_clip_audio_tracks", { path: clip.path })
-      .then((res) => {
+    if (cached) {
+      setTracks(cached);
+      const initialMix: Record<number, TrackMix> = {};
+      cached.forEach((t) => {
+        initialMix[t.index] = { volume: 1, muted: false, solo: false };
+      });
+      setMix(initialMix);
+      setLoadingTracks(false);
+      return;
+    }
+
+    setLoadingTracks(true);
+    setTracks([]);
+    setMix({});
+
+    // Stage 1 (~2ms disk cache hit, ~50ms ffprobe on first open): render track lanes immediately
+    invoke<ClipAudioProbeResult>("probe_clip_audio_tracks", { path: clip.path })
+      .then((probe) => {
         if (cancelled) return;
-        setTracks(res);
-        const initialMix: Record<number, TrackMix> = {};
-        res.forEach((t) => {
-          initialMix[t.index] = { volume: 1, muted: false, solo: false };
-        });
-        setMix(initialMix);
+        if (probe.tracks.length > 0) {
+          setTracks(probe.tracks);
+          setMix((prev) => {
+            const next: Record<number, TrackMix> = { ...prev };
+            probe.tracks.forEach((t) => {
+              if (!next[t.index]) {
+                next[t.index] = { volume: 1, muted: false, solo: false };
+              }
+            });
+            return next;
+          });
+        }
+        if (probe.ready) {
+          if (trackResultCache.size >= MAX_TRACK_CACHE_ENTRIES) {
+            const oldest = trackResultCache.keys().next().value;
+            if (oldest !== undefined) {
+              trackResultCache.delete(oldest);
+              trackPromiseCache.delete(oldest);
+            }
+          }
+          trackResultCache.set(clip.path, probe.tracks);
+          setLoadingTracks(false);
+          return;
+        }
+
+        // Stage 2: extract separated audio (with -discard:v all) + compute waveforms in parallel
+        prefetchClipTracks(clip.path)
+          .then((res) => {
+            if (cancelled) return;
+            setTracks(res);
+            setMix((prev) => {
+              const next: Record<number, TrackMix> = { ...prev };
+              res.forEach((t) => {
+                if (!next[t.index]) {
+                  next[t.index] = { volume: 1, muted: false, solo: false };
+                }
+              });
+              return next;
+            });
+          })
+          .catch(() => {
+            if (!cancelled) setTracks([]);
+          })
+          .finally(() => {
+            if (!cancelled) setLoadingTracks(false);
+          });
       })
       .catch(() => {
-        if (!cancelled) setTracks([]);
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingTracks(false);
+        if (cancelled) return;
+        prefetchClipTracks(clip.path)
+          .then((res) => {
+            if (cancelled) return;
+            setTracks(res);
+            const initialMix: Record<number, TrackMix> = {};
+            res.forEach((t) => {
+              initialMix[t.index] = { volume: 1, muted: false, solo: false };
+            });
+            setMix(initialMix);
+          })
+          .catch(() => {
+            if (!cancelled) setTracks([]);
+          })
+          .finally(() => {
+            if (!cancelled) setLoadingTracks(false);
+          });
       });
 
     return () => {
@@ -489,7 +619,24 @@ export function VideoPlayer({
   }, [clip.path, reloadVersion]);
 
   const anySolo = Object.values(mix).some((m) => m.solo);
-  const useSeparatedAudio = tracks.length > 1;
+  const hasAudioEdits = tracks.some((t) => {
+    const state = mix[t.index];
+    if (!state) return false;
+    const audible = !state.muted && (!anySolo || state.solo);
+    return !audible || Math.abs(state.volume - 1) > 0.01;
+  });
+  // Moment multi-track clips embed an "All Audio" mix on stream 0, so separated tracks start at index >= 1.
+  // Keep playing the native embedded mix uninterrupted until separated files are ready & needed.
+  const hasEmbeddedMix = tracks.length > 1 && tracks.every((t) => t.index > 0);
+  const separatedFilesReady = tracks.length > 1 && tracks.every((t) => Boolean(t.audio_path));
+  const useSeparatedAudio =
+    separatedFilesReady && (!hasEmbeddedMix || separatedAudioLatched || hasAudioEdits);
+
+  useEffect(() => {
+    if (tracks.length > 1 && hasAudioEdits && !separatedAudioLatched) {
+      setSeparatedAudioLatched(true);
+    }
+  }, [tracks.length, hasAudioEdits, separatedAudioLatched]);
 
   // Release decoded media buffers & file handles promptly on unmount or track list shrink
   useEffect(() => {
@@ -527,7 +674,7 @@ export function VideoPlayer({
     el.volume = Math.max(0, Math.min(1, gainVal));
   };
 
-  // Sync video/audio elements' volume, mute, and playbackRate
+  // Sync video/audio elements' volume, mute, playbackRate, and seamless separated-audio handover
   useEffect(() => {
     const v = videoRef.current;
     if (!useSeparatedAudio && v) {
@@ -541,11 +688,16 @@ export function VideoPlayer({
         applyGain(v, 1);
         v.muted = false;
       }
+      audioRefs.current.forEach((el) => {
+        if (el && !el.paused) el.pause();
+      });
       return;
     }
     if (v) {
       v.muted = true;
     }
+    const curTime = v?.currentTime ?? 0;
+    const isPlayingNow = Boolean(v && !v.paused);
     tracks.forEach((t, i) => {
       const el = audioRefs.current[i];
       if (!el) return;
@@ -554,6 +706,14 @@ export function VideoPlayer({
       applyGain(el, audible ? state.volume : 0);
       el.muted = !audible;
       el.playbackRate = rate;
+      if (Math.abs(el.currentTime - curTime) > 0.08) {
+        try {
+          el.currentTime = curTime;
+        } catch {}
+      }
+      if (isPlayingNow && el.paused) {
+        el.play().catch(() => {});
+      }
     });
   }, [tracks, mix, anySolo, rate, useSeparatedAudio]);
 
@@ -638,10 +798,13 @@ export function VideoPlayer({
   }, [playing, dragMode, duration, trimStart, trimEnd, loopEnabled]);
 
   const syncAllAudioTo = (time: number, shouldPlay?: boolean) => {
+    if (!useSeparatedAudio) return;
     audioRefs.current.forEach((el) => {
       if (!el) return;
       if (Math.abs(el.currentTime - time) > 0.08) {
-        el.currentTime = time;
+        try {
+          el.currentTime = time;
+        } catch {}
       }
       if (shouldPlay === true && el.paused) {
         el.play().catch(() => {});
@@ -655,6 +818,7 @@ export function VideoPlayer({
     const v = videoRef.current;
     if (!v) return;
     if (v.paused) {
+      userPausedRef.current = false;
       if (duration > 0 && (v.currentTime < trimStart || v.currentTime >= trimEnd - 0.05)) {
         v.currentTime = trimStart;
         updateVisualPlayhead(trimStart, duration);
@@ -663,6 +827,7 @@ export function VideoPlayer({
       syncAllAudioTo(v.currentTime, true);
       setPlaying(true);
     } else {
+      userPausedRef.current = true;
       v.pause();
       syncAllAudioTo(v.currentTime, false);
       setPlaying(false);
@@ -877,6 +1042,8 @@ export function VideoPlayer({
       });
       onTrimmed?.(newPath, replace);
       if (replace) {
+        invalidateClipTracksCache(clip.path);
+        setSeparatedAudioLatched(false);
         setTrimStart(0);
         setRate(1);
         setFadeIn(0);
@@ -953,12 +1120,6 @@ export function VideoPlayer({
   const trimStartPct = duration > 0 ? (trimStart / duration) * 100 : 0;
   const trimEndPct = duration > 0 ? (trimEnd / duration) * 100 : 100;
   const hasTrim = duration > 0 && (trimStart > 0.05 || trimEnd < duration - 0.05);
-  const hasAudioEdits = tracks.some((t) => {
-    const state = mix[t.index];
-    if (!state) return false;
-    const audible = !state.muted && (!anySolo || state.solo);
-    return !audible || Math.abs(state.volume - 1) > 0.01;
-  });
   const hasSpeed = Math.abs(rate - 1) > 0.01;
   const hasFade = fadeIn > 0 || fadeOut > 0;
   const hasCaption = captionText.trim().length > 0;
@@ -984,20 +1145,26 @@ export function VideoPlayer({
     return op;
   })();
 
-  // Start playback smoothly once audio tracks finish preparing (prevents opening stutter)
-  useEffect(() => {
-    if (loadingTracks) return;
+  // Start playback immediately on mount without waiting for audio track waveforms
+  const tryImmediatePlay = () => {
     const v = videoRef.current;
-    if (!v) return;
-    v.currentTime = 0;
-    updateVisualPlayhead(0, v.duration || duration);
+    if (!v || userPausedRef.current || !v.paused) return;
     v.play()
       .then(() => {
         setPlaying(true);
-        syncAllAudioTo(0, true);
+        if (useSeparatedAudio) {
+          syncAllAudioTo(v.currentTime, true);
+        }
       })
       .catch(() => {});
-  }, [loadingTracks, clip.path, reloadVersion]);
+  };
+
+  useEffect(() => {
+    userPausedRef.current = false;
+    lastShownSecRef.current = -1;
+    updateVisualPlayhead(0, clip.duration_seconds ?? 0);
+    tryImmediatePlay();
+  }, [clip.path, reloadVersion]);
 
   const outputDuration = duration > 0 ? Math.max(0.1, (trimEnd - trimStart) / rate) : 0;
 
@@ -1527,6 +1694,9 @@ export function VideoPlayer({
                 ref={videoRef}
                 key={`${clip.path}-${reloadVersion}`}
                 src={`${convertFileSrc(clip.path)}?v=${reloadVersion}`}
+                poster={clip.thumbnail_path ? convertFileSrc(clip.thumbnail_path) : undefined}
+                autoPlay
+                playsInline
                 preload="auto"
                 muted={useSeparatedAudio}
                 className="clip-video"
@@ -1538,8 +1708,17 @@ export function VideoPlayer({
                     setTrimEnd(d);
                   }
                 }}
+                onLoadedData={() => {
+                  setVideoReady(true);
+                  tryImmediatePlay();
+                }}
+                onCanPlay={() => {
+                  setVideoReady(true);
+                  tryImmediatePlay();
+                }}
                 onPlay={() => {
                   setPlaying(true);
+                  setVideoReady(true);
                   if (videoRef.current) {
                     syncBgVideo(videoRef.current.currentTime, true);
                     if (useSeparatedAudio) {
@@ -1606,17 +1785,33 @@ export function VideoPlayer({
                 </div>
               )}
             </div>
-            {useSeparatedAudio &&
-              tracks.map((t, i) => (
-                <audio
-                  key={`${clip.path}-${t.index}-${reloadVersion}`}
-                  ref={(el) => {
-                    audioRefs.current[i] = el;
-                  }}
-                  src={`${convertFileSrc(t.audio_path)}?v=${reloadVersion}`}
-                  preload="auto"
-                />
-              ))}
+            {tracks.length > 1 &&
+              tracks.map((t, i) =>
+                t.audio_path ? (
+                  <audio
+                    key={`${clip.path}-${t.index}-${reloadVersion}`}
+                    ref={(el) => {
+                      audioRefs.current[i] = el;
+                    }}
+                    src={`${convertFileSrc(t.audio_path)}?v=${reloadVersion}`}
+                    preload={useSeparatedAudio || videoReady ? "auto" : "metadata"}
+                    onCanPlay={(e) => {
+                      if (!useSeparatedAudio) return;
+                      const v = videoRef.current;
+                      if (!v) return;
+                      const el = e.currentTarget;
+                      if (Math.abs(el.currentTime - v.currentTime) > 0.08) {
+                        try {
+                          el.currentTime = v.currentTime;
+                        } catch {}
+                      }
+                      if (!v.paused && el.paused) {
+                        el.play().catch(() => {});
+                      }
+                    }}
+                  />
+                ) : null
+              )}
           </div>
 
           {/* Monitor Transport Footer */}
@@ -1963,7 +2158,7 @@ export function VideoPlayer({
                     audible ? "" : "track-dimmed"
                   }`}
                 >
-                  <WaveformCanvas peaks={track.peaks} />
+                  <WaveformCanvas peaks={track.peaks} loading={loadingTracks} />
                 </div>
               );
             })}

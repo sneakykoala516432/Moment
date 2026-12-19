@@ -97,6 +97,11 @@ export interface ClipAudioTrack {
   peaks: number[];
 }
 
+export interface ClipAudioProbeResult {
+  tracks: ClipAudioTrack[];
+  ready: boolean;
+}
+
 export interface AudioAppInfo {
   id: string;
   name: string;
